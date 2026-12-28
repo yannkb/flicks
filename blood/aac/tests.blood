@@ -1,0 +1,432 @@
+/// Ported from the tests in `crates/aac`, with frames made by hand in place of its encoder. That a whole sound comes out
+/// right is for `compare/aac.blood`.
+namespace aac
+
+// ---------------------------------------------------------------- codes and transforms
+
+test "every row of bits is one code of each book" {
+    let sizes: [u64; 12] = [121, 81, 81, 81, 81, 81, 81, 64, 64, 169, 169, 289]
+    let t = Tables.new(4)
+    let books: Vec<Vec<u32>> = [SCALES.to_vec(), SPECTRUM1.to_vec(), SPECTRUM2.to_vec(), SPECTRUM3.to_vec(), SPECTRUM4.to_vec(), SPECTRUM5.to_vec(), SPECTRUM6.to_vec(), SPECTRUM7.to_vec(), SPECTRUM8.to_vec(), SPECTRUM9.to_vec(), SPECTRUM10.to_vec(), SPECTRUM11.to_vec()]
+    for i in 0..12 {
+        let book = books[i]
+        assert book.len() == sizes[i]
+        let sum: u64 = 0
+        for symbol in 0..book.len() {
+            let n = book[symbol] & 31
+            sum += 1u64 << (32 - n).to_u64()
+            let w = container.BitWriter.new()
+            w.write_bits(book[symbol] >> 5, n)
+            w.write_bits(0x5A, 8)
+            let r = container.BitReader.new(w.finish())
+            assert read_code(t.trees[i], mut r)? == symbol.to_u32()
+            assert r.read_bits(8)? == 0x5A
+        }
+        assert sum == 1u64 << 32
+    }
+}
+
+test "every table of bands covers its window" {
+    for rate in 0..13u8 {
+        for (bands, end) in [(long_bands(rate), 1024u16), (short_bands(rate), 128)] {
+            assert bands[0] == 0
+            assert bands[bands.len() - 1] == end
+            for i in 1..bands.len() { assert bands[i] > bands[i - 1] && (bands[i] - bands[i - 1]) % 4 == 0 }
+        }
+        assert table_for(RATES[rate.to_u64()]) == std.num.min<u8>(rate, 11)
+    }
+}
+
+test "a spectrum becomes the samples of its definition" {
+    for m in [128u64, 1024] {
+        let x: Vec<f32> = [(i * 31 % 17).to_f32() - 8.0 for i in 0..m]
+        let y = std.Vec.filled(2 * m, 0.0f32)
+        let re = std.Vec.filled(m / 2, 0.0f32)
+        let im = std.Vec.filled(m / 2, 0.0f32)
+        Transform.new(m).run(x, mut y, mut re, mut im)
+        let n: u64 = 0
+        while n < 2 * m {
+            let sum: f64 = 0.0
+            for k in 0..m { sum += x[k].to_f64() * std.f64.cos(std.f64.PI / m.to_f64() * (n.to_f64() + 0.5 + m.to_f64() / 2.0) * (k.to_f64() + 0.5)) }
+            assert std.f64.abs(y[n].to_f64() - sum) < 0.02
+            n += 7
+        }
+    }
+}
+
+test "the halves of a window make 1 together" {
+    let t = Tables.new(3)
+    for w in [t.window(false, false), t.window(false, true), t.window(true, false), t.window(true, true)] {
+        let last = w.len() - 1
+        for i in 0..w.len() { assert std.f32.abs(w[i] * w[i] + w[last - i] * w[last - i] - 1.0) < 0.00001 }
+        assert w[0] < w[last]
+    }
+}
+
+// ---------------------------------------------------------------- configurations
+
+test "a configuration says kind, rate and channels" {
+    let c = Config.read([0x11, 0x90])?
+    assert (c.kind, c.rate, c.channels, c.sbr) == (2, 48000, 2, false)
+    assert c.layout() == [Element { part: .Pair, tag: 0 }]
+    for rate in 0..13u8 {
+        for channels in 1..8u8 {
+            let c = Config.read(config_bytes(rate, channels))?
+            assert (c.rate, c.channels) == (RATES[rate.to_u64()], channels)
+        }
+    }
+}
+
+test "HE-AAC says two rates" {
+    let c = Config.read([0x2B, 0x92, 0x08, 0x00])?
+    assert (c.rate, c.sbr, c.ps, c.full_rate) == (22050, true, false, .Some(44100u32))
+    assert Decoder.new(c)?.is_sbr()
+}
+
+test "a rate that isn't in the list uses the tables of the nearest" {
+    let w = container.BitWriter.new()
+    w.write_bits(2, 5)
+    w.write_bits(15, 4)
+    w.write_bits(44000, 24)
+    w.write_bits(2, 4)
+    w.write_bits(0, 3)
+    let c = Config.read(w.finish())?
+    assert (c.rate, c.table) == (44000, 4)
+    assert (table_for(0), table_for(9391), table_for(9390), table_for(200000)) == (11, 10, 11, 0)
+}
+
+test "the channels of each number" {
+    let counts: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 0, 0]
+    for i in 0..16u8 { assert count_channels(layout_of(i)) == counts[i.to_u64()] }
+}
+
+fn refused(d: [u8]) -> str { match try Config.read(d) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "configurations that can't be decoded" {
+    assert refused([]) == "unexpected end of access unit"
+    assert refused([0x11]) == "unexpected end of access unit"
+    assert refused([0x09, 0x90]) == "unsupported feature: AAC Main profile"
+    assert refused([0x11, 0x94]) == "unsupported feature: 960-sample frames"
+    assert refused([0x16, 0x90]) == "invalid configuration: reserved sampling frequency index"
+    assert refused([0x11, 0xC0]) == "invalid configuration: no channels"
+}
+
+// ---------------------------------------------------------------- frames
+
+/// One channel, all noise, as loud as `noise` says. Its windows come first if they aren't shared.
+fn put_noise(mut w: container.BitWriter, with_cut: bool, noise: u32) {
+    w.write_bits(100, 8)
+    if with_cut { put_cut(mut w) }
+    // 40 bands in a row: 31 and 9.
+    w.write_bits(13, 4)
+    w.write_bits(31, 5)
+    w.write_bits(9, 5)
+    w.write_bits(256 + noise, 9)
+    // 39 times the same, then no pulses, filters or gains.
+    for _ in 0..39 { w.write_bits(0, 1) }
+    w.write_bits(0, 3)
+}
+
+/// A long window with a sine, 40 bands.
+fn put_cut(mut w: container.BitWriter) {
+    w.write_bits(0, 4)
+    w.write_bits(40, 6)
+    w.write_bits(0, 1)
+}
+
+/// A pair, all noise. With `sums` 2 both have the same.
+fn noise_pair(sums: u32) -> Vec<u8> {
+    let w = container.BitWriter.new()
+    w.write_bits(1, 3)
+    w.write_bits(0, 4)
+    w.write_bits(1, 1)
+    put_cut(mut w)
+    w.write_bits(sums, 2)
+    put_noise(mut w, false, 20)
+    put_noise(mut w, false, 12)
+    w.write_bits(7, 3)
+    w.finish()
+}
+
+/// How alike two channels are, and how loud.
+fn compare_sound(a: Vec<f32>, b: Vec<f32>) -> (f64, f64, f64) {
+    let (ab, aa, bb) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..a.len() {
+        ab += a[i].to_f64() * b[i].to_f64()
+        aa += a[i].to_f64() * a[i].to_f64()
+        bb += b[i].to_f64() * b[i].to_f64()
+    }
+    (ab / std.f64.sqrt(aa * bb), aa, bb)
+}
+
+test "noise is the same in both channels only if the frame says so" {
+    for (sums, alike) in [(2u32, true), (0, false)] {
+        let d = Decoder.new(Config.read(config_bytes(4, 2))?)?
+        let _ = d.decode(noise_pair(sums))?
+        let out = d.decode(noise_pair(sums))?
+        assert (out.len(), out[0].len(), out[1].len()) == (2, 1024, 1024)
+        let (same, left, right) = compare_sound(out[0], out[1])
+        assert (same > 0.99) == alike
+        assert std.f64.abs(same) < 0.3 || alike
+        // 8 steps of a quarter of 6 dB, so 16 times the energy.
+        assert left / right > 12.0 && left / right < 20.0
+    }
+}
+
+/// The largest value there is, on the first line, with four pulses of 15 on top.
+test "pulses can add up on the largest value" {
+    let w = container.BitWriter.new()
+    w.write_bits(0, 7)
+    w.write_bits(100, 8)
+    w.write_bits(0, 4)
+    w.write_bits(1, 6)
+    w.write_bits(0, 1)
+    w.write_bits(11, 4)
+    w.write_bits(1, 5)
+    w.write_bits(0, 1)
+    // Four pulses from the first band on, none further.
+    w.write_bits(1, 1)
+    w.write_bits(3, 2)
+    w.write_bits(0, 6)
+    for _ in 0..4 { w.write_bits(15, 9) }
+    w.write_bits(0, 2)
+    // (16, 0), so more follows: 8 more bits than 4, all 1.
+    w.write_bits(SPECTRUM11[16 * 17] >> 5, SPECTRUM11[16 * 17] & 31)
+    w.write_bits(0, 1)
+    w.write_bits(0x1FE, 9)
+    w.write_bits(0xFFF, 12)
+    w.write_bits(SPECTRUM11[0] >> 5, SPECTRUM11[0] & 31)
+    w.write_bits(7, 3)
+    let d = Decoder.new(Config.read(config_bytes(4, 1))?)?
+    let frame = w.finish()
+    let _ = d.decode(frame)?
+    let out = d.decode(frame)?
+    let scale = std.f64.pow(8251.0, 4.0 / 3.0) / 32768.0 / 1024.0
+    for n in 0..1024 { assert std.f64.abs(out[0][n].to_f64() - (wave(n) + wave(n + 1024)) * scale) < 0.00001 }
+}
+
+test "after a reset a frame sounds as the first" {
+    let d = Decoder.new(Config.read(config_bytes(4, 2))?)?
+    let first = d.decode(silent_with_line(false))?
+    assert d.decode(silent_with_line(true))? != first
+    d.reset()
+    assert d.decode(silent_with_line(false))? == first
+}
+
+test "a frame starts with the window that the one before ended with" {
+    let d = Decoder.new(Config.read(config_bytes(4, 2))?)?
+    let _ = d.decode(silent_with_line(true))?
+    let out = d.decode(silent_with_line(false))?
+    let window = kaiser_window(1024, 4.0)
+    for n in 0..1024 {
+        let wanted = line_at(n) * window[n].to_f64() + line_at(n + 1024) * window[1023 - n].to_f64()
+        assert std.f64.abs(out[0][n].to_f64() - wanted * std.f64.exp2(25.0) / 32768.0 / 1024.0) < 0.0001
+    }
+}
+
+/// A pair whose left channel has one line of 1, the first, and whose right one has nothing. Its window is Kaiser's or
+/// a sine.
+fn silent_with_line(kaiser: bool) -> Vec<u8> {
+    let w = container.BitWriter.new()
+    w.write_bits(1, 3)
+    w.write_bits(0, 5)
+    w.write_bits(200, 8)
+    w.write_bits(if kaiser { 1 } else { 0 }, 4)
+    w.write_bits(1, 6)
+    w.write_bits(0, 1)
+    // One band with book 1.
+    w.write_bits(1, 4)
+    w.write_bits(1, 5)
+    w.write_bits(0, 1)
+    w.write_bits(0, 3)
+    // (1, 0, 0, 0): 2 * 27 + 9 + 3 + 1.
+    w.write_bits(SPECTRUM1[67] >> 5, SPECTRUM1[67] & 31)
+    w.write_bits(200, 8)
+    w.write_bits(0, 11)
+    w.write_bits(0, 3)
+    w.write_bits(7, 3)
+    w.finish()
+}
+
+/// The first line of a long window at the sample `n`, and the same with a sine for a window.
+fn line_at(n: u64) -> f64 { std.f64.cos(std.f64.PI / 1024.0 * (n.to_f64() + 512.5) * 0.5) }
+
+fn wave(n: u64) -> f64 { line_at(n) * std.f64.sin(std.f64.PI / 2048.0 * (n.to_f64() + 0.5)) }
+
+test "one line is one wave" {
+    let d = Decoder.new(Config.read(config_bytes(4, 2))?)?
+    let _ = d.decode(silent_with_line(false))?
+    let out = d.decode(silent_with_line(false))?
+    // It is 2^25 loud. The end of the frame before is added.
+    let scale = std.f64.exp2(25.0) / 32768.0 / 1024.0
+    for n in 0..1024 {
+        assert std.f64.abs(out[0][n].to_f64() - (wave(n) + wave(n + 1024)) * scale) < 0.0001
+        assert out[1][n] == 0.0
+    }
+}
+
+test "a frame with the upper half of the sound marks HE-AAC" {
+    // Filling of one byte, of kind 13, then the end.
+    let d = Decoder.new(Config.read([0x13, 0x90])?)?
+    assert !d.is_sbr()
+    let _: Option<Vec<Vec<f32>>> = try d.decode([0b1100_0011, 0b1010_0001, 0b1100_0000])
+    assert d.is_sbr()
+    // 14 bytes can be said as 15 and 0 more.
+    let long = std.Vec.filled(17, 0u8)
+    long[0] = 0b1101_1110
+    long[1] = 0b0000_0001
+    long[2] = 0b1010_0000
+    long[15] = 1
+    long[16] = 0b1100_0000
+    let d = Decoder.new(Config.read([0x13, 0x90])?)?
+    assert wrong(mut d, long) == "invalid bitstream: access unit is missing a channel element"
+    assert d.is_sbr()
+    // Any other kind.
+    let d = Decoder.new(Config.read([0x13, 0x90])?)?
+    let _: Option<Vec<Vec<f32>>> = try d.decode([0b1100_0010, 0b0000_0001, 0b1100_0000])
+    assert !d.is_sbr()
+}
+
+fn wrong(mut d: Decoder, frame: [u8]) -> str { match try d.decode(frame) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "frames that are wrong say why" {
+    let d = Decoder.new(Config.read(config_bytes(4, 2))?)?
+    assert wrong(mut d, []) == "unexpected end of access unit"
+    assert wrong(mut d, [0xE0]) == "invalid bitstream: access unit is missing a channel element"
+    // One channel where two should be, and one that others are added to.
+    assert wrong(mut d, [0x00, 0x00]) == "invalid bitstream: unexpected channel element for the channel configuration"
+    assert wrong(mut d, [0x40, 0x00]) == "unsupported feature: coupling channel element"
+    assert wrong(mut d, noise_pair(3)) == "invalid bitstream: reserved ms_mask_present"
+    let whole = noise_pair(2)
+    for n in 0..whole.len() { assert wrong(mut d, whole[..n]) != "" }
+}
+
+/// How much of what is in a sound, so that a small difference anywhere shows.
+fn weigh(x: Vec<f32>) -> (f64, f64) {
+    let (sum, size) = (0.0f64, 0.0f64)
+    for n in 0..x.len() {
+        sum += x[n].to_f64() * std.f64.cos(n.to_f64())
+        size += std.f64.abs(x[n].to_f64())
+    }
+    (sum, size)
+}
+
+/// Made by `compare/sounds.py` with every part of the format, and decoded the same by the Rust decoder. Each line is a
+/// configuration, then its frames.
+const SOUNDS: [str; 3] = [
+    "118a0000 00c8c58528262aa618826e2893e8efbf2e1fd3aff9d3c3fd7e3f67d0bc6b80 012058b7ba4d5e95e2665a160a5b32664a8a65a4a99320064eb80e3800767b30365787 c0023c400e",
+    "12920000 213cd3defdda4d0e866a2946542f100497551778480c04455f7dde10178404cb14ccca54a5c8c94450ab559514cba1c0 21020cdb381845303fe53f17c5c181774380 20a408dbf0e8743a188444b55cc29905d4ca2512c1a9469e9d3a74cb6e07",
+    "1010 2163451d2a865952a650d085084a70444007dff2486ebdde6760d7f9effd6976cc07edf610ff0ff739f7fddb6c97ec7f3fd1f84d6e03cf65f0c958acb6640ccd975c730f95bcc439b3f8798780 2122d3d51289435ddbffa8a0e0ffb7a97eb1f5ff15b17f17e3bf53eb1ff854393bbf01f01cc3d051eb52565f3504c01454ac67f9f5a7665f7fcd917f13f4be 2101151e91e0ab0f8e1f19963cdee380",
+]
+
+/// What `weigh` says of each channel of each frame.
+const KNOWN: [f64; 15] = [-6.84474785518824e-7, 0.004263336820752753, 0.01912871882904112, -4.140421934277156, -1.1915278750330962, -11.33737734648083, -3.4097330402461807, 10.541200885679084, 0.0040825370646707815, -0.020062533078823046, 0.03349064578874954, 0.015467470187814563, -0.019630274989755687, 0.0051821883381372065, -0.005044286304560801]
+
+/// The bytes that `s` says.
+fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _: Option<u64> = try out.push_hex_decoded(s)
+    out
+}
+
+test "known sounds with filters, pulses, pairs and every window" {
+    let at: u64 = 0
+    for line in SOUNDS {
+        let parts = std.text.split(line, " ")
+        let d = Decoder.new(Config.read(hex(parts[0]))?)?
+        for p in parts[1..] {
+            for c in d.decode(hex(p))? {
+                let (sum, size) = weigh(c)
+                assert std.f64.abs(sum - KNOWN[at]) < size * 0.000001
+                at += 1
+            }
+        }
+    }
+    assert at == KNOWN.len()
+}
+
+// ---------------------------------------------------------------- ADTS
+
+fn adts(channels: u32, d: [u8], sum: bool) -> Vec<u8> {
+    let head: u32 = if sum { 9 } else { 7 }
+    let w = container.BitWriter.new()
+    w.write_bits(0xFFF, 12)
+    w.write_bits(if sum { 0 } else { 1 }, 4)
+    w.write_bits(1, 2)
+    w.write_bits(4, 4)
+    w.write_bits(channels, 4)
+    w.write_bits(0, 4)
+    w.write_bits(d.len().to_u32() + head, 13)
+    w.write_bits(0x7FF, 11)
+    w.write_bits(0, 2)
+    if sum { w.write_bits(0xABCD, 16) }
+    w.write_bytes(d)
+    w.finish()
+}
+
+test "an ADTS file is split up to where it is wrong" {
+    let file = adts(2, [1, 2, 3], false)
+    file.push_bytes(adts(2, [4, 5], true))
+    let whole = file.len()
+    file.push_bytes(adts(2, [6, 7, 8, 9], false))
+    let frames = split_adts(file)?
+    assert [file[f.content.from..f.content.to].to_vec() for f in frames] == [[1u8, 2, 3], [4, 5], [6, 7, 8, 9]]
+    assert (frames[0].config().rate, frames[0].config().channels) == (44100, 2)
+    // Cut off, then with garbage.
+    assert split_adts(file[..file.len() - 1])?.len() == 2
+    file[whole] = 0
+    assert split_adts(file)?.len() == 2
+    let bad: Vec<Vec<u8>> = [[], [0xFF, 0xF1, 0x50], std.Vec.filled(20, 0u8)]
+    for x in bad { assert (try split_adts(x)) is .Err(_) }
+}
+
+test "a stream that says its channels in its frames" {
+    // Front one, back a pair.
+    let w = container.BitWriter.new()
+    w.write_bits(5, 3)
+    w.write_bits(0, 4)
+    w.write_bits(1, 2)
+    w.write_bits(4, 4)
+    for (v, n) in [(1u32, 4u32), (0, 4), (1, 4), (0, 2), (0, 3), (0, 4), (0, 3), (0, 5), (1, 1), (2, 4)] { w.write_bits(v, n) }
+    w.align_zero()
+    w.write_bits(0, 8)
+    // Then no sound.
+    w.write_bits(7, 3)
+    let file = adts(0, w.finish(), false)
+    let frames = split_adts(file)?
+    let d = Decoder.new(frames[0].config())?
+    assert d.channels() == 0
+    assert wrong(mut d, [0xE0]) == "invalid configuration: channel configuration 0 without a program config element"
+    assert wrong(mut d, file[7..]) == "invalid bitstream: access unit is missing a channel element"
+    assert d.channels() == 3
+    assert d.layout() == [Element { part: .Single, tag: 0 }, Element { part: .Pair, tag: 2 }]
+}
+
+// ---------------------------------------------------------------- hostile input
+
+fn next(mut s: u64) -> u64 {
+    s = s ^ s << 13
+    s = s ^ s >> 7
+    s = s ^ s << 17
+    s
+}
+
+test "random and damaged input never ends the program" {
+    let state: u64 = 0x9E37_79B9_7F4A_7C15
+    let d = Decoder.new(Config.read(config_bytes(4, 2))?)?
+    let good = [noise_pair(2), silent_with_line(false)]
+    let decoded: u64 = 0
+    for i in 0..3000 {
+        let frame = good[i % 2].clone()
+        for _ in 0..1 + next(mut state) % 3 {
+            let at = next(mut state) % frame.len()
+            frame[at] = frame[at] ^ (1u8 << (next(mut state) % 8).to_u8())
+        }
+        if wrong(mut d, frame) == "" { decoded += 1 }
+        let noise: Vec<u8> = [next(mut state).to_u8() for _ in 0..next(mut state) % 60]
+        let _ = wrong(mut d, noise)
+        let _ = refused(noise)
+        let _: Option<Vec<AdtsFrame>> = try split_adts(noise)
+    }
+    assert decoded > 100 && decoded < 3000
+}

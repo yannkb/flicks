@@ -1,0 +1,228 @@
+/// Numbers that a decoder needs again and again. A decoder makes them once.
+///
+/// Ported from `crates/aac/src/{tables,mdct,huffman}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace aac
+
+// ---------------------------------------------------------------- bands (ISO/IEC 14496-3, 4.5.4)
+
+// Where each band of the spectrum starts, and at last where it ends, for one long window.
+const LONG_96: [u16; 42] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024]
+const LONG_64: [u16; 48] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 100, 112, 124, 140, 156, 172, 192, 216, 240, 268, 304, 344, 384, 424, 464, 504, 544, 584, 624, 664, 704, 744, 784, 824, 864, 904, 944, 984, 1024]
+const LONG_48: [u16; 50] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176, 196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 1024]
+const LONG_32: [u16; 52] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176, 196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 960, 992, 1024]
+const LONG_24: [u16; 48] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 136, 148, 160, 172, 188, 204, 220, 240, 260, 284, 308, 336, 364, 396, 432, 468, 508, 552, 600, 652, 704, 768, 832, 896, 960, 1024]
+const LONG_16: [u16; 44] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100, 112, 124, 136, 148, 160, 172, 184, 196, 212, 228, 244, 260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 572, 616, 664, 716, 772, 832, 896, 960, 1024]
+const LONG_8: [u16; 41] = [0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144, 156, 172, 188, 204, 220, 236, 252, 268, 288, 308, 328, 348, 372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712, 764, 820, 880, 944, 1024]
+// The same for one of eight short windows.
+const SHORT_96: [u16; 13] = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128]
+const SHORT_48: [u16; 15] = [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128]
+const SHORT_24: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64, 76, 92, 108, 128]
+const SHORT_16: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128]
+const SHORT_8: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128]
+
+fn long_bands(rate: u8) -> Vec<u16> { match rate { 0 | 1 => LONG_96.to_vec(), 2 => LONG_64.to_vec(), 3 | 4 => LONG_48.to_vec(), 5 => LONG_32.to_vec(), 6 | 7 => LONG_24.to_vec(), 8 | 9 | 10 => LONG_16.to_vec(), _ => LONG_8.to_vec() } }
+
+fn short_bands(rate: u8) -> Vec<u16> { match rate { 0 | 1 | 2 => SHORT_96.to_vec(), 3 | 4 | 5 => SHORT_48.to_vec(), 6 | 7 => SHORT_24.to_vec(), 8 | 9 | 10 => SHORT_16.to_vec(), _ => SHORT_8.to_vec() } }
+
+/// The band up to which the noise can be shaped, for long and short windows (4.6.9).
+const SHAPED_LONG: [u8; 13] = [31, 31, 34, 40, 42, 51, 46, 46, 42, 42, 42, 39, 39]
+const SHAPED_SHORT: [u8; 13] = [9, 9, 10, 14, 14, 14, 14, 14, 14, 14, 14, 14, 14]
+
+// ---------------------------------------------------------------- codes (4.6.3)
+
+/// A code as a tree. Two numbers for each fork, where to go for a 0 and for a 1: another fork, or with `LEAF` what the
+/// code stands for.
+fn grow(codes: [u32]) -> Vec<u32> {
+    let tree: Vec<u32> = [0, 0]
+    for symbol in 0..codes.len() {
+        let n = codes[symbol] & 31
+        let at: u64 = 0
+        for i in 0..n {
+            let bit = (codes[symbol] >> (4 + n - i) & 1).to_u64()
+            if i + 1 == n { tree[at + bit] = LEAF | symbol.to_u32() } else {
+                if tree[at + bit] == 0 {
+                    tree[at + bit] = tree.len().to_u32()
+                    tree.push(0)
+                    tree.push(0)
+                }
+                at = tree[at + bit].to_u64()
+            }
+        }
+    }
+    tree
+}
+
+const LEAF: u32 = 0x8000_0000
+
+fn read_code(tree: Vec<u32>, mut r: container.BitReader) -> u32 fails { container.BitError } {
+    // The longest has 19 bits. Every row of bits is the start of a code.
+    let bits = r.peek(32)
+    let (at, n) = (0u64, 0u64)
+    while true {
+        let next = tree[at + (bits >> 31).to_u64()]
+        bits = bits << 1
+        n += 1
+        at = next.to_u64()
+        if next & LEAF != 0 { break }
+    }
+    r.skip(n)?
+    at.to_u32() & 0x7FFF_FFFF
+}
+
+// ---------------------------------------------------------------- transforms (4.6.18)
+
+/// From a spectrum of `size` lines to twice as many samples, with a complex Fourier transform of half as many points.
+struct Transform {
+    size: u64
+    /// Where each point goes first.
+    order: Vec<u32> = []
+    /// Cosines and sines: for the steps of the transform, before it, and after it.
+    turn_re: Vec<f32> = []
+    turn_im: Vec<f32> = []
+    before_re: Vec<f32> = []
+    before_im: Vec<f32> = []
+    after_re: Vec<f32> = []
+    after_im: Vec<f32> = []
+}
+
+fn Transform.new(size: u64) -> Transform {
+    let t = Transform { size }
+    let n = size / 2
+    let bits = n.trailing_zeros().to_u32()
+    for i in 0..n {
+        let to: u64 = 0
+        for b in 0..bits { to = to << 1 | i >> b & 1 }
+        t.order.push(to.to_u32())
+        if i < n / 2 {
+            let a = -2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+            t.turn_re.push(std.f64.cos(a).to_f32())
+            t.turn_im.push(std.f64.sin(a).to_f32())
+        }
+        let b = -std.f64.PI * i.to_f64() / size.to_f64()
+        t.before_re.push(std.f64.cos(b).to_f32())
+        t.before_im.push(std.f64.sin(b).to_f32())
+        let c = -std.f64.PI * (i.to_f64() + 0.25) / size.to_f64()
+        t.after_re.push(std.f64.cos(c).to_f32())
+        t.after_im.push(std.f64.sin(c).to_f32())
+    }
+    t
+}
+
+/// `y[n]` is the sum of `x[k] * cos(pi / size * (n + 0.5 + size / 2) * (k + 0.5))`. `re` and `im` are room for it.
+fn Transform.run(t: Transform, x: [f32], mut y: [f32], mut re: [f32], mut im: [f32]) {
+    let (m, q) = (t.size, t.size / 2)
+    for n in 0..q {
+        let (a, b, c, s) = (x[2 * n], x[m - 1 - 2 * n], t.before_re[n], t.before_im[n])
+        let to = t.order[n].to_u64()
+        re[to] = a * c - b * s
+        im[to] = a * s + b * c
+    }
+    let half: u64 = 1
+    while half < q {
+        let step = q / 2 / half
+        let start: u64 = 0
+        while start < q {
+            for k in 0..half {
+                let (c, s, a, b) = (t.turn_re[k * step], t.turn_im[k * step], start + k, start + k + half)
+                let xr = re[b] * c - im[b] * s
+                let xi = re[b] * s + im[b] * c
+                let (ar, ai) = (re[a], im[a])
+                re[b] = ar - xr
+                im[b] = ai - xi
+                re[a] = ar + xr
+                im[a] = ai + xi
+            }
+            start += 2 * half
+        }
+        half *= 2
+    }
+    // What comes out is `u`, whose line 2k is the real part and line m - 1 - 2k the other one, less than 0. The samples
+    // are its second half, that half back to front below 0, its first half the same, and that one below 0.
+    let h = q
+    for k in 0..q {
+        let (c, s) = (t.after_re[k], t.after_im[k])
+        let even = re[k] * c - im[k] * s
+        let odd = -(re[k] * s + im[k] * c)
+        for x in [(2 * k, even), (m - 1 - 2 * k, odd)] {
+            if x.0 >= h {
+                y[x.0 - h] = x.1
+                y[m + h - 1 - x.0] = -x.1
+            } else {
+                y[m + h - 1 - x.0] = -x.1
+                y[m + h + x.0] = -x.1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+/// The half of a window that rises.
+fn sine_window(n: u64) -> Vec<f32> { [std.f64.sin(std.f64.PI / (2 * n).to_f64() * (i.to_f64() + 0.5)).to_f32() for i in 0..n] }
+
+/// The same for the window after Kaiser and Bessel.
+fn kaiser_window(n: u64, alpha: f64) -> Vec<f32> {
+    let kernel: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..n + 1 {
+        let x = (i.to_f64() - n.to_f64() / 2.0) / (n.to_f64() / 2.0)
+        let v = bessel(std.f64.PI * alpha * std.f64.sqrt(std.num.max<f64>(1.0 - x * x, 0.0)))
+        kernel.push(v)
+        total += v
+    }
+    let sum: f64 = 0.0
+    let out: Vec<f32> = []
+    for i in 0..n {
+        sum += kernel[i]
+        out.push(std.f64.sqrt(sum / total).to_f32())
+    }
+    out
+}
+
+fn bessel(x: f64) -> f64 {
+    let (sum, term, y) = (1.0f64, 1.0f64, x * x / 4.0)
+    for k in 1..60 {
+        term = term * (y / (k.to_f64() * k.to_f64()))
+        sum += term
+        if term < sum * 1e-17 { break }
+    }
+    sum
+}
+
+struct Tables {
+    /// For scale factors, then for books 1 to 11.
+    trees: Vec<Vec<u32>>
+    long_bands: Vec<u16>
+    short_bands: Vec<u16>
+    /// `x^(4/3)`.
+    powers: Vec<f32>
+    long: Transform
+    short: Transform
+    /// The halves of windows that rise: sine and Kaiser, long and short.
+    long_sine: Vec<f32>
+    long_kaiser: Vec<f32>
+    short_sine: Vec<f32>
+    short_kaiser: Vec<f32>
+}
+
+/// The largest value with a code is 8191, and four pulses on one line can add 15 each.
+const POWERS: u64 = 8252
+
+fn Tables.new(rate: u8) -> Tables {
+    Tables {
+        trees: [grow(SCALES), grow(SPECTRUM1), grow(SPECTRUM2), grow(SPECTRUM3), grow(SPECTRUM4), grow(SPECTRUM5), grow(SPECTRUM6), grow(SPECTRUM7), grow(SPECTRUM8), grow(SPECTRUM9), grow(SPECTRUM10), grow(SPECTRUM11)]
+        long_bands: long_bands(rate)
+        short_bands: short_bands(rate)
+        powers: [std.f64.pow(i.to_f64(), 4.0 / 3.0).to_f32() for i in 0..POWERS]
+        long: Transform.new(1024)
+        short: Transform.new(128)
+        long_sine: sine_window(1024)
+        long_kaiser: kaiser_window(1024, 4.0)
+        short_sine: sine_window(128)
+        short_kaiser: kaiser_window(128, 6.0)
+    }
+}
+
+fn Tables.bands(t: Tables, is_short: bool) -> [u16] { if is_short { t.short_bands } else { t.long_bands } }
+
+fn Tables.window(t: Tables, is_short: bool, kaiser: bool) -> [f32] { if is_short { if kaiser { t.short_kaiser } else { t.short_sine } } else if kaiser { t.long_kaiser } else { t.long_sine } }

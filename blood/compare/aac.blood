@@ -1,0 +1,75 @@
+/// The other half is `crates/aac/examples/aac.rs`.
+namespace compare.aac
+
+fn put_config(mut o: std.bytes.Bytes, c: aac.Config) { o.push_str("${c.kind} ${c.rate} ${c.channels} ${if c.sbr { "1" } else { "0" }} ${if c.ps { "1" } else { "0" }} ${if c.full_rate is .Some(x) { "$x" } else { "-" }}") }
+
+fn put_frame(mut o: std.bytes.Bytes, mut d: aac.Decoder, frame: [u8]) {
+    match try d.decode(frame) {
+        .Ok(x) => for c in x {
+            let s: u32 = 7
+            for v in c { s = s.wrapping_mul(31).wrapping_add(std.f32.to_bits(v)) }
+            o.push_str(" $s")
+        }
+        .Err(e) => o.push_str(" ${e.message()}")
+    }
+    o.push_str(if d.is_sbr() { " 1" } else { " 0" })
+    for e in d.layout() { o.push_str(" ${match e.part { .Single => "Sce", .Pair => "Cpe", .Low => "Lfe" }}${e.tag}") }
+    o.push_byte('\n')
+}
+
+fn time(d: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, aac.Error } {
+    for _ in 0..7 {
+        let frames = aac.split_adts(d)?
+        let at = std.perf.now_ns()
+        let decoder = aac.Decoder.new(frames[0].config())?
+        let sum: f32 = 0.0
+        for f in frames { sum += decoder.decode(d[f.content.from..f.content.to])?[0][0] }
+        std.sys.Stdio.eprintln("${frames.len()} frames in ${(std.perf.now_ns() - at) / 1000} us ($sum)")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, aac.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let d = std.sys.Fs.read(args[1])?
+        if args[0] == "time" { return time(d)? }
+        let o = std.bytes.Bytes.new()
+        let r = std.bytes.Reader.new(d)
+        // The one for the frames that follow, if its configuration is right.
+        let decoder: Vec<aac.Decoder> = []
+        while r.u32_be() is .Some(n) {
+            let .Some(x) = r.take(n.to_u64()) else { break }
+            let body = x[1..]
+            match x[0] {
+                0 => {
+                    decoder.clear()
+                    match try aac.Config.read(body) {
+                        .Ok(c) => {
+                            put_config(mut o, c)
+                            match try aac.Decoder.new(move c) {
+                                .Ok(d) => decoder.push(move d)
+                                .Err(e) => o.push_str(" ${e.message()}")
+                            }
+                        }
+                        .Err(e) => o.push_str(e.message())
+                    }
+                    o.push_byte('\n')
+                }
+                1 => if !decoder.is_empty() { put_frame(mut o, mut decoder[0], body) }
+                3 => if !decoder.is_empty() { decoder[0].reset() }
+                _ => match try aac.split_adts(body) {
+                    .Ok(frames) => {
+                        put_config(mut o, frames[0].config())
+                        o.push_str(" ${frames.len()} frames\n")
+                        match try aac.Decoder.new(frames[0].config()) {
+                            .Ok(k) => for f in frames { put_frame(mut o, mut k, body[f.content.from..f.content.to]) }
+                            .Err(e) => o.push_str(" ${e.message()}\n")
+                        }
+                    }
+                    .Err(e) => o.push_str("${e.message()}\n")
+                }
+            }
+        }
+        std.sys.Stdio.write_out(o)?
+    }
+}

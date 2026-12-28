@@ -1,0 +1,7 @@
+/// Decodes AAC-LC sound (ISO/IEC 14496-3). Ported from `crates/aac` (MIT OR Apache-2.0), without its encoder, which
+/// Flicks doesn't use.
+Package {
+    name: "aac"
+    caps: []
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }]
+}

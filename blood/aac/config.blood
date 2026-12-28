@@ -1,0 +1,232 @@
+/// What a stream says about itself: the `AudioSpecificConfig` of a film (ISO/IEC 14496-3, 1.6.2.1), or the head before
+/// each frame of an ADTS file (1.A.2.2).
+///
+/// Ported from `crates/aac/src/config.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace aac
+
+@derive(Eq, Show)
+pub enum Error {
+    Config { message: str }
+    Unsupported { what: str }
+    Stream { message: str }
+    /// It ends too soon.
+    End
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Config { message } => "invalid configuration: $message"
+        .Unsupported { what } => "unsupported feature: $what"
+        .Stream { message } => "invalid bitstream: $message"
+        .End => "unexpected end of access unit"
+    }
+}
+
+/// By the number a stream has for them.
+pub const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// The tables for a rate that isn't one of them (4.5.4).
+fn table_for(rate: u32) -> u8 {
+    let table: u8 = 0
+    for least in [92017u32, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391] {
+        if rate >= least { break }
+        table += 1
+    }
+    table
+}
+
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Single
+    Pair
+    /// The channel for low sounds.
+    Low
+}
+
+pub fn Part.channels(p: Part) -> u64 { if p == .Pair { 2 } else { 1 } }
+
+/// One or two channels that are stored together.
+@derive(Copy, Eq, Show)
+pub struct Element { part: Part, tag: u8 }
+
+fn count_channels(l: Vec<Element>) -> u64 {
+    let n: u64 = 0
+    for e in l { n += e.part.channels() }
+    n
+}
+
+/// The channels of a stream that has none of the usual numbers for them (4.4.1.1).
+@derive(Eq, Show)
+pub struct Program {
+    /// Front, side, back, then low.
+    layout: Vec<Element> = []
+    /// All it says, to know whether another one is the same.
+    priv said: Vec<u8> = []
+}
+
+fn Program.read(mut r: container.BitReader) -> Program fails { container.BitError } {
+    let p = Program {}
+    // Its tag, the kind of AAC, the rate.
+    for n in [4u32, 2, 4] { p.said.push(r.read_bits(n)?.to_u8()) }
+    // How many of each: front, side, back, low, data, coupled.
+    let counts: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    let widths: [u32; 6] = [4, 4, 4, 2, 3, 4]
+    for i in 0..6 {
+        counts[i] = r.read_bits(widths[i])?
+        p.said.push(counts[i].to_u8())
+    }
+    // How to make fewer channels of it.
+    for n in [4u64, 4, 3] { if r.read_bit()? { r.skip(n)? } }
+    for i in 0..6 {
+        for _ in 0..counts[i] {
+            // Whether it is a pair; for the coupled ones, something else.
+            let pair = (i < 3 || i == 5) && r.read_bit()?
+            let tag = r.read_bits(4)?.to_u8()
+            p.said.push(tag | if pair { 16 } else { 0 })
+            if i < 4 { p.layout.push(Element { part: if i == 3 { .Low } else if pair { .Pair } else { .Single }, tag }) }
+        }
+    }
+    r.byte_align()
+    for _ in 0..r.read_bits(8)? { p.said.push(r.read_bits(8)?.to_u8()) }
+    p
+}
+
+/// The channels by the number for them, or none if it isn't known. 11 and 12 are of a later edition (14496-3, Amd 4).
+pub fn layout_of(config: u8) -> Vec<Element> {
+    let one = Element { part: .Single, tag: 0 }
+    let two = Element { part: .Pair, tag: 0 }
+    let low = Element { part: .Low, tag: 0 }
+    let one_more = Element { part: .Single, tag: 1 }
+    let two_more = Element { part: .Pair, tag: 1 }
+    match config {
+        1 => [one]
+        2 => [two]
+        3 => [one, two]
+        4 => [one, two, one_more]
+        5 => [one, two, two_more]
+        6 => [one, two, two_more, low]
+        7 | 12 => [one, two, two_more, Element { part: .Pair, tag: 2 }, low]
+        11 => [one, two, two_more, one_more, low]
+        _ => []
+    }
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    /// 2 is AAC-LC, the only one that is decoded.
+    kind: u8 = 2
+    rate: u32
+    /// Which tables are for the rate.
+    priv table: u8
+    /// 1 to 7, 11 or 12. With 0, `program` says it.
+    channels: u8
+    program: Option<Program> = .None
+    /// HE-AAC: it has the upper half of the sound too, which isn't decoded, and with that one the rate is `full_rate`.
+    sbr: bool = false
+    /// It makes two channels of one.
+    ps: bool = false
+    full_rate: Option<u32> = .None
+}
+
+/// 31 means that more bits follow.
+fn read_kind(mut r: container.BitReader) -> u8 fails { container.BitError } {
+    let kind = r.read_bits(5)?.to_u8()
+    if kind == 31 { 32 + r.read_bits(6)?.to_u8() } else { kind }
+}
+
+/// The rate and the tables for it.
+fn read_rate(mut r: container.BitReader) -> (u32, u8) fails { container.BitError, Error } {
+    let i = r.read_bits(4)?.to_u8()
+    if i == 15 {
+        let rate = r.read_bits(24)?
+        return (rate, table_for(rate))
+    }
+    if i > 12 { fail Error.Config { message: "reserved sampling frequency index" } }
+    (RATES[i.to_u64()], i)
+}
+
+pub fn Config.read(d: [u8]) -> Config fails { Error } { try { read_config(d)? } catch { container.BitError.Eof | container.BitError.InvalidExpGolomb | container.BitError.InvalidNalLengthSize => fail Error.End, _ => ? } }
+
+fn read_config(d: [u8]) -> Config fails { container.BitError, Error } {
+    let r = container.BitReader.new(d)
+    let kind = read_kind(mut r)?
+    let (rate, table) = read_rate(mut r)?
+    let c = Config { rate, table, channels: r.read_bits(4)?.to_u8() }
+    if kind == 5 || kind == 29 {
+        c.sbr = true
+        c.ps = kind == 29
+        c.full_rate = .Some(read_rate(mut r)?.0)
+        kind = read_kind(mut r)?
+    }
+    if kind != 2 { fail Error.Unsupported { what: match kind { 1 => "AAC Main profile", 3 => "AAC SSR profile", 4 => "AAC LTP profile", 23 => "AAC-LD", 39 => "AAC-ELD", _ => "audio object type other than AAC LC" } } }
+    let short = r.read_bit()?
+    // A delay.
+    if r.read_bit()? { r.skip(14)? }
+    r.skip(1)?
+    if c.channels == 0 { c.program = .Some(Program.read(mut r)?) }
+    if short { fail Error.Unsupported { what: "960-sample frames" } }
+    if count_channels(c.layout()) == 0 { fail Error.Config { message: "no channels" } }
+    c
+}
+
+/// The bytes that say AAC-LC with this rate, one of `RATES`, and up to 7 channels.
+pub fn config_bytes(rate: u8, channels: u8) -> [u8; 2] { [2 << 3 | rate >> 1, (rate & 1) << 7 | channels << 3] }
+
+/// What is stored together, in the order the channels come out.
+pub fn Config.layout(c: Config) -> Vec<Element> { if c.channels == 0 && c.program is .Some(p) { p.layout.clone() } else { layout_of(c.channels) } }
+
+/// A frame of an ADTS file. What it holds is `content`.
+@derive(Copy, Eq, Show)
+pub struct AdtsFrame {
+    kind: u8
+    /// An index of `RATES`.
+    rate: u8
+    /// As in `Config`.
+    channels: u8
+    content: container.Span
+}
+
+/// For a decoder. Without a number for the channels, the first frame says them.
+pub fn AdtsFrame.config(f: AdtsFrame) -> Config { Config { kind: f.kind, rate: RATES[f.rate.to_u64()], table: f.rate, channels: f.channels } }
+
+fn AdtsFrame.read(d: [u8], at: u64) -> AdtsFrame fails { Error } { try { read_adts(d, at)? } catch { container.BitError.Eof | container.BitError.InvalidExpGolomb | container.BitError.InvalidNalLengthSize => fail Error.End, _ => ? } }
+
+fn read_adts(d: [u8], at: u64) -> AdtsFrame fails { container.BitError, Error } {
+    let r = container.BitReader.new(d[at..])
+    if r.read_bits(12)? != 0xFFF { fail Error.Stream { message: "missing ADTS syncword" } }
+    r.skip(1)?
+    if r.read_bits(2)? != 0 { fail Error.Stream { message: "ADTS layer must be 0" } }
+    // A sum of two bytes follows the head if this isn't set.
+    let head: u64 = if r.read_bit()? { 7 } else { 9 }
+    let f = AdtsFrame { kind: r.read_bits(2)?.to_u8() + 1, rate: r.read_bits(4)?.to_u8(), channels: 0, content: container.Span { from: at, to: at } }
+    if f.rate > 12 { fail Error.Stream { message: "invalid ADTS sampling frequency index" } }
+    r.skip(1)?
+    f.channels = r.read_bits(3)?.to_u8()
+    r.skip(4)?
+    let length = r.read_bits(13)?.to_u64()
+    r.skip(13)?
+    if length < head { fail Error.Stream { message: "ADTS frame shorter than its header" } }
+    f.content = container.Span { from: at + head, to: at + length }
+    f
+}
+
+/// The frames of an ADTS file, up to the first that is wrong or cut off.
+pub fn split_adts(d: [u8]) -> Vec<AdtsFrame> fails { Error } {
+    let out: Vec<AdtsFrame> = []
+    let at: u64 = 0
+    while d.len() - at >= 7 {
+        match try AdtsFrame.read(d, at) {
+            .Ok(f) => {
+                if f.content.to > d.len() { break }
+                out.push(f)
+                at = f.content.to
+            }
+            .Err(e) => {
+                if !out.is_empty() { break }
+                fail e
+            }
+        }
+    }
+    if out.is_empty() { fail Error.Stream { message: "no ADTS frames" } }
+    out
+}

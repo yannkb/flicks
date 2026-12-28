@@ -19,7 +19,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 |---|---|---|---|---|
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
-| 3 | `aac`, `ac3`, `opus` | 16,886 | yes | |
+| 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
@@ -72,3 +72,11 @@ Bugs of the Rust reader that the port still has, so that both can be compared. T
 - A transport packet sent twice, which H.222.0 allows, counts twice (seen in the code, not tried).
 
 `compare/films.py` makes and damages the films.
+
+AAC, against the same decoder in Rust (28/12/2026):
+
+- 682,000 frames and files give the same samples, bit for bit, or the same error; 427,000 of them are decoded. They come from 57 files made by ffmpeg and Apple's encoder, from made-up frames that use every part of AAC-LC, and from damaged copies of both. None ends the program.
+- 10 minutes of stereo decode in 1.13 to 1.18 s (Rust 1.17 to 1.20).
+- Three made-up sounds of 393 bytes and what they decode to are in the tests. Broken on purpose in 14 ways, one at a time, the decoder fails a test each time.
+
+`compare/sounds.py` makes and damages the sounds.
