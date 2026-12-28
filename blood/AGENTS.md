@@ -1,0 +1,21 @@
+# Flicks in Blood
+
+Read `README.md` first: the rules of the port, the order of the crates and what was measured. The `AGENTS.md` above this folder is for the Rust code.
+
+## Goals
+
+1. **Never stops on a bad file.** 0 crashes on damaged and random input: run both halves of `compare/` on what `compare/*.py` makes.
+2. **Same result as Rust.** 0 differences on the same input, but for those listed in `README.md`: `cmp` of the two outputs.
+3. **Tests notice what breaks.** At least 95% (guess) of the breaks made on purpose that change the output fail `blood test`. Now: 40 of 42 for AC-3, all but two of more than 130 for Opus.
+4. **As fast as Rust.** At most 1.25 times its time (guess) for 10 minutes of sound, and never more than 3 times for anything: `time` of both halves. Now 0.6 to 1.1 for sound.
+5. **All of Flicks.** 24 crates in 9 steps. Now: 3 steps.
+
+When they conflict, the lower number wins (guess, until the owner says otherwise).
+
+## Principles
+
+- One crate at a time: port, compare, break on purpose, review by someone who hasn't seen the work, then commit.
+- A bug that Rust has as well stays until the Rust half is gone, and is listed in `README.md`. Decided against: fixing on the way, which would make the outputs differ.
+- Only what Flicks uses is ported. Decided against: encoders, other rates and settings that nothing calls.
+- Known values in tests come from the Rust decoder, never from the port.
+- The user interface uses `pkg/ui` of Blood. Decided against: waiting for a port of Rune.
