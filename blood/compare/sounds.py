@@ -1,8 +1,9 @@
-"""Makes sounds for the comparison of decoders: `sounds.py aac OUT SEED COUNT [FILE.aac...]`, or `ac3` with its files.
+"""Makes sounds for the comparison of decoders: `sounds.py aac OUT SEED COUNT [FILE.aac...]`, or `ac3` with its files,
+or `opus` with Ogg files and those of the standard's test (`.bit`).
 
 What it writes is a list of records, each after its length in 4 bytes: a byte that says what it is, then its content.
 0 is a configuration for a new decoder, 1 a frame for it, 2 a whole ADTS or AC-3 file, 3 nothing: the decoder forgets the
-frame before.
+frame before. For Opus: 0 is a head for a new decoder, 1 a packet for it, 2 the head that MP4 has.
 """
 
 import random
@@ -867,5 +868,109 @@ def ac3(out, seed, count, files):
             o.write(record(1, x))
 
 
+# Opus: any bytes are a frame, so random ones use every part of it. The first says how it is stored.
+
+
+def opus_size(n):
+    return bytes([n]) if n < 252 else bytes([252 + (n & 3), (n - 252 - (n & 3)) // 4])
+
+
+def opus_count(r, kind):
+    # In 2.5 ms.
+    long = [4, 8, 16, 24][kind & 3] if kind < 12 else [4, 8][kind & 1] if kind < 16 else 1 << (kind & 3)
+    return min(48 // long, r.choice([1, 1, 1, 2, 2, r.randint(1, 6)]))
+
+
+def opus_packet(r, kind, stereo, inner, most, count):
+    """`kind` is 0 to 31, `count` how many frames it has. If it is `inner`, it says how long it is."""
+    size = lambda: r.choice([0, 1, 2, 3, 1275, r.randrange(1276)]) if r.random() < 0.03 else r.randrange(2, most)
+    how = r.choice([[0, 0, 3], [1, 2, 3]][count - 1]) if count < 3 else 3
+    head = bytes([kind << 3 | stereo << 2 | how])
+    same = how == 1 or how == 3 and r.randrange(2)
+    sizes = [size()] * count if same else [size() for _ in range(count)]
+    unused = b""
+    if how == 3:
+        n = r.choice([0, 0, 1, 3, 254, 255, 256, 600])
+        fewer = (n - 1) // 255 if n else 0
+        head += bytes([count | (n > 0) << 6 | (not same) << 7]) + (b"\xff" * fewer + bytes([n - 1 - 255 * fewer]) if n else b"")
+        unused = bytes(max(0, n - 1 - fewer))
+    if not same:
+        head += b"".join(map(opus_size, sizes[:-1]))
+    if inner:
+        head += opus_size(sizes[-1])
+    return head + b"".join(map(r.randbytes, sizes)) + unused
+
+
+def opus_head(channels, gain, family, streams=1, pairs=0, mapping=b""):
+    d = b"OpusHead\1" + struct.pack("<BHIhB", channels, 312, 48000, gain, family)
+    return d + (bytes([streams, pairs]) + mapping if family else b"")
+
+
+def split_opus(d):
+    """The head and the packets of a file."""
+    if d[:4] != b"OggS":
+        at, out = 0, [opus_head(2, 0, 0)]
+        while at + 8 <= len(d):
+            n = struct.unpack(">I", d[at : at + 4])[0]
+            out.append(d[at + 8 : at + 8 + n])
+            at += 8 + n
+        return out
+    at, out, part = 0, [], b""
+    while at < len(d):
+        sizes = d[at + 27 : at + 27 + d[at + 26]]
+        at += 27 + d[at + 26]
+        for n in sizes:
+            part += d[at : at + n]
+            at += n
+            if n < 255:
+                out.append(part)
+                part = b""
+    return out[:1] + out[2:]
+
+
+def opus(out, seed, count, files):
+    r = random.Random(seed)
+    real = [split_opus(Path(f).read_bytes()) for f in files]
+    with open(out, "wb") as o:
+        for d in real if seed == 1 else []:
+            o.write(record(0, d[0]))
+            o.writelines(record(1, x) for x in d[1:])
+        for _ in range(count):
+            family = r.choice([0, 0, 0, 1, 255])
+            streams = 1 if family == 0 else r.randint(1, 4)
+            pairs = r.randrange(2) if family == 0 else r.randint(0, streams)
+            channels = pairs + 1 if family == 0 else r.randint(1, 8)
+            mapping = bytes(r.choice([255, r.randrange(streams + pairs), r.randrange(streams + pairs)]) for _ in range(channels))
+            head = opus_head(channels, r.choice([0, 0, 0, 256, -2000, r.randrange(-32768, 32768)]), family, streams, pairs, mapping)
+            o.write(record(0, head))
+            most = r.choice([12, 40, 120, 400, 1276])
+            kinds, stereo = [r.randrange(32) for _ in range(r.randint(1, 3))], r.randrange(2)
+            for _ in range(30):
+                if r.random() < 0.2:
+                    stereo ^= 1
+                kind = r.choice(kinds)
+                if r.random() < 0.04:
+                    o.write(record(1, b"") * r.choice([1, 1, 1, 3, 9]))
+                    continue
+                count, parts = opus_count(r, kind), b""
+                for i in range(streams):
+                    # They have to be as long as the first, but for some.
+                    if i and r.random() < 0.05:
+                        kind = r.randrange(32)
+                        count = opus_count(r, kind)
+                    parts += opus_packet(r, kind, stereo ^ (r.random() < 0.1), i + 1 < streams, most, count)
+                o.write(record(1, damage(r, parts) if r.random() < 0.1 else parts))
+            if real:
+                d = r.choice(real)
+                at = r.randrange(1, max(2, len(d) - 12))
+                o.write(record(0, d[0] if r.random() < 0.8 else head))
+                for x in d[at : at + 12]:
+                    o.write(record(1, damage(r, x) if r.random() < 0.4 else x if r.random() < 0.95 else b""))
+            o.write(record(0, damage(r, head)))
+            o.write(record(1, r.randbytes(r.randrange(200))))
+            box = b"\0" + struct.pack(">BHIhB", channels, 312, 48000, 0, family) + (head[19:] if family else b"")
+            o.write(record(2, box if r.randrange(2) else damage(r, box)))
+
+
 if __name__ == "__main__":
-    {"aac": aac, "ac3": ac3}[sys.argv[1]](sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])
+    {"aac": aac, "ac3": ac3, "opus": opus}[sys.argv[1]](sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])

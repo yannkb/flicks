@@ -19,7 +19,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 |---|---|---|---|---|
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
-| 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done |
+| 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
@@ -88,5 +88,15 @@ AC-3 and E-AC-3, against the same decoder in Rust (28/12/2026):
 Not there: the control of the dynamic range, which Flicks turns off, enhanced coupling and the adaptive hybrid transform, which Rust refuses as well.
 
 A suspected bug of the Rust decoder that the port still has: a ratio kept for a channel that isn't used any more counts when all ratios are 0, which should mean that nothing is stored (not checked against the standard).
+
+Opus, against the same decoder in Rust (28/12/2026):
+
+- 1,220,000 heads and packets give the same samples, bit for bit, or the same error; 1,001,000 of them are decoded. They come from 79 files made by ffmpeg, the 12 test files of RFC 8251, random packets with up to four streams, lost packets, and damaged copies. None ends the program.
+- For that, two functions of the Rust copy (`exp2` and `cos` of 32 bits) are rounded from 64 bits, as in the port: Apple's own differ in the last bit. Against the crate as it is, no 120 samples in a row differ by more than 5 millionths of the loudest of them.
+- All 20,075 packets of the RFC 8251 files leave the reader in the state that the files give.
+- 10 minutes decode faster than in Rust: stereo music in 2.2 s (Rust 3.5), speech in 1.1 s (Rust 1.5), six channels in 6.3 s (Rust 9.4).
+- 18 made-up sounds and what Rust makes of them are in the tests. Of more than 130 ways to break the decoder on purpose that change what it gives, the tests miss two, and the comparison sees those.
+
+Not there: other rates than 48 kHz, the copy of a lost packet that the next one can have (FEC), and leaving out the first samples, which is up to the player. Each new decoder makes its tables again, in 0.4 ms.
 
 `compare/sounds.py` makes and damages the sounds.

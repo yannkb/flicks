@@ -1,0 +1,242 @@
+/// The arithmetic of SILK, and how the shape of a voice becomes a filter (RFC 6716, 4.2.7.5; RFC 8251, 6 and 7).
+///
+/// Ported from `crates/opus/src/silk/lpc.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+/// Most numbers in a filter: 16 for wide sound, else 10.
+const ORDER: u64 = 16
+
+// Products of numbers of 32 bits. They are the high part, and round to below.
+
+@inline
+fn times_16(a: i32, b: i32) -> i32 { (a.to_i64() * b.to_i16().to_i64() >> 16).to_i32() }
+
+@inline
+fn times_32(a: i32, b: i32) -> i32 { (a.to_i64() * b.to_i64() >> 16).to_i32() }
+
+@inline
+fn times_top(a: i32, b: i32) -> i32 { (a.to_i64() * b.to_i64() >> 32).to_i32() }
+
+@inline
+@overflow(wrap)
+fn round_off(a: i32, bits: i32) -> i32 { ((a >> (bits - 1)) + 1) >> 1 }
+
+@inline
+fn round_off_64(a: i64, bits: i64) -> i64 { ((a >> (bits - 1)) + 1) >> 1 }
+
+@inline
+fn to_sample(a: i32) -> i32 { std.num.clamp<i32>(a, -32768, 32767) }
+
+/// Moves the highest bit of a number to bit 30. Gives how far.
+@inline
+fn raise(mut a: i32) -> i32 {
+    let by = a.unsigned_abs().leading_zeros().to_i32() - 1
+    a = a << by
+    by
+}
+
+/// `a` times 2 to the power of `bits`, or less for below 0, with the limits of 32 bits.
+@inline
+fn scale(a: i32, bits: i32) -> i32 {
+    if bits < -31 { return 0 }
+    if bits < 0 { return a >> -bits }
+    std.num.clamp<i32>(a, -0x8000_0000 >> bits, 0x7FFF_FFFF >> bits) << bits
+}
+
+/// About `2^bits / a`.
+@overflow(wrap)
+fn inverse(a: i32, bits: i32) -> i32 {
+    let x = a
+    let by = raise(mut x)
+    let y = 0x1FFF_FFFF / (x >> 16)
+    let error = (0x2000_0000i32 - times_16(x, y)) << 3
+    scale((y << 16) + times_32(error, y), bits + by - 61)
+}
+
+/// About `a * 2^16 / b`.
+@overflow(wrap)
+fn ratio(a: i32, b: i32) -> i32 {
+    let (x, y) = (a, b)
+    let (by_x, by_y) = (raise(mut x), raise(mut y))
+    let z = 0x1FFF_FFFF / (y >> 16)
+    let v = times_16(x, z)
+    x -= times_top(y, v) << 3
+    scale(v + times_16(x, z), by_y - by_x - 13)
+}
+
+/// About the root of `a`, which is above 0.
+fn rough_root(a: i32) -> i32 {
+    let zeros = a.to_u32().leading_zeros()
+    let y: i32 = (if zeros & 1 != 0 { 32768 } else { 46214 }) >> (zeros >> 1).to_i32()
+    y + times_16(y, 213 * (a.to_u32() << zeros >> 24 & 0x7F).to_i32())
+}
+
+/// Turns what was read for the shape into where its parts are, from 0 to 32768. `wide` is 1 for 16 numbers.
+fn find_shape(first: u64, more: [i32; 16], wide: u64) -> [i32; 16] {
+    let n: u64 = if wide == 1 { 16 } else { 10 }
+    let mean = SHAPES[wide][first]
+    let (off, after) = ([0i32; 16], 0i32)
+    for i in 0..n {
+        let k = n - 1 - i
+        let v = more[k] << 10
+        v -= if v > 0 { 102 } else if v < 0 { -102 } else { 0 }
+        let kept = if i == 0 { 0 } else { after * SHAPE_KEPT[wide][SHAPE_KEPT_WAYS[wide][first][k].to_u64()][k] >> 8 }
+        after = kept + times_16(v, if wide == 1 { 9830 } else { 11796 })
+        off[k] = after
+    }
+    let out: [i32; 16] = [0; 16]
+    for k in 0..n {
+        // Parts near others move less.
+        let below = mean[k] - if k == 0 { 0 } else { mean[k - 1] }
+        let above = (if k + 1 == n { 256 } else { mean[k + 1] }) - mean[k]
+        let weight = 1024 / std.num.max<i32>(below, 1) + 1024 / std.num.max<i32>(above, 1)
+        out[k] = std.num.clamp<i32>((mean[k] << 7) + (off[k] << 14) / rough_root(std.num.min<i32>(weight, 32767) << 16), 0, 32767)
+    }
+    keep_apart(mut out, n, SHAPE_APART[wide])
+    out
+}
+
+/// Moves parts that are too near to each other, the nearest first (4.2.7.5.4).
+fn keep_apart(mut x: [i32; 16], n: u64, apart: [i32; 17]) {
+    for _ in 0..20 {
+        let (least, at) = (0x7FFF_FFFFi32, 0u64)
+        for i in 0..n + 1 {
+            let d = (if i == n { 32768 } else { x[i] }) - (if i == 0 { 0 } else { x[i - 1] }) - apart[i]
+            if d < least {
+                least = d
+                at = i
+            }
+        }
+        if least >= 0 { return }
+        if at == 0 { x[0] = apart[0] } else if at == n { x[n - 1] = 32768 - apart[n] } else {
+            let (low, high, half) = (0i32, 32768i32, apart[at] >> 1)
+            for i in 0..at { low += apart[i] }
+            for i in at + 1..n + 1 { high -= apart[i] }
+            low += half
+            high -= half
+            let middle = (x[at - 1] + x[at] + 1) >> 1
+            middle = if low > high { std.num.clamp<i32>(middle, high, low) } else { std.num.clamp<i32>(middle, low, high) }
+            x[at - 1] = middle - half
+            x[at] = x[at - 1] + apart[at]
+        }
+    }
+    // It doesn't end well: all from one side, then from the other.
+    let sorted = x[..n].to_vec()
+    std.slice.sort_i32(mut sorted)
+    for i in 0..n { x[i] = std.num.max<i32>(sorted[i], if i == 0 { apart[0] } else { to_sample(x[i - 1] + apart[i]) }) }
+    for i in 0..n {
+        let k = n - 1 - i
+        x[k] = std.num.min<i32>(x[k], (if i == 0 { 32768 } else { x[k + 1] }) - apart[k + 1])
+    }
+}
+
+/// Makes the later numbers of a filter smaller, so that it sounds less sharp.
+@overflow(wrap)
+fn soften(mut a: [i32; 16], n: u64, by: i32) {
+    let now = by
+    for i in 0..n {
+        a[i] = round_off(now * a[i], 16)
+        now += round_off(now * (by - 65536), 16)
+    }
+}
+
+/// The same for numbers with more digits.
+@overflow(wrap)
+fn soften_exact(mut a: [i32; 16], n: u64, by: i32) {
+    let now = by
+    for i in 0..n {
+        a[i] = times_32(now, a[i])
+        now += round_off(now * (by - 65536), 16)
+    }
+}
+
+/// The filter of a shape, in 4096ths (4.2.7.5.6 to 4.2.7.5.8).
+fn find_filter(shape: [i32; 16], n: u64) -> [i32; 16] {
+    let order = SHAPE_ORDER[if n == 16 { 1 } else { 0 }]
+    let cosines: [i64; 16] = [0; 16]
+    for k in 0..n {
+        let (i, part) = ((shape[k] >> 8).to_u64(), shape[k] & 255)
+        cosines[order[k]] = (COSINES[i] * 256 + (COSINES[i + 1] - COSINES[i]) * part + 4 >> 3).to_i64()
+    }
+    let (p, q) = (product(cosines, 0, n / 2), product(cosines, 1, n / 2))
+    let exact: [i32; 16] = [0; 16]
+    for k in 0..n / 2 {
+        let (a, b) = (p[k + 1] + p[k], q[k + 1] - q[k])
+        exact[k] = (-b - a).to_i32()
+        exact[n - 1 - k] = (b - a).to_i32()
+    }
+    let out: [i32; 16] = [0; 16]
+    for i in 0..11 {
+        let (most, at) = (0u32, 0u64)
+        for k in 0..n {
+            if exact[k].unsigned_abs() > most {
+                most = exact[k].unsigned_abs()
+                at = k
+            }
+        }
+        if i == 10 {
+            // Still too large.
+            for k in 0..n { exact[k] = to_sample(round_off(exact[k], 5)) << 5 }
+            break
+        }
+        let limit = std.num.min<i32>(((most >> 4) + 1 >> 1).to_i32(), 163838)
+        if limit <= 32767 { break }
+        soften_exact(mut exact, n, 65470 - ((limit - 32767) << 14) / (limit * (at.to_i32() + 1) >> 2))
+    }
+    for k in 0..n { out[k] = round_off(exact[k], 5) }
+    // A filter that would grow without end is made softer until it doesn't.
+    for i in 0..16i32 {
+        if is_stable(out, n) { break }
+        soften_exact(mut exact, n, 65536 - (2i32 << i))
+        for k in 0..n { out[k] = round_off(exact[k], 5) }
+    }
+    out
+}
+
+/// Multiplies `1 - 2 cos x + x^2` of every second cosine from `from` on.
+fn product(cosines: [i64; 16], from: u64, n: u64) -> [i64; 10] {
+    let out: [i64; 10] = [0; 10]
+    out[0] = 65536
+    out[1] = -cosines[from]
+    for k in 1..n {
+        let c = cosines[from + 2 * k]
+        out[k + 1] = 2 * out[k - 1] - (c * out[k] + 32768 >> 16)
+        let i = k
+        while i >= 2 {
+            out[i] += out[i - 2] - (c * out[i - 1] + 32768 >> 16)
+            i -= 1
+        }
+        out[1] -= c
+    }
+    out
+}
+
+fn is_stable(filter: [i32; 16], n: u64) -> bool {
+    let (a, sum) = ([0i32; 16], 0i32)
+    for k in 0..n {
+        sum += filter[k]
+        a[k] = filter[k] << 12
+    }
+    if sum >= 4096 { return false }
+    let gain: i32 = 1 << 30
+    for i in 0..n {
+        // Takes off the last number, and changes the others as if it had never been there.
+        let k = n - 1 - i
+        if a[k].unsigned_abs() > 16773022 { return false }
+        let last = -(a[k] << 7)
+        let left = (1i32 << 30) - times_top(last, last)
+        gain = times_top(gain, left) << 2
+        if gain < 107374 { return false }
+        let bits = bits_of(left.unsigned_abs()).to_i32()
+        let by = inverse(left, bits + 30).to_i64()
+        for j in 0..(k + 1) / 2 {
+            let (x, y) = (a[j], a[k - 1 - j])
+            let u = round_off_64(x.saturating_sub(round_off_64(y.to_i64() * last.to_i64(), 31).to_i32()).to_i64() * by, bits.to_i64())
+            let v = round_off_64(y.saturating_sub(round_off_64(x.to_i64() * last.to_i64(), 31).to_i32()).to_i64() * by, bits.to_i64())
+            if u != u.to_i32().to_i64() || v != v.to_i32().to_i64() { return false }
+            a[j] = u.to_i32()
+            a[k - 1 - j] = v.to_i32()
+        }
+    }
+    true
+}

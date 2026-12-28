@@ -1,0 +1,550 @@
+/// The shape of each band: lines whose squares add up to 1 (RFC 6716, 4.3.4 and 4.3.5).
+///
+/// Ported from `crates/opus/src/celt/bands.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+/// Most lines of a frame, and where those of the right channel begin.
+const LINES: u64 = 960
+const HALF_ROOT: f32 = 0.70710678
+
+struct Shapes {
+    lines: Vec<f32>
+    /// Which short blocks have something, for each band left and right.
+    filled: [[u32; 2]; 21] = [[0; 2]; 21]
+    /// The bands so far, as loud as their number of lines: higher ones without pulses are like them.
+    lower: Vec<f32>
+    /// Those that the band now may be like.
+    model: Vec<f32>
+    pulses: Vec<i32>
+    spare: Vec<f32>
+    noise: u32 = 0
+    // About the frame and the band now.
+    spread: u64 = 0
+    upright: bool = false
+    together: bool = false
+    band: u64 = 0
+    finer: i32 = 0
+    left: i32 = 0
+}
+
+fn Shapes.new() -> Shapes {
+    let zeros = std.Vec.filled(2 * LINES, 0.0f32)
+    let few = std.Vec.filled(176, 0.0f32)
+    Shapes { lines: zeros.clone(), lower: zeros, model: few.clone(), pulses: std.Vec.filled(176, 0i32), spare: few }
+}
+
+/// How a frame is stored.
+@derive(Copy)
+struct Plan {
+    start: u64
+    end: u64
+    channels: u64
+    /// It has `120 << long` lines.
+    long: i32
+    /// In blocks of 120.
+    short: bool
+    /// How far pulses are spread to other lines: 0 is not at all.
+    spread: u64
+    finer: [i32; 21]
+    /// Left and right are never opposites.
+    upright: bool
+}
+
+@inline
+@overflow(wrap)
+fn next_noise(x: u32) -> u32 { x * 1664525 + 1013904223 }
+
+/// Makes the squares of `n` lines add up to that of `loud`.
+fn level(mut x: Vec<f32>, at: u64, n: u64, loud: f32) {
+    let sum: f32 = 0.0
+    for i in at..at + n { sum += x[i] * x[i] }
+    let g = loud / std.f32.sqrt(1e-15 + sum)
+    for i in at..at + n { x[i] = x[i] * g }
+}
+
+/// Reads where `count` pulses are on `n` lines, by the number of that way among all (4.3.4.2). Gives the sum of their squares.
+fn read_pulses(mut r: Range, ways: Vec<u32>, n: u64, count: u64, mut out: Vec<i32>) -> f32 {
+    let k = count
+    let which = r.below(ways[n * 129 + k])
+    let sum: f32 = 0.0
+    for i in 0..n {
+        if k == 0 {
+            out[i] = 0
+            continue
+        }
+        // Ways for the lines after this one, if it has nothing. Half of the others are below 0.
+        let after = (n - 1 - i) * 129
+        let none = ways[after + k]
+        let some = (ways[after + 129 + k] - none) / 2
+        let below = which >= none + some
+        if below { which -= none + some }
+        let before = k
+        while some > which && k > 0 {
+            k -= 1
+            some -= ways[after + k]
+        }
+        which -= std.num.min<u32>(some, which)
+        let v = (before - k).to_i32()
+        out[i] = if below { -v } else { v }
+        sum += (v * v).to_f32()
+    }
+    sum
+}
+
+fn rotate(mut x: Vec<f32>, at: u64, n: u64, step: u64, c: f32, s: f32) {
+    if n <= step { return }
+    for i in at..at + n - step { rotate_pair(mut x, i, i + step, c, s) }
+    if n <= 2 * step { return }
+    let i = at + n - 2 * step
+    while i > at {
+        i -= 1
+        rotate_pair(mut x, i, i + step, c, s)
+    }
+}
+
+@inline
+fn rotate_pair(mut x: Vec<f32>, i: u64, j: u64, c: f32, s: f32) {
+    let (a, b) = (x[i], x[j])
+    x[j] = c * b + s * a
+    x[i] = c * a + -s * b
+}
+
+/// Spreads few pulses to all lines (4.3.4.3).
+fn smear(mut x: Vec<f32>, at: u64, n: u64, blocks: u64, k: u64, spread: u64) {
+    if 2 * k >= n || spread == 0 { return }
+    let g = n.to_f32() / (n + (4 - spread) * 5 * k).to_f32()
+    let angle: f32 = 0.5 * g * g
+    let quarter: f32 = 0.5 * 3.14159265
+    let (c, s) = (cosine(quarter * angle), cosine(quarter * (1.0 - angle)))
+    // Far ones too, about as far as the root of all.
+    let far: u64 = 0
+    if n >= 8 * blocks {
+        far = 1
+        while (far * far + far) * blocks + blocks / 4 < n { far += 1 }
+    }
+    let each = n / blocks
+    for b in 0..blocks {
+        if far != 0 { rotate(mut x, at + b * each, each, far, s, c) }
+        rotate(mut x, at + b * each, each, 1, c, s)
+    }
+}
+
+/// Rounded from more digits: the last bit differs between systems otherwise.
+fn cosine(x: f32) -> f32 { std.f64.cos(x.to_f64()).to_f32() }
+
+fn power_of_2(x: f32) -> f32 { std.f64.exp2(x.to_f64()).to_f32() }
+
+/// Turns lines next to each other into two that are finer in time, or back.
+fn mix_pairs(mut x: Vec<f32>, at: u64, n: u64, step: u64) {
+    for i in 0..step {
+        let k = at + i
+        for _ in 0..n / 2 {
+            let (a, b) = (x[k] * HALF_ROOT, x[k + step] * HALF_ROOT)
+            x[k] = a + b
+            x[k + step] = a - b
+            k += 2 * step
+        }
+    }
+}
+
+/// Puts the lines of each block together, or if `back` in turn again. `sorted` is for blocks made by `mix_pairs`.
+fn sort_blocks(mut x: Vec<f32>, at: u64, n: u64, blocks: u64, sorted: bool, back: bool, mut spare: Vec<f32>) {
+    for b in 0..blocks {
+        let to = if sorted { BLOCK_ORDER[blocks - 2 + b] } else { b }
+        for i in 0..n { if back { spare[i * blocks + b] = x[at + to * n + i] } else { spare[to * n + i] = x[at + i * blocks + b] } }
+    }
+    for i in 0..n * blocks { x[at + i] = spare[i] }
+}
+
+// ---------------------------------------------------------------- angles (4.3.4.4)
+
+@inline
+fn times(a: i32, b: i32) -> i32 { (16384 + a.to_i16().to_i32() * b.to_i16().to_i32()) >> 15 }
+
+/// The cosine of a quarter turn in 16384 steps, the same everywhere.
+fn exact_cosine(x: i32) -> i32 {
+    let y = (4096 + x * x) >> 13
+    32768 - y + times(y, -7651 + times(y, 8277 + times(-626, y)))
+}
+
+fn exact_log_ratio(s: i32, c: i32) -> i32 {
+    let (a, b) = (bits_of(s.to_u32()).to_i32(), bits_of(c.to_u32()).to_i32())
+    let (x, y) = (s << (15 - a), c << (15 - b))
+    (a - b) * 2048 + times(x, times(x, -2597) + 7932) - times(y, times(y, -2597) + 7932)
+}
+
+fn root(v: u32) -> u32 { std.f64.sqrt(v.to_f64()).to_u32() }
+
+/// How a band is split in two halves, or in left and right.
+@derive(Copy)
+struct Angle {
+    /// The right one is the opposite of what is stored.
+    opposite: bool
+    /// From 0, only the first, to 16384, only the second.
+    turn: i32
+    first: f32
+    second: f32
+    /// How much more the first one gets.
+    more: i32
+}
+
+/// How many steps the angle has.
+fn steps(n: i32, bits: i32, offset: i32, least: i32, stereo: bool) -> i32 {
+    let count = 2 * n - if stereo && n == 2 { 2 } else { 1 }
+    let b = std.num.min<i32>(std.num.min<i32>((bits + count * offset) / count, bits - least - 4 * BIT), 8 * BIT)
+    if b < BIT / 2 { return 1 }
+    ((EIGHTH_POWERS[(b & 7).to_u64()] >> (14 - (b >> 3))) + 1) / 2 * 2
+}
+
+/// `2^(14 + n/8)`.
+const EIGHTH_POWERS: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+
+fn Shapes.read_angle(mut s: Shapes, mut r: Range, n: i32, mut bits: i32, blocks: u32, before: u32, long: i32, stereo: bool, mut fill: u32) -> Angle {
+    let least = LOG_WIDTH[s.band] + long * BIT
+    let count = if stereo && s.together { 1 } else { steps(n, bits, (least >> 1) - if stereo && n == 2 { 16 } else { 4 }, least, stereo) }
+    let start = r.used_eighths()
+    let (turn, opposite) = (0i32, false)
+    if count != 1 {
+        let q = count.to_u32()
+        let at = if stereo && n > 2 {
+            // The first half is three times as likely.
+            let half = q / 2
+            let all = 3 * (half + 1) + half
+            let v = r.find(all)
+            let x = if v < 3 * (half + 1) { v / 3 } else { v - 2 * (half + 1) }
+            if x <= half { r.take(3 * x, 3 * x + 3, all) } else { r.take(x + 2 * (half + 1), x + 2 * (half + 1) + 1, all) }
+            x
+        } else if before > 1 || stereo { r.below(q + 1) } else {
+            // The nearer to the middle, the likelier.
+            let half = q / 2
+            let all = (half + 1) * (half + 1)
+            let v = r.find(all)
+            if v < half * (half + 1) / 2 {
+                let x = (root(8 * v + 1) - 1) / 2
+                r.take(x * (x + 1) / 2, x * (x + 1) / 2 + x + 1, all)
+                x
+            } else {
+                let x = (2 * (q + 1) - root(8 * (all - v - 1) + 1)) / 2
+                let from = all - (q + 1 - x) * (q + 2 - x) / 2
+                r.take(from, from + q + 1 - x, all)
+                x
+            }
+        }
+        turn = (at * 16384 / q).to_i32()
+    } else if stereo && bits > 2 * BIT && s.left > 2 * BIT { opposite = r.is(2) && !s.upright }
+    let used = r.used_eighths() - start
+    bits -= used
+    s.left -= used
+    let one = (1u32 << blocks) - 1
+    if turn == 0 {
+        fill = fill & one
+        return Angle { opposite, turn, first: 32767.0 / 32768.0, second: 0.0, more: -16384 }
+    }
+    if turn == 16384 {
+        fill = fill & one << blocks
+        return Angle { opposite, turn, first: 0.0, second: 32767.0 / 32768.0, more: 16384 }
+    }
+    let (a, b) = (exact_cosine(turn), exact_cosine(16384 - turn))
+    Angle { opposite, turn, first: a.to_f32() / 32768.0, second: b.to_f32() / 32768.0, more: times((n - 1) << 7, exact_log_ratio(b, a)) }
+}
+
+// ---------------------------------------------------------------- bands
+
+/// What a band, or a part of one, has to be made of.
+@derive(Copy)
+struct Part {
+    /// Where its lines are, and how many.
+    at: u64
+    n: u64
+    bits: i32
+    blocks: u32
+    /// Where the lines are in `model` that it may be like.
+    model: Option<u64>
+    long: i32
+    loud: f32
+    /// Which blocks of the model have something.
+    fill: u32
+}
+
+/// Reads one half and then the other, the one with more bits first. What the first doesn't use, the second gets.
+@inline
+fn share_halves(bits: i32, a: Angle) -> (i32, i32) {
+    let first = std.num.max<i32>(0, std.num.min<i32>(bits, (bits - a.more) / 2))
+    (first, bits - first)
+}
+
+/// Gives which blocks have something.
+fn Shapes.read_part(mut s: Shapes, mut r: Range, t: Tables, p: Part) -> u32 {
+    let sizes = SIZES_AT[(p.long + 1).to_u64()][s.band]
+    let count = SIZES[sizes].to_u64()
+    if p.long != -1 && p.bits > SIZES[sizes + count].to_i32() + 12 && p.n > 2 { return s.read_halves(mut r, t, p) }
+    // The number of pulses for which the bits are nearest.
+    let (low, high, bits) = (0u64, count, p.bits - 1)
+    for _ in 0..6 {
+        let mid = (low + high + 1) / 2
+        if SIZES[sizes + mid].to_i32() >= bits { high = mid } else { low = mid }
+    }
+    let q = if bits - (if low == 0 { -1 } else { SIZES[sizes + low].to_i32() }) <= SIZES[sizes + high].to_i32() - bits { low } else { high }
+    let cost = if q == 0 { 0 } else { SIZES[sizes + q].to_i32() + 1 }
+    while cost > s.left && q > 0 {
+        q -= 1
+        cost = if q == 0 { 0 } else { SIZES[sizes + q].to_i32() + 1 }
+    }
+    s.left -= cost
+    if q != 0 {
+        let k = if q < 8 { q } else { (8 + (q & 7)) << (q / 8 - 1) }
+        let g = p.loud / std.f32.sqrt(read_pulses(mut r, t.ways, p.n, k, mut s.pulses))
+        for i in 0..p.n { s.lines[p.at + i] = g * s.pulses[i].to_f32() }
+        smear(mut s.lines, p.at, p.n, p.blocks.to_u64(), k, s.spread)
+        if p.blocks <= 1 { return 1 }
+        let (filled, each) = (0u32, p.n / p.blocks.to_u64())
+        for b in 0..p.blocks { for i in 0..each { if s.pulses[b.to_u64() * each + i] != 0 { filled = filled | 1 << b } } }
+        return filled
+    }
+    let all = (1u32 << p.blocks) - 1
+    let fill = p.fill & all
+    if fill == 0 {
+        for i in 0..p.n { s.lines[p.at + i] = 0.0 }
+        return 0
+    }
+    if p.model is .Some(from) {
+        for i in 0..p.n {
+            s.noise = next_noise(s.noise)
+            s.lines[p.at + i] = s.model[from + i] + if s.noise & 0x8000 != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 }
+        }
+    } else {
+        fill = all
+        for i in 0..p.n {
+            s.noise = next_noise(s.noise)
+            s.lines[p.at + i] = (s.noise.to_i32() >> 20).to_f32()
+        }
+    }
+    level(mut s.lines, p.at, p.n, p.loud)
+    fill
+}
+
+fn Shapes.read_halves(mut s: Shapes, mut r: Range, t: Tables, p: Part) -> u32 {
+    let (n, long, bits) = (p.n / 2, p.long - 1, p.bits)
+    let fill = if p.blocks == 1 { p.fill & 1 | p.fill << 1 } else { p.fill }
+    let blocks = (p.blocks + 1) / 2
+    let a = s.read_angle(mut r, n.to_i32(), mut bits, blocks, p.blocks, long, false, mut fill)
+    if p.blocks > 1 && a.turn & 0x3FFF != 0 {
+        // Short blocks before a loud one can't be heard as well as those after it.
+        a.more = if a.turn > 8192 { a.more - (a.more >> (4 - long)) } else { std.num.min<i32>(0, a.more + (n.to_i32() << 3 >> (5 - long))) }
+    }
+    let (some, others) = share_halves(bits, a)
+    let one = Part { at: p.at, n, bits: some, blocks, model: p.model, long, loud: p.loud * a.first, fill }
+    let model: Option<u64> = if p.model is .Some(from) { .Some(from + n) } else { .None }
+    let two = Part { at: p.at + n, n, bits: others, blocks, model, long, loud: p.loud * a.second, fill: fill >> blocks }
+    let before = s.left
+    let up = p.blocks / 2
+    if some >= others {
+        let filled = s.read_part(mut r, t, one)
+        let unused = some - (before - s.left)
+        if unused > 3 * BIT && a.turn != 0 { two.bits += unused - 3 * BIT }
+        return filled | s.read_part(mut r, t, two) << up
+    }
+    let filled = s.read_part(mut r, t, two) << up
+    let unused = others - (before - s.left)
+    if unused > 3 * BIT && a.turn != 16384 { one.bits += unused - 3 * BIT }
+    filled | s.read_part(mut r, t, one)
+}
+
+/// A band of one line is only above or below 0.
+fn Shapes.read_sign(mut s: Shapes, mut r: Range, at: u64) {
+    let below = false
+    if s.left >= BIT {
+        below = r.bits(1) != 0
+        s.left -= BIT
+    }
+    s.lines[at] = if below { -1.0 } else { 1.0 }
+}
+
+/// Reads a band of one channel (4.3.4.5). `to` is where in `lower` it goes.
+fn Shapes.read_band(mut s: Shapes, mut r: Range, t: Tables, p: Part, to: Option<u64>) -> u32 {
+    if p.n == 1 {
+        s.read_sign(mut r, p.at)
+        if to is .Some(i) { s.lower[i] = s.lines[p.at] }
+        return 1
+    }
+    let (fill, each, finer) = (p.fill, p.n / p.blocks.to_u64(), s.finer)
+    // Blocks become one that is finer in tone, or more that are finer in time.
+    let joins = if finer > 0 { finer.to_u32() } else { 0 }
+    for k in 0..joins {
+        if p.model is .Some(_) { mix_pairs(mut s.model, 0, p.n >> k.to_u64(), 1u64 << k.to_u64()) }
+        fill = JOINED[(fill & 15).to_u64()] | JOINED[(fill >> 4 & 15).to_u64()] << 2
+    }
+    let blocks = p.blocks >> joins
+    each = each << joins.to_u64()
+    let splits: u32 = 0
+    while each & 1 == 0 && finer < 0 {
+        if p.model is .Some(_) { mix_pairs(mut s.model, 0, each, blocks.to_u64()) }
+        fill = fill | fill << blocks
+        blocks *= 2
+        each /= 2
+        splits += 1
+        finer += 1
+    }
+    let (groups, lines) = ((blocks << joins).to_u64(), each >> joins.to_u64())
+    let sorted = p.blocks == 1
+    if blocks > 1 && p.model is .Some(_) { sort_blocks(mut s.model, 0, lines, groups, sorted, false, mut s.spare) }
+    let filled = s.read_part(mut r, t, Part { blocks, fill, ..p })
+    if blocks > 1 { sort_blocks(mut s.lines, p.at, lines, groups, sorted, true, mut s.spare) }
+    for _ in 0..splits {
+        blocks /= 2
+        each *= 2
+        filled = filled | filled >> blocks
+        mix_pairs(mut s.lines, p.at, each, blocks.to_u64())
+    }
+    for k in 0..joins {
+        filled = PARTED[(filled & 15).to_u64()]
+        mix_pairs(mut s.lines, p.at, p.n >> k.to_u64(), 1u64 << k.to_u64())
+    }
+    if to is .Some(i) {
+        let g = std.f32.sqrt(p.n.to_f32())
+        for j in 0..p.n { s.lower[i + j] = g * s.lines[p.at + j] }
+    }
+    filled & (1u32 << (blocks << joins)) - 1
+}
+
+/// Which pairs of four blocks have something, and the blocks of four pairs.
+const JOINED: [u32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+const PARTED: [u32; 16] = [0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC0, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF]
+
+/// Reads a band that left and right share: their middle, and how far they are from it (4.3.4.4).
+fn Shapes.read_pair(mut s: Shapes, mut r: Range, t: Tables, p: Part, to: Option<u64>) -> u32 {
+    let right = p.at + LINES
+    if p.n == 1 {
+        s.read_sign(mut r, p.at)
+        s.read_sign(mut r, right)
+        if to is .Some(i) { s.lower[i] = s.lines[p.at] }
+        return 1
+    }
+    let (bits, fill) = (p.bits, p.fill)
+    let a = s.read_angle(mut r, p.n.to_i32(), mut bits, p.blocks, p.blocks, p.long, true, mut fill)
+    if p.n == 2 {
+        // One of the two is the other turned by a quarter, one way or the other.
+        let (loud, quiet) = if a.turn > 8192 { (right, p.at) } else { (p.at, right) }
+        let sign: f32 = 1.0
+        if a.turn != 0 && a.turn != 16384 {
+            bits -= BIT
+            s.left -= BIT
+            if r.bits(1) != 0 { sign = -1.0 }
+        }
+        let filled = s.read_band(mut r, t, Part { at: loud, bits, ..p }, to)
+        s.lines[quiet] = -sign * s.lines[loud + 1]
+        s.lines[quiet + 1] = sign * s.lines[loud]
+        for i in 0..2 {
+            let (x, y) = (s.lines[p.at + i] * a.first, s.lines[right + i] * a.second)
+            s.lines[p.at + i] = x - y
+            s.lines[right + i] = y + x
+        }
+        if a.opposite { for i in 0..2 { s.lines[right + i] = -s.lines[right + i] } }
+        return filled
+    }
+    let (some, others) = share_halves(bits, a)
+    let one = Part { bits: some, fill, ..p }
+    let two = Part { at: right, bits: others, model: .None, loud: a.second, fill: fill >> p.blocks, ..p }
+    let (before, filled) = (s.left, 0u32)
+    if some >= others {
+        filled = s.read_band(mut r, t, one, to)
+        let unused = some - (before - s.left)
+        if unused > 3 * BIT && a.turn != 0 { two.bits += unused - 3 * BIT }
+        filled = filled | s.read_band(mut r, t, two, .None)
+    } else {
+        filled = s.read_band(mut r, t, two, .None)
+        let unused = others - (before - s.left)
+        if unused > 3 * BIT && a.turn != 16384 { one.bits += unused - 3 * BIT }
+        filled = filled | s.read_band(mut r, t, one, to)
+    }
+    s.part(p.at, p.n, a.first)
+    if a.opposite { for i in right..right + p.n { s.lines[i] = -s.lines[i] } }
+    filled
+}
+
+/// Left and right of the middle, which is as loud as `middle`, and the side.
+fn Shapes.part(mut s: Shapes, at: u64, n: u64, middle: f32) {
+    let (both, side) = (0f32, 0f32)
+    for i in at..at + n {
+        both += s.lines[i] * s.lines[LINES + i]
+        side += s.lines[LINES + i] * s.lines[LINES + i]
+    }
+    both *= middle
+    let (left, right) = (middle * middle + side - 2.0 * both, middle * middle + side + 2.0 * both)
+    if right < 6e-4 || left < 6e-4 {
+        for i in at..at + n { s.lines[LINES + i] = s.lines[i] }
+        return
+    }
+    let (g, h) = (1.0 / std.f32.sqrt(left), 1.0 / std.f32.sqrt(right))
+    for i in at..at + n {
+        let (x, y) = (middle * s.lines[i], s.lines[LINES + i])
+        s.lines[i] = g * (x - y)
+        s.lines[LINES + i] = h * (x + y)
+    }
+}
+
+/// Reads all bands. `all` is what the whole frame has, in eighths of a bit.
+fn Shapes.read(mut s: Shapes, mut r: Range, t: Tables, p: Plan, share: Share, all: i32) {
+    s.spread = p.spread
+    s.upright = p.upright
+    let blocks: u32 = if p.short { 1u32 << p.long.to_u32() } else { 1 }
+    let long = p.long.to_u64()
+    let base = EDGES[p.start] << long
+    let (spare, apart, from, fresh) = (share.spare, share.apart, p.start, true)
+    for b in p.start..p.end {
+        s.band = b
+        s.finer = p.finer[b]
+        s.together = b >= share.together
+        let at = EDGES[b] << long
+        let n = (EDGES[b + 1] << long) - at
+        let used = r.used_eighths()
+        if b != p.start { spare -= used }
+        s.left = all - used - 1
+        let bits = 0i32
+        if b < share.coded {
+            let more = spare / std.num.min<u64>(3, share.coded - b).to_i32()
+            bits = std.num.clamp<i32>(std.num.min<i32>(s.left + 1, share.lines[b] + more), 0, 16383)
+        }
+        // From which band on there are enough lines for a model of this one.
+        if (at >= n + base || b == p.start + 1) && (fresh || from == p.start) { from = b }
+        if b == p.start + 1 {
+            // The second band can be wider than the first. Then it is like that one twice.
+            let (first, second) = (wide(b - 1).to_u64() << long, n)
+            if second > first { for c in 0..p.channels { for i in 0..second - first { s.lower[c * LINES + base + first + i] = s.lower[c * LINES + base + 2 * first - second + i] } } }
+        }
+        let has_model = from != p.start && (p.spread != 3 || blocks > 1 || s.finer < 0)
+        let first = std.num.max<u64>(base + n, EDGES[from] << long) - n
+        let fill = [(1u32 << blocks) - 1; 2]
+        if has_model {
+            fill = [0, 0]
+            for i in p.start..b {
+                // Bands that have some of these lines.
+                if EDGES[i + 1] << long > first && EDGES[i] << long < first + n {
+                    fill[0] = fill[0] | s.filled[i][0]
+                    fill[1] = fill[1] | s.filled[i][p.channels - 1]
+                }
+            }
+        }
+        if apart && s.together {
+            apart = false
+            for i in base..at { s.lower[i] = 0.5 * (s.lower[i] + s.lower[LINES + i]) }
+        }
+        let model: Option<u64> = if has_model { .Some(0) } else { .None }
+        for i in 0..if has_model { n } else { 0 } { s.model[i] = s.lower[first + i] }
+        let part = Part { at, n, bits, blocks, model, long: p.long, loud: 1.0, fill: fill[0] | fill[1] }
+        let to: Option<u64> = if b + 1 == p.end { .None } else { .Some(at) }
+        if apart {
+            part.bits = bits / 2
+            part.fill = fill[0]
+            let left = s.read_band(mut r, t, part, to)
+            for i in 0..if has_model { n } else { 0 } { s.model[i] = s.lower[LINES + first + i] }
+            let right: Option<u64> = if b + 1 == p.end { .None } else { .Some(LINES + at) }
+            s.filled[b] = [left, s.read_band(mut r, t, Part { at: LINES + at, fill: fill[1], ..part }, right)]
+        } else {
+            let filled = if p.channels == 2 { s.read_pair(mut r, t, part, to) } else { s.read_band(mut r, t, part, to) }
+            s.filled[b] = [filled, filled]
+        }
+        spare += share.lines[b] + used
+        fresh = bits > n.to_i32() * BIT
+    }
+}

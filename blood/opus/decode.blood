@@ -1,0 +1,215 @@
+/// From packets to samples (RFC 6716, 4 and 4.5; RFC 7845, 5.1.1).
+///
+/// Ported from `crates/opus/src/{decoder,multistream}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+/// One stream of a packet, with one or two channels.
+struct Stream {
+    channels: u64
+    celt: Celt
+    silk: Silk
+    /// How loud it should be.
+    loud: f32
+    /// Of the last packet.
+    kind: Kind = Kind { mode: .Celt, width: 4, samples: 120, stereo: false }
+    /// How the frame before was stored, and whether CELT had a part at its end already.
+    before: Option<Mode> = .None
+    joined: bool = false
+    /// Samples of the last packet.
+    last: u64 = 0
+    /// What is left of the reader after a frame. The standard's test files have it as well.
+    check: u32 = 0
+}
+
+fn Stream.new(channels: u64, loud: f32) -> Stream { Stream { channels, loud, celt: Celt.new(channels), silk: Silk.new(channels) } }
+
+/// Another frame of CELT of 5 ms that a frame of SILK can have, for going from one to the other (4.5.1).
+@derive(Copy)
+struct Joint {
+    /// Bytes that it has, after `from`.
+    size: u64 = 0
+    from: u64
+    has: bool = false
+    /// It is at the start, and not at the end.
+    first: bool = false
+}
+
+fn Joint.read(mut r: Range, size: u64, hybrid: bool) -> Joint {
+    let j = Joint { from: size }
+    if r.used() + 17 + (if hybrid { 20 } else { 0 }) > 8 * size.to_i32() { return j }
+    if hybrid && !r.is(12) { return j }
+    j.first = r.is(1)
+    let bytes = if hybrid { r.below(256).to_u64() + 2 } else { size - (r.used().to_u64() + 7) / 8 }
+    if bytes > size || (size - bytes) * 8 < r.used().to_u64() {
+        j.from = 0
+        return j
+    }
+    j.size = bytes
+    j.from = size - bytes
+    j.has = true
+    r.size -= bytes
+    j
+}
+
+/// Reads a frame, and puts it at `at` in each channel of `out`. Gives how many samples it has. If it has less than two
+/// bytes it is lost: something takes its place, of up to `most` samples.
+fn Stream.read_frame(mut s: Stream, d: [u8], most: u64, t: Tables, mut room: Room, mut out: Vec<Vec<f32>>, at: u64) -> u64 {
+    let lost = d.len() < 2
+    let (n, mode) = (if lost { std.num.min<u64>(most, s.kind.samples) } else { s.kind.samples }, s.kind.mode)
+    if lost {
+        let .Some(before) = s.before else {
+            for c in 0..s.channels { for i in at..at + n { out[c][i] = 0.0 } }
+            return n
+        }
+        mode = before
+        if n > 960 {
+            let done: u64 = 0
+            while done < n { done += s.read_frame([], std.num.min<u64>(n - done, 960), t, mut room, mut out, at + done) }
+            return n
+        }
+        if n > 480 && n < 960 { n = 480 } else if mode != .Silk && n > 240 && n < 480 { n = 240 }
+    }
+    let r = Range.new(if lost { d[..0] } else { d })
+    let changes = !lost && s.before is .Some(before) && (if mode == .Celt { before != .Celt && !s.joined } else { before == .Celt })
+    // The old way goes on for 5 ms.
+    let old: Vec<Vec<f32>> = []
+    if changes && mode == .Celt { old = s.read_old(n, t, mut room) }
+    let speech: Vec<Vec<f32>> = []
+    let j = Joint { from: d.len() }
+    if mode != .Celt {
+        speech = s.read_speech(mut r, lost, mode, n, t)
+        if !lost { j = Joint.read(mut r, d.len(), mode == .Hybrid) }
+        if j.has { changes = false }
+        if changes { old = s.read_old(n, t, mut room) }
+    }
+    if !lost { s.celt.end = [13u64, 17, 17, 19, 21][s.kind.width] }
+    s.celt.coded = if s.kind.stereo { 2 } else { 1 }
+    let joint: Vec<Vec<f32>> = if j.has { [std.Vec.filled(240, 0.0f32) for _ in 0..s.channels] } else { [] }
+    let check: u32 = 0
+    if j.has && j.first { check = s.read_joint(d[j.from..j.from + j.size], t, mut room, mut joint) }
+    s.celt.start = if mode == .Celt { 0 } else { 17 }
+    if mode != .Silk {
+        if s.before is .Some(before) && before != mode && !s.joined { s.celt.reset() }
+        s.celt.read(mut r, if lost { 0 } else { j.from }, n, t, mut room, mut out, at)
+    } else {
+        for c in 0..s.channels { for i in at..at + n { out[c][i] = 0.0 } }
+        if s.before is .Some(.Hybrid) && !(j.has && j.first && s.joined) {
+            // The high part ends with a silent frame.
+            s.celt.start = 0
+            let silence = Range.new([255, 255])
+            s.celt.read(mut silence, 2, 120, t, mut room, mut out, at)
+        }
+    }
+    for c in 0..speech.len() { for i in 0..n { out[c][at + i] = out[c][at + i] + speech[c][i] } }
+    if j.has && !j.first {
+        s.celt.reset()
+        s.celt.start = 0
+        check = s.read_joint(d[j.from..j.from + j.size], t, mut room, mut joint)
+        for c in 0..s.channels { for i in 0..120 { out[c][at + n - 120 + i] = fade(out[c][at + n - 120 + i], joint[c][120 + i], t.window[i]) } }
+    }
+    if j.has && j.first { old = move joint }
+    for c in 0..old.len() {
+        // 2.5 ms as they were, and then as long to change. The shortest frames have to change at once.
+        let still: u64 = if n >= 240 { 120 } else { 0 }
+        for i in 0..still { out[c][at + i] = old[c][i] }
+        for i in 0..120 { out[c][at + still + i] = fade(old[c][still + i], out[c][at + still + i], t.window[i]) }
+    }
+    // What is left of the old way is made louder twice, as in the reference.
+    if s.loud != 1.0 { for c in 0..s.channels { for i in at..at + n { out[c][i] = out[c][i] * s.loud } } }
+    s.check = if lost { 0 } else { r.range ^ check }
+    s.before = .Some(mode)
+    s.joined = j.has && !j.first
+    n
+}
+
+@inline
+fn fade(old: f32, new: f32, w: f32) -> f32 { w * w * new + (1.0 - w * w) * old }
+
+fn Stream.read_old(mut s: Stream, n: u64, t: Tables, mut room: Room) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = [std.Vec.filled(240, 0.0f32) for _ in 0..s.channels]
+    s.read_frame([], std.num.min<u64>(n, 240), t, mut room, mut out, 0)
+    out
+}
+
+fn Stream.read_joint(mut s: Stream, d: [u8], t: Tables, mut room: Room, mut out: Vec<Vec<f32>>) -> u32 {
+    s.celt.start = 0
+    let r = Range.new(d)
+    s.celt.read(mut r, d.len(), 240, t, mut room, mut out, 0)
+    s.celt.noise
+}
+
+/// The part of a frame that SILK has.
+fn Stream.read_speech(mut s: Stream, mut r: Range, lost: bool, mode: Mode, n: u64, t: Tables) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = [std.Vec.filled(std.num.max<u64>(n, 480), 0.0f32) for _ in 0..s.channels]
+    if s.before is .Some(.Celt) { s.silk.reset() }
+    if !lost {
+        s.silk.coded = if s.kind.stereo { 2 } else { 1 }
+        s.silk.khz = if mode == .Hybrid { 16 } else { [8u64, 12, 16][s.kind.width] }
+    }
+    let done: u64 = 0
+    while done < n { done += s.silk.read(mut r, lost, done == 0, std.num.max<u64>(n / 48, 10), t, mut out, done) }
+    out
+}
+
+fn Stream.read_packet(mut s: Stream, d: [u8], p: Packet, t: Tables, mut room: Room) -> Vec<Vec<f32>> {
+    s.kind = p.kind
+    s.last = p.kind.samples * p.frames.len()
+    let out: Vec<Vec<f32>> = [std.Vec.filled(s.last, 0.0f32) for _ in 0..s.channels]
+    for i in 0..p.frames.len() { s.read_frame(d[p.frames[i].0..p.frames[i].1], p.kind.samples, t, mut room, mut out, i * p.kind.samples) }
+    out
+}
+
+/// Makes up `n` samples for a packet that was lost.
+fn Stream.replace(mut s: Stream, n: u64, t: Tables, mut room: Room) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = [std.Vec.filled(n, 0.0f32) for _ in 0..s.channels]
+    let done: u64 = 0
+    while done < n { done += s.read_frame([], n - done, t, mut room, mut out, done) }
+    s.last = n
+    out
+}
+
+/// Decodes a stream of packets.
+pub struct Decoder {
+    head: Head
+    priv streams: Vec<Stream>
+    priv tables: Tables
+    priv room: Room
+}
+
+/// `head` is an `OpusHead`: Matroska has it, and `Head.from_dops` makes it of what MP4 has.
+pub fn Decoder.new(head: [u8]) -> Decoder fails { Error } {
+    let h = Head.read(head)?
+    let loud = power_of_2(0.0006488141 * h.gain.to_f32())
+    let streams = [Stream.new(if i < h.pairs { 2 } else { 1 }, loud) for i in 0..h.streams]
+    Decoder { head: move h, streams: move streams, tables: Tables.new(), room: Room.new() }
+}
+
+/// Decodes a packet: up to 5760 samples for each channel, at 48000 a second. The first `head.skip` of a sound don't
+/// belong to it. An empty packet is one that was lost.
+pub fn Decoder.decode(mut d: Decoder, packet: [u8]) -> Vec<Vec<f32>> fails { Error } {
+    let made: Vec<Vec<Vec<f32>>> = []
+    let (from, samples) = (0u64, 0u64)
+    if packet.is_empty() { samples = if d.streams[0].last == 0 { 960 } else { d.streams[0].last } }
+    for i in 0..d.streams.len() {
+        if packet.is_empty() {
+            made.push(d.streams[i].replace(samples, d.tables, mut d.room))
+            continue
+        }
+        let rest = packet[from..]
+        if rest.is_empty() { fail Error.Packet { message: "truncated multistream packet" } }
+        let p = Packet.read(rest, i + 1 < d.streams.len())?
+        made.push(d.streams[i].read_packet(rest, p, d.tables, mut d.room))
+        if i > 0 && d.streams[i].last != samples { fail Error.Packet { message: "multistream frame durations differ" } }
+        samples = d.streams[i].last
+        from += p.size
+    }
+    let out: Vec<Vec<f32>> = []
+    for m in d.head.mapping {
+        let (k, pairs) = (m.to_u64(), d.head.pairs)
+        out.push(if k == 255 { std.Vec.filled(samples, 0.0f32) } else if k < 2 * pairs { made[k / 2][k % 2].clone() } else { made[k - pairs][0].clone() })
+    }
+    out
+}
+
+/// What is left of the reader of the first stream. The standard's test files have it for each packet.
+pub fn Decoder.check(d: Decoder) -> u32 { d.streams[0].check }

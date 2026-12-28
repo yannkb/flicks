@@ -1,0 +1,468 @@
+/// The part of Opus for speech (RFC 6716, 4.2). It has 8, 12 or 16 kHz, in frames of 10 or 20 ms.
+///
+/// Ported from `crates/opus/src/silk.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+/// Whether a frame needs the one before.
+@derive(Copy, Eq)
+enum Start { Fresh, FreshSide, Follows }
+
+@derive(Copy)
+struct Voice {
+    khz: u64 = 0
+    /// Quarters of 5 ms: 4 or 2.
+    quarters: u64 = 4
+    /// How loud the last quarter was, by its number and in 65536ths.
+    loud: i32 = 10
+    gain: i32 = 65536
+    /// What the filters need of the samples before, one with more digits.
+    exact: [i32; 16] = [0; 16]
+    kept: [i16; 480] = [0; 480]
+    pitch: i32 = 100
+    shape: [i32; 16] = [0; 16]
+    /// What kind the last frame was: 2 has a pitch.
+    kind: u64 = 0
+    fresh: bool = true
+    // The same for the last frame that was read, even if it was a copy.
+    read_kind: u64 = 0
+    read_pitch: i32 = 0
+    // For each frame of a packet.
+    lively: [bool; 3] = [false; 3]
+    has_copy: bool = false
+    copies: [bool; 3] = [false; 3]
+    /// For lost frames: how many there were, and the filter and pitch of the last one that wasn't, or 0.
+    lost: u32 = 0
+    lost_filter: [i32; 16] = [0; 16]
+    lost_pitch: i32 = 0
+    noise: u32 = 22222
+    /// Samples before, for going to 48 kHz.
+    before: [f32; 40] = [0.0; 40]
+}
+
+/// Of the filter.
+fn Voice.order(v: Voice) -> u64 { if v.khz == 16 { 16 } else { 10 } }
+
+fn Voice.samples(v: Voice) -> u64 { v.quarters * 5 * v.khz }
+
+/// Changes the rate, for which it has to forget everything.
+fn Voice.set_rate(mut v: Voice, khz: u64) {
+    if v.khz == khz { return }
+    v.khz = khz
+    v.before = [0.0; 40]
+    v.forget()
+}
+
+fn Voice.forget(mut v: Voice) {
+    v.fresh = true
+    v.pitch = 100
+    v.loud = 10
+    v.kind = 0
+    v.kept = [0; 480]
+    v.exact = [0; 16]
+}
+
+/// What is stored of a frame, but for its pulses (4.2.7).
+@derive(Copy)
+struct Speech {
+    kind: u64
+    /// Whether the noise in it is louder.
+    noisy: u64
+    loud: [i32; 4] = [0; 4]
+    first: u64 = 0
+    more: [i32; 16] = [0; 16]
+    /// How far the first half is from the shape before, in quarters.
+    mix: i32 = 4
+    pitch: i32 = 0
+    moves: u64 = 0
+    list: u64 = 0
+    echo: [u64; 4] = [0; 4]
+    less: u64 = 0
+    noise: i32 = 0
+}
+
+fn Voice.read(mut v: Voice, mut r: Range, lively: bool, start: Start) -> Speech {
+    let what = if lively { r.pick(LIVELY_KIND, 8) + 2 } else { r.pick(QUIET_KIND, 8) }
+    let s = Speech { kind: what / 2, noisy: what & 1 }
+    s.loud[0] = if start == .Follows { r.pick(LOUDER, 8) } else { r.pick(LOUD[s.kind], 8) * 8 + r.pick(EIGHTHS, 8) }.to_i32()
+    for i in 1..v.quarters { s.loud[i] = r.pick(LOUDER, 8).to_i32() }
+    let wide: u64 = if v.khz == 16 { 1 } else { 0 }
+    s.first = r.pick(SHAPE_FIRST[2 * wide + s.kind / 2], 8)
+    for i in 0..v.order() {
+        let n = r.pick(SHAPE_MORE[SHAPE_WAYS[wide][s.first][i].to_u64()], 8).to_i32() - 4
+        if n == -4 { n -= r.pick(SHAPE_FAR, 8).to_i32() } else if n == 4 { n += r.pick(SHAPE_FAR, 8).to_i32() }
+        s.more[i] = n
+    }
+    if v.quarters == 4 { s.mix = r.pick(SHAPE_MIX, 8).to_i32() }
+    if s.kind == 2 {
+        let change = if start == .Follows && v.read_kind == 2 { r.pick(PITCH_CHANGE, 8).to_i32() } else { 0 }
+        s.pitch = if change > 0 { v.read_pitch + change - 9 } else { (r.pick(PITCH_HIGH, 8) * v.khz / 2 + r.pick(PITCH_LOW[v.khz / 4 - 2], 8)).to_i32() }
+        v.read_pitch = s.pitch
+        s.moves = r.pick(PITCH_MOVE[v.move_table()], 8)
+        s.list = r.pick(ECHO, 8)
+        for i in 0..v.quarters { s.echo[i] = r.pick(ECHO_PICK[s.list], 8) }
+        if start == .Fresh { s.less = r.pick(ECHO_LESS, 8) }
+    }
+    v.read_kind = s.kind
+    s.noise = r.pick(QUARTERS, 8).to_i32()
+    s
+}
+
+fn Voice.move_table(v: Voice) -> u64 { (if v.khz == 8 { 0u64 } else { 2 }) + if v.quarters == 2 { 0 } else { 1 } }
+
+/// Reads the pulses of `n` samples (4.2.7.8).
+fn read_speech_pulses(mut r: Range, s: Speech, n: u64) -> [i32; 320] {
+    let out: [i32; 320] = [0; 320]
+    let list = r.pick(PULSE_LISTS[s.kind / 2], 8)
+    // How many each 16 samples have, and how many low bits each of those.
+    let (counts, lows) = ([0u64; 20], [0u32; 20])
+    let blocks = (n + 15) / 16
+    for b in 0..blocks {
+        counts[b] = r.pick(PULSES[list], 8)
+        while counts[b] == 17 {
+            lows[b] += 1
+            counts[b] = r.pick(PULSES[if lows[b] == 10 { 10u64 } else { 9 }], 8)
+        }
+    }
+    for b in 0..blocks { split_pulses(mut r, mut out, b * 16, 16, 3, counts[b]) }
+    for b in 0..blocks { if lows[b] > 0 { for i in b * 16..b * 16 + 16 { for _ in 0..lows[b] { out[i] = 2 * out[i] + r.pick(LOW_BIT, 8).to_i32() } } } }
+    for b in 0..blocks {
+        if counts[b] == 0 && lows[b] == 0 { continue }
+        let table = SIGNS[7 * (s.noisy + 2 * s.kind) + std.num.min<u64>(counts[b], 6)]
+        for i in b * 16..b * 16 + 16 { if out[i] > 0 && r.pick(table, 8) == 0 { out[i] = -out[i] } }
+    }
+    out
+}
+
+/// Says for ever smaller halves how many of the pulses are in the first.
+fn split_pulses(mut r: Range, mut out: [i32; 320], at: u64, n: u64, table: u64, count: u64) {
+    if count == 0 { return }
+    if n == 1 {
+        out[at] = count.to_i32()
+        return
+    }
+    let first = r.pick(HALVES[table][count - 1], 8)
+    let next = if table > 0 { table - 1 } else { 0 }
+    split_pulses(mut r, mut out, at, n / 2, next, first)
+    split_pulses(mut r, mut out, at + n / 2, n / 2, next, count - first)
+}
+
+/// What the filters of a frame are.
+@derive(Copy)
+struct Filters {
+    gains: [i32; 4] = [0; 4]
+    /// For each half, in 4096ths.
+    voice: [[i32; 16]; 2] = [[0; 16]; 2]
+    pitch: [i32; 4] = [0; 4]
+    /// In 16384ths.
+    echo: [[i32; 5]; 4] = [[0; 5]; 4]
+    less: i32 = 0
+}
+
+fn Voice.find_filters(mut v: Voice, s: Speech, start: Start) -> Filters {
+    let f = Filters {}
+    for q in 0..v.quarters {
+        if q == 0 && start != .Follows { v.loud = std.num.max<i32>(s.loud[0], v.loud - 16) } else {
+            let (change, much) = (s.loud[q] - 4, 8 + v.loud)
+            v.loud += if change > much { 2 * change - much } else { change }
+        }
+        v.loud = std.num.clamp<i32>(v.loud, 0, 63)
+        f.gains[q] = to_gain(times_16(0x1D1C71, v.loud) + 2090)
+    }
+    let n = v.order()
+    let shape = find_shape(s.first, s.more, if n == 16 { 1 } else { 0 })
+    f.voice[1] = find_filter(shape, n)
+    f.voice[0] = f.voice[1]
+    if v.has_mix(s) {
+        let mixed: [i32; 16] = [0; 16]
+        for i in 0..n { mixed[i] = v.shape[i] + (s.mix * (shape[i] - v.shape[i]) >> 2) }
+        f.voice[0] = find_filter(mixed, n)
+    }
+    v.shape = shape
+    if v.lost > 0 { for h in 0..2 { soften(mut f.voice[h], n, 63570) } }
+    if s.kind == 2 {
+        let khz = v.khz.to_i32()
+        for q in 0..v.quarters {
+            f.pitch[q] = std.num.clamp<i32>(2 * khz + s.pitch + PITCH_MOVES[v.move_table()][s.moves][q], 2 * khz, 18 * khz)
+            for i in 0..5 { f.echo[q][i] = ECHO_TAPS[s.list][s.echo[q]][i] << 7 }
+        }
+        f.less = [15565i32, 12288, 8192][s.less]
+    }
+    f
+}
+
+fn Voice.has_mix(v: Voice, s: Speech) -> bool { s.mix < 4 && !v.fresh }
+
+/// From a logarithm in 128ths to a number (4.2.7.4). `x` is 2090 to 3924.
+fn to_gain(x: i32) -> i32 {
+    let (whole, part) = (1i32 << (x >> 7), x & 127)
+    let more = part + times_16(part * (128 - part), -174)
+    whole + (whole >> 7) * more
+}
+
+/// Makes samples of the pulses (4.2.7.9). They go to `out` from 2 on.
+fn Voice.make(mut v: Voice, s: Speech, f: Filters, pulses: [i32; 320], mut out: [i16; 322]) {
+    let (order, size, past) = (v.order(), 5 * v.khz, 20 * v.khz)
+    let mixed = v.has_mix(s)
+    // What goes into the filters: pulses, a bit nearer to 0, and noise.
+    let into: [i32; 320] = [0; 320]
+    let offset: i32 = if s.kind == 2 { if s.noisy == 1 { 100 } else { 32 } } else if s.noisy == 1 { 240 } else { 100 }
+    let noise = s.noise
+    for i in 0..v.samples() {
+        noise = noise.wrapping_mul(196314165).wrapping_add(907633515)
+        let x = pulses[i] << 14
+        x += (if x > 0 { -1280 } else if x < 0 { 1280 } else { 0 }) + offset * 16
+        into[i] = if noise < 0 { -x } else { x }
+        noise = noise.wrapping_add(pulses[i])
+    }
+    // What came out of the first filter, which has the pitch: samples before the frame, and those of it.
+    let echo: [i32; 640] = [0; 640]
+    let exact: [i32; 96] = [0; 96]
+    for i in 0..ORDER { exact[i] = v.exact[i] }
+    for q in 0..v.quarters {
+        let filter = f.voice[q / 2]
+        let (taps, pitch, gain) = (f.echo[q], f.pitch[q], f.gains[q])
+        let change: i32 = 65536
+        if gain != v.gain {
+            change = ratio(v.gain, gain)
+            for i in 0..ORDER { exact[i] = times_32(change, exact[i]) }
+        }
+        v.gain = gain
+        let has_pitch = s.kind == 2
+        if v.lost > 0 && v.kind == 2 && !has_pitch && q < 2 {
+            // The pitch from before the lost frame doesn't end at once.
+            has_pitch = true
+            taps = [0, 0, 4096, 0, 0]
+            pitch = v.pitch
+        }
+        let at = q * size
+        if has_pitch {
+            let back = pitch.to_u64()
+            let now = past + at
+            if q == 0 || q == 2 && mixed {
+                // The filter isn't the one of the samples before: undoes it on them.
+                if q == 2 { for i in 0..2 * size { v.kept[past + i] = out[2 + i] } }
+                let g = inverse(gain, 47)
+                if q == 0 { g = times_16(g, f.less) << 2 }
+                for i in past - back - 2..past { echo[at + i] = times_16(g, undo_filter(v.kept, at + i, filter, order)) }
+            } else if change != 65536 { for i in now - back - 2..now { echo[i] = times_32(change, echo[i]) } }
+            for i in 0..size {
+                let (x, p) = (2i32, now + i - back)
+                for k in 0..5 { x = x.wrapping_add(times_16(echo[p + 2 - k], taps[k])) }
+                into[at + i] = into[at + i].wrapping_add(x << 1)
+                echo[now + i] = into[at + i] << 1
+            }
+        }
+        for i in 0..size {
+            let x = (order / 2).to_i32()
+            for k in 0..order { x = x.wrapping_add(times_16(exact[ORDER + i - 1 - k], filter[k])) }
+            let y = into[at + i].saturating_add(x.saturating_mul(16))
+            exact[ORDER + i] = y
+            out[2 + at + i] = to_sample(round_off(times_32(y, gain >> 6), 8)).to_i16()
+        }
+        for i in 0..ORDER { exact[i] = exact[size + i] }
+    }
+    for i in 0..ORDER { v.exact[i] = exact[i] }
+}
+
+/// What went into the filter for a sample.
+@inline
+@overflow(wrap)
+fn undo_filter(x: [i16; 480], at: u64, filter: [i32; 16], order: u64) -> i32 {
+    let sum: i32 = 0
+    for k in 0..order { sum += x[at - 1 - k].to_i32() * filter[k] }
+    to_sample(round_off((x[at].to_i32() << 12) - sum, 12))
+}
+
+/// Reads a frame, or makes one up if it is lost.
+fn Voice.run(mut v: Voice, mut r: Range, lost: bool, lively: bool, start: Start, mut out: [i16; 322]) {
+    let n = v.samples()
+    if lost { v.replace(mut out) } else {
+        let s = v.read(mut r, lively, start)
+        let pulses = read_speech_pulses(mut r, s, n)
+        let f = v.find_filters(s, start)
+        v.make(s, f, pulses, mut out)
+        v.lost_filter = f.voice[1]
+        v.pitch = f.pitch[v.quarters - 1]
+        v.lost_pitch = v.pitch
+        v.lost = 0
+        v.kind = s.kind
+        v.fresh = false
+    }
+    let stay = 20 * v.khz - n
+    for i in 0..stay { v.kept[i] = v.kept[n + i] }
+    for i in 0..n { v.kept[stay + i] = out[2 + i] }
+}
+
+/// Makes a frame for one that is lost, which the standard leaves open: the last pitch again, or noise with the same
+/// filter, ever quieter.
+fn Voice.replace(mut v: Voice, mut out: [i16; 322]) {
+    v.lost += 1
+    let (n, order, past) = (v.samples(), v.order(), 20 * v.khz)
+    let less = powered(0.85, v.lost)
+    let x: [f32; 640] = [0.0; 640]
+    for i in 0..past { x[i] = v.kept[i].to_f32() }
+    if v.lost_pitch > 0 && v.lost_pitch.to_u64() < past { for i in past..past + n { x[i] = x[i - v.lost_pitch.to_u64()] * less } } else {
+        soften(mut v.lost_filter, order, 64880)
+        let filter: [f32; 16] = [0.0; 16]
+        for k in 0..order { filter[k] = v.lost_filter[k].to_f32() / 4096.0 }
+        let sum: f32 = 0.0
+        for i in order..past {
+            let y = x[i]
+            for k in 0..order { y -= filter[k] * x[i - 1 - k] }
+            sum += y * y
+        }
+        let loud = std.f32.sqrt(sum / (past - order).to_f32()) * less
+        for i in past..past + n {
+            v.noise = v.noise.wrapping_mul(196314165).wrapping_add(907633515)
+            let y = (v.noise.to_i32() >> 16).to_f32() / 32768.0 * loud * 1.7
+            for k in 0..order { y += filter[k] * x[i - 1 - k] }
+            x[i] = std.num.clamp<f32>(y, -32768.0, 32767.0)
+        }
+    }
+    for i in 0..n { out[2 + i] = std.num.clamp<f32>(x[past + i], -32768.0, 32767.0).to_i16() }
+    for i in 0..ORDER { v.exact[i] = std.num.clamp<i64>((out[2 + n - ORDER + i].to_i64() << 30) / v.gain.to_i64(), -0x8000_0000, 0x7FFF_FFFF).to_i32() }
+    v.pitch = std.num.max<i32>(v.lost_pitch, 1)
+    v.fresh = false
+}
+
+// ---------------------------------------------------------------- left and right (4.2.7.1, 4.2.8)
+
+struct Silk {
+    channels: u64
+    /// In the stream now, and in the frame before: 0 if there was none.
+    coded: u64
+    coded_before: u64 = 0
+    khz: u64 = 16
+    voices: Vec<Voice>
+    /// Which frame of the packet is next, and how many it has.
+    frame: u64 = 0
+    frames: u64 = 1
+    /// How much of the middle the side has: as it is and of its low tones.
+    side: [i32; 2] = [0; 2]
+    side_before: [i32; 2] = [0; 2]
+    // The last two samples.
+    middle_end: [i16; 2] = [0; 2]
+    side_end: [i16; 2] = [0; 2]
+    /// There is no side.
+    alone: bool = false
+    alone_before: bool = false
+}
+
+fn Silk.new(channels: u64) -> Silk { Silk { channels, coded: channels, voices: [Voice {}, Voice {}] } }
+
+fn Silk.reset(mut s: Silk) { s = Silk { coded: s.coded, khz: s.khz, side: s.side, alone: s.alone, ..Silk.new(s.channels) } }
+
+fn read_side(mut r: Range) -> [i32; 2] {
+    let both = r.pick(STEREO, 8)
+    let out: [i32; 2] = [0; 2]
+    for i in 0..2 {
+        let at = r.pick(THIRDS, 8) + 3 * if i == 0 { both / 5 } else { both % 5 }
+        let step = times_16(STEREO_LEVELS[at + 1] - STEREO_LEVELS[at], 6554)
+        out[i] = STEREO_LEVELS[at] + step * (2 * r.pick(FIFTHS, 8).to_i32() + 1)
+    }
+    out[0] -= out[1]
+    out
+}
+
+/// Starts a packet of `ms`. What it says before its first frame goes for all of them.
+fn Silk.start(mut s: Silk, mut r: Range, ms: u64, lost: bool) {
+    s.frame = 0
+    s.frames = if ms > 20 { ms / 20 } else { 1 }
+    for c in 0..s.coded {
+        s.voices[c].quarters = if ms == 10 { 2 } else { 4 }
+        s.voices[c].set_rate(s.khz)
+    }
+    if lost { return }
+    for c in 0..s.coded {
+        for i in 0..s.frames { s.voices[c].lively[i] = r.is(1) }
+        s.voices[c].has_copy = r.is(1)
+    }
+    for c in 0..s.coded {
+        let which: u64 = if !s.voices[c].has_copy { 0 } else if s.frames == 1 { 1 } else { r.pick(COPIES[s.frames - 2], 8) + 1 }
+        for i in 0..3 { s.voices[c].copies[i] = which >> i & 1 != 0 }
+    }
+    // Goes past copies of the packet before, which are for when it was lost.
+    for i in 0..s.frames {
+        for c in 0..s.coded {
+            if !s.voices[c].copies[i] { continue }
+            if s.coded == 2 && c == 0 {
+                read_side(mut r)
+                if !s.voices[1].copies[i] { r.pick(MIDDLE, 8) }
+            }
+            let speech = s.voices[c].read(mut r, true, if i > 0 && s.voices[c].copies[i - 1] { .Follows } else { .Fresh })
+            read_speech_pulses(mut r, speech, s.voices[c].samples())
+        }
+    }
+}
+
+/// Reads the next frame, or makes one up if it is lost, and puts it at `at` in each channel of `out`. Gives how many
+/// samples it has. `first` is for the first frame of a packet of `ms`.
+fn Silk.read(mut s: Silk, mut r: Range, lost: bool, first: bool, ms: u64, t: Tables, mut out: Vec<Vec<f32>>, at: u64) -> u64 {
+    if s.coded > s.coded_before && s.coded_before != 0 { s.voices[1] = Voice {} }
+    // Right goes on as it was for one frame when there is only the middle.
+    let was_two = s.coded == 1 && s.coded_before == 2 && s.khz == s.voices[0].khz
+    if first { s.start(mut r, ms, lost) }
+    if s.channels == 2 && s.coded == 2 && s.coded_before == 1 {
+        s.side_before = [0; 2]
+        s.side_end = [0; 2]
+        s.voices[1].before = s.voices[0].before
+    }
+    s.coded_before = s.coded
+    if s.coded == 2 {
+        if lost { s.side = s.side_before } else {
+            s.side = read_side(mut r)
+            s.alone = !s.voices[1].lively[s.frame] && r.pick(MIDDLE, 8) == 1
+        }
+        if !s.alone && s.alone_before { s.voices[1].forget() }
+    }
+    let n = s.voices[0].samples()
+    let (x, y) = ([0i16; 322], [0i16; 322])
+    let start: Start = if s.frame == 0 { .Fresh } else { .Follows }
+    s.voices[0].run(mut r, lost, s.voices[0].lively[s.frame], start, mut x)
+    if s.coded == 2 && !(if lost { s.alone_before } else { s.alone }) {
+        if s.frame != 0 && s.alone_before { start = .FreshSide }
+        s.voices[1].run(mut r, lost, s.voices[1].lively[s.frame], start, mut y)
+    }
+    if s.channels == 2 && s.coded == 2 { s.to_left_right(mut x, mut y, n) } else {
+        for i in 0..2 {
+            x[i] = s.middle_end[i]
+            s.middle_end[i] = x[n + i]
+        }
+    }
+    let faster = t.faster[s.voices[0].khz / 4 - 2]
+    faster.run(x, 1, n, mut s.voices[0].before, mut out[0], at)
+    let made = n * faster.times
+    if s.channels == 2 {
+        if s.coded == 2 { faster.run(y, 1, n, mut s.voices[1].before, mut out[1], at) } else if was_two { faster.run(x, 1, n, mut s.voices[1].before, mut out[1], at) } else { for i in at..at + made { out[1][i] = out[0][i] } }
+    }
+    if lost { for c in 0..s.coded { s.voices[c].loud = 10 } } else { s.alone_before = s.alone }
+    s.frame += 1
+    made
+}
+
+/// Middle and side become left and right, a sample later: what the side has of the middle needs the next one.
+fn Silk.to_left_right(mut s: Silk, mut x: [i16; 322], mut y: [i16; 322], n: u64) {
+    for i in 0..2 {
+        x[i] = s.middle_end[i]
+        y[i] = s.side_end[i]
+        s.middle_end[i] = x[n + i]
+        s.side_end[i] = y[n + i]
+    }
+    let (now, step) = (s.side_before, [0i32; 2])
+    // It changes in the first 8 ms.
+    let change = 8 * s.voices[0].khz
+    for k in 0..2 { step[k] = round_off((s.side[k] - now[k]).to_i16().to_i32() * (65536 / change.to_i32()), 16) }
+    for i in 0..n {
+        for k in 0..2 { now[k] = if i < change { now[k] + step[k] } else { s.side[k] } }
+        let middle = x[i + 1].to_i32()
+        let low = (x[i].to_i32() + x[i + 2].to_i32() + 2 * middle) << 9
+        let v = (y[i + 1].to_i32() << 8) + times_16(low, now[0]) + times_16(middle << 11, now[1])
+        y[i + 1] = to_sample(round_off(v, 8)).to_i16()
+    }
+    s.side_before = s.side
+    for i in 1..n + 1 {
+        let (a, b) = (x[i].to_i32(), y[i].to_i32())
+        x[i] = to_sample(a + b).to_i16()
+        y[i] = to_sample(a - b).to_i16()
+    }
+}

@@ -1,0 +1,177 @@
+/// How the bits of a frame of CELT are shared out to its bands (RFC 6716, 4.3.3).
+///
+/// Ported from `crates/opus/src/celt/rate.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+const BANDS: u64 = 21
+/// Sizes are in eighths of a bit.
+const BIT: i32 = 8
+/// Of how loud a band is.
+const MOST_FINE_BITS: i32 = 8
+
+@derive(Copy)
+struct Share {
+    /// Bands from here on have nothing.
+    coded: u64
+    /// Bands from here on are the same left and right, but for how loud they are.
+    together: u64 = 0
+    /// Left and right are stored apart.
+    apart: bool = false
+    /// What the last band left over.
+    spare: i32 = 0
+    /// For the lines of each band.
+    lines: [i32; 21]
+    /// Whole bits for how loud it is, and whether it comes last if some are left.
+    fine: [i32; 21] = [0; 21]
+    late: [bool; 21] = [false; 21]
+}
+
+/// Lines of a band in 2.5 ms.
+@inline
+fn wide(band: u64) -> i32 { (EDGES[band + 1] - EDGES[band]).to_i32() }
+
+/// The frame has `120 << long` lines, `all` is what is left of it, and `extra` what some bands get on top.
+fn Share.read(mut r: Range, start: u64, end: u64, extra: [i32; 21], most: [i32; 21], tilt: i32, all: i32, channels: i32, long: i32) -> Share {
+    let left = std.num.max<i32>(all, 0)
+    // Kept for what is said below: that no more bands go, from where on left and right are together, and whether apart.
+    let for_end = if left >= BIT { BIT } else { 0 }
+    left -= for_end
+    let (for_together, for_apart) = (0i32, 0i32)
+    if channels == 2 && CHOICE[end - start] <= left {
+        for_together = CHOICE[end - start]
+        left -= for_together
+        for_apart = if left >= BIT { BIT } else { 0 }
+        left -= for_apart
+    }
+    let (least, tilted) = ([0i32; 21], [0i32; 21])
+    let low = channels * BIT
+    for b in start..end {
+        let w = wide(b)
+        least[b] = std.num.max<i32>(low, 3 * w << long << 3 >> 4)
+        tilted[b] = channels * w * (tilt - 5 - long) * (end - b - 1).to_i32() * (8i32 << long) >> 6
+        if w << long == 1 { tilted[b] -= low }
+    }
+    // The best of the rows for which there is enough.
+    let (good, bad) = (1u64, 10u64)
+    while good <= bad {
+        let mid = (good + bad) / 2
+        let want: [i32; 21] = [0; 21]
+        for b in start..end { want[b] = row(b, mid, channels, long, tilted[b]) + extra[b] }
+        if fit(mut want, start, end, least, most, low) > left { bad = mid - 1 } else { good = mid + 1 }
+    }
+    let (base, more) = ([0i32; 21], [0i32; 21])
+    // Bands up to here stay.
+    let stay = start
+    for b in start..end {
+        base[b] = row(b, good - 1, channels, long, tilted[b]) + if good > 1 { extra[b] } else { 0 }
+        let next = if good <= 10 { row(b, good, channels, long, tilted[b]) } else if most[b] > 0 { std.num.max<i32>(most[b] + tilted[b], 0) } else { 0 }
+        more[b] = std.num.max<i32>(next + extra[b] - base[b], 0)
+        if extra[b] > 0 { stay = b }
+    }
+    // As far as there is enough from that row to the next, in 64 steps.
+    let (from, to) = (0i32, 64i32)
+    let bits: [i32; 21] = [0; 21]
+    for _ in 0..6 {
+        let mid = (from + to) / 2
+        for b in start..end { bits[b] = base[b] + (mid * more[b] >> 6) }
+        if fit(mut bits, start, end, least, most, low) > left { to = mid } else { from = mid }
+    }
+    for b in start..end { bits[b] = base[b] + (from * more[b] >> 6) }
+    let sum = fit(mut bits, start, end, least, most, low)
+    // Bands at the end go, until one is told to stay.
+    let coded = end
+    while true {
+        let b = coded - 1
+        if b <= stay {
+            left += for_end
+            break
+        }
+        let over = left - sum
+        let lines = (EDGES[coded] - EDGES[start]).to_i32()
+        let each = over / lines
+        let rest = std.num.max<i32>(over - each * lines - (EDGES[b] - EDGES[start]).to_i32(), 0)
+        let has = bits[b] + each * wide(b) + rest
+        if has >= std.num.max<i32>(least[b], low + BIT) {
+            if r.is(1) { break }
+            sum += BIT
+            has -= BIT
+        }
+        sum -= bits[b] + for_together
+        if for_together > 0 { for_together = CHOICE[b - start] }
+        bits[b] = if has >= low { low } else { 0 }
+        sum += for_together + bits[b]
+        coded = b
+    }
+    let s = Share { coded, lines: bits }
+    if for_together > 0 { s.together = start + r.below((coded + 1 - start).to_u32()).to_u64() }
+    if s.together <= start { left += for_apart } else if for_apart > 0 { s.apart = r.is(1) }
+    let over = left - sum
+    let lines = (EDGES[coded] - EDGES[start]).to_i32()
+    let each = over / lines
+    over -= each * lines
+    for b in start..coded {
+        let first = std.num.min<i32>(over, wide(b))
+        s.lines[b] += each * wide(b) + first
+        over -= first
+    }
+    s.set_fine(start, end, most, channels, long)
+    s
+}
+
+/// What row `n` gives a band.
+fn row(band: u64, n: u64, channels: i32, long: i32, tilted: i32) -> i32 {
+    let v = channels * wide(band) * SHARES[band][n] << long >> 2
+    if v > 0 { std.num.max<i32>(v + tilted, 0) } else { 0 }
+}
+
+/// Limits what the bands get, and gives the sum. Bands at the end with too little for lines only get `low`, or nothing.
+fn fit(mut bits: [i32; 21], start: u64, end: u64, least: [i32; 21], most: [i32; 21], low: i32) -> i32 {
+    let (sum, enough) = (0i32, false)
+    for i in 0..end - start {
+        let b = end - 1 - i
+        enough = enough || bits[b] >= least[b]
+        bits[b] = std.num.min<i32>(if enough { bits[b] } else if bits[b] >= low { low } else { 0 }, most[b])
+        sum += bits[b]
+    }
+    sum
+}
+
+/// Takes from the bits of each band those that say how loud it is.
+fn Share.set_fine(mut s: Share, start: u64, end: u64, most: [i32; 21], channels: i32, long: i32) {
+    let shift = if channels == 2 { 1i32 } else { 0 }
+    for b in start..s.coded {
+        let lines = wide(b) << long
+        let bits = s.lines[b] + s.spare
+        let over = std.num.max<i32>(bits - if lines > 1 { most[b] } else { channels * BIT }, 0)
+        bits -= over
+        s.late[b] = true
+        if lines > 1 {
+            // Left and right together have one number more: how far they are apart.
+            let count = channels * lines + if channels == 2 && lines > 2 && !s.apart && b < s.together { 1 } else { 0 }
+            let logs = count * (LOG_WIDTH[b] + long * BIT)
+            let offset = (logs >> 1) - count * 21
+            if lines == 2 { offset += count * BIT >> 2 }
+            if bits + offset < count * 2 * BIT { offset += logs >> 2 } else if bits + offset < count * 3 * BIT { offset += logs >> 3 }
+            let fine = std.num.max<i32>(bits + offset + count * BIT / 2, 0) / count >> 3
+            if channels * fine > bits >> 3 { fine = bits >> shift >> 3 }
+            fine = std.num.min<i32>(fine, MOST_FINE_BITS)
+            s.fine[b] = fine
+            s.late[b] = fine * count * BIT >= bits + offset
+            bits -= channels * fine * BIT
+        }
+        if over > 0 {
+            // More than it can use for lines.
+            let fine = std.num.min<i32>(over >> (shift + 3), MOST_FINE_BITS - s.fine[b])
+            s.fine[b] += fine
+            s.late[b] = fine * channels * BIT >= over - s.spare
+            over -= fine * channels * BIT
+        }
+        s.lines[b] = bits
+        s.spare = over
+    }
+    for b in s.coded..end {
+        s.fine[b] = s.lines[b] >> shift >> 3
+        s.late[b] = s.fine[b] < 1
+        s.lines[b] = 0
+    }
+}

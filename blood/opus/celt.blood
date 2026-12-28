@@ -1,0 +1,385 @@
+/// The part of Opus for all sound (RFC 6716, 4.3): how loud each band is, its shape, and from that samples.
+///
+/// Ported from `crates/opus/src/celt.rs` and `celt/{energy,bands}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+/// Samples before the end of a frame that are kept, for the pitch.
+const KEPT: u64 = 2048
+
+/// What a comb adds of the sound one pitch before (4.3.7.1).
+@derive(Copy, Eq)
+struct Comb { pitch: u64 = 15, gain: f32 = 0.0, kind: u64 = 0 }
+
+struct Celt {
+    /// That come out, and that are in the stream.
+    channels: u64
+    coded: u64
+    /// The bands that are in it.
+    start: u64 = 0
+    end: u64 = BANDS
+    noise: u32 = 0
+    /// Frames lost since the last one.
+    lost: u32 = 0
+    /// Lost frames aren't made of the pitch: there was one frame at most since others were lost.
+    unsure: bool = true
+    comb: Comb = Comb {}
+    comb_before: Comb = Comb {}
+    /// How loud each band is, left and right, as a power of 2: in this frame, and at least in the two before.
+    loud: [[f32; 21]; 2] = [[0.0; 21]; 2]
+    loud_1: [[f32; 21]; 2] = [[-28.0; 21]; 2]
+    loud_2: [[f32; 21]; 2] = [[-28.0; 21]; 2]
+    /// Of the noise that is always there.
+    quiet: [[f32; 21]; 2] = [[0.0; 21]; 2]
+    /// Low tones are stored quieter than they are. This is what undoes it.
+    low: [f32; 2] = [0.0; 2]
+    /// Samples of each channel, then the start of the next frame.
+    kept: Vec<Vec<f32>>
+}
+
+/// What all streams use in turn.
+struct Room {
+    shapes: Shapes
+    /// The lines of each channel, as loud as they are.
+    left: Vec<f32>
+    right: Vec<f32>
+}
+
+fn Room.new() -> Room { Room { shapes: Shapes.new(), left: std.Vec.filled(LINES, 0.0f32), right: std.Vec.filled(LINES, 0.0f32) } }
+
+fn Celt.new(channels: u64) -> Celt { Celt { channels, coded: channels, kept: [std.Vec.filled(KEPT + OVERLAP, 0.0f32) for _ in 0..channels] } }
+
+fn Celt.reset(mut c: Celt) { c = Celt { coded: c.coded, start: c.start, end: c.end, ..Celt.new(c.channels) } }
+
+/// Reads a frame of `n` samples and puts them at `at` in each channel of `out`. `size` is how many bytes it has: without at
+/// least two it is lost.
+fn Celt.read(mut c: Celt, mut r: Range, size: u64, n: u64, t: Tables, mut room: Room, mut out: Vec<Vec<f32>>, at: u64) {
+    let long: u64 = match n { 120 => 0, 240 => 1, 480 => 2, _ => 3 }
+    if size > 1 { c.read_frame(mut r, size.to_i32() * 8, n, long, t, mut room) } else { c.replace(n, long, t, mut room) }
+    for ch in 0..c.channels {
+        let low = c.low[ch]
+        for i in 0..n {
+            let v = c.kept[ch][KEPT - n + i] + 1e-30 + low
+            low = 0.8500061 * v
+            out[ch][at + i] = v * (1.0 / 32768.0)
+        }
+        c.low[ch] = low
+    }
+}
+
+/// How much louder than the mean a band is follows from the frame before and the band below. These are the parts that do.
+const FROM_BEFORE: [f32; 4] = [0.8984375, 0.796875, 0.6484375, 0.5]
+const NOT_FROM_BELOW: [f32; 4] = [30147.0 / 32768.0, 22282.0 / 32768.0, 12124.0 / 32768.0, 6554.0 / 32768.0]
+
+fn Celt.read_frame(mut c: Celt, mut r: Range, all: i32, n: u64, long: u64, t: Tables, mut room: Room) {
+    c.unsure = c.unsure && c.lost != 0
+    if c.coded == 1 { for b in 0..BANDS { c.loud[0][b] = std.num.max<f32>(c.loud[0][b], c.loud[1][b]) } }
+    let silent = r.used() >= all || r.used() == 1 && r.is(15)
+    // As if all bits were used.
+    if silent { r.count += all - r.used() }
+    let comb = Comb {}
+    if c.start == 0 && r.used() + 16 <= all && r.is(1) {
+        let octave = r.below(6)
+        comb.pitch = ((16u32 << octave) + r.bits(4 + octave) - 1).to_u64()
+        let gain = r.bits(3) + 1
+        if r.used() + 2 <= all { comb.kind = r.pick(COMB_KINDS, 2) }
+        comb.gain = 0.09375 * gain.to_f32()
+    }
+    let short = long > 0 && r.used() + 3 <= all && r.is(3)
+    let fresh = r.used() + 3 <= all && r.is(3)
+    c.read_loud(mut r, all, long, fresh)
+    let finer = c.read_finer(mut r, all, long, short)
+    let spread = if r.used() + 4 <= all { r.pick(SPREADS, 5) } else { 2 }
+    let (channels, shift) = (c.coded.to_i32(), long.to_i32())
+    let (most, extra) = ([0i32; 21], [0i32; 21])
+    for b in 0..BANDS { most[b] = (MOST[long][c.coded - 1][b] + 64) * channels * (wide(b) << shift) >> 2 }
+    // Some bands get more, one step for each bit that is set.
+    let (left, rare) = (all * BIT, 6i32)
+    for b in c.start..c.end {
+        let lines = channels * wide(b) << shift
+        let step = std.num.min<i32>(lines * BIT, std.num.max<i32>(6 * BIT, lines))
+        let cost = rare
+        while r.used_eighths() + cost * BIT < left && extra[b] < most[b] {
+            if !r.is(cost.to_u32()) { break }
+            extra[b] += step
+            left -= step
+            cost = 1
+        }
+        if extra[b] > 0 { rare = std.num.max<i32>(2, rare - 1) }
+    }
+    let tilt = if r.used_eighths() + 6 * BIT <= left { r.pick(TILTS, 7).to_i32() } else { 5 }
+    let bits = all * BIT - r.used_eighths() - 1
+    let can_fill = short && long >= 2 && bits >= (shift + 2) * BIT
+    let kept_bit = if can_fill { BIT } else { 0 }
+    let share = Share.read(mut r, c.start, c.end, extra, most, tilt, bits - kept_bit, channels, shift)
+    for b in c.start..c.end {
+        if share.fine[b] <= 0 { continue }
+        for ch in 0..c.coded { c.loud[ch][b] += (r.bits(share.fine[b].to_u32()).to_f32() + 0.5) * (1i32 << (14 - share.fine[b])).to_f32() / 16384.0 - 0.5 }
+    }
+    for ch in 0..c.channels { std.Vec.copy_within(mut c.kept[ch], 0, n, KEPT + OVERLAP / 2 - n) }
+    room.shapes.noise = c.noise
+    let plan = Plan { start: c.start, end: c.end, channels: c.coded, long: shift, short, spread, finer, upright: c.channels == 1 }
+    room.shapes.read(mut r, t, plan, share, all * BIT - kept_bit)
+    let fill = can_fill && r.bits(1) != 0
+    // Bits that are left say a bit more on how loud the bands are.
+    let left = all - r.used()
+    for late in [false, true] {
+        for b in c.start..c.end {
+            if left < channels { break }
+            if share.fine[b] >= MOST_FINE_BITS || share.late[b] != late { continue }
+            for ch in 0..c.coded { c.loud[ch][b] += (r.bits(1).to_f32() - 0.5) * (1i32 << (13 - share.fine[b])).to_f32() / 16384.0 }
+            left -= channels
+        }
+    }
+    if fill { c.fill_empty(mut room.shapes, share, long) }
+    if silent { for ch in 0..c.coded { c.loud[ch] = [-28.0; 21] } }
+    c.make_samples(mut room, n, long, short, silent, c.coded, t)
+    for ch in 0..c.channels {
+        let at = KEPT - n
+        add_comb(mut c.kept[ch], at, OVERLAP, c.comb_before, c.comb, t.window)
+        if long != 0 { add_comb(mut c.kept[ch], at + OVERLAP, n - OVERLAP, c.comb, comb, t.window) }
+    }
+    c.comb_before = if long != 0 { comb } else { c.comb }
+    c.comb = comb
+    if c.coded == 1 { c.loud[1] = c.loud[0] }
+    if !short {
+        c.loud_2 = c.loud_1
+        c.loud_1 = c.loud
+    }
+    for ch in 0..2 {
+        for b in 0..BANDS {
+            if short { c.loud_1[ch][b] = std.num.min<f32>(c.loud_1[ch][b], c.loud[ch][b]) } else { c.quiet[ch][b] = std.num.min<f32>(c.quiet[ch][b] + (1u32 << long.to_u32()).to_f32() * 0.001, c.loud[ch][b]) }
+            if b < c.start || b >= c.end {
+                c.loud[ch][b] = 0.0
+                c.loud_1[ch][b] = -28.0
+                c.loud_2[ch][b] = -28.0
+            }
+        }
+    }
+    c.noise = r.range
+    c.lost = 0
+}
+
+/// How loud each band is, in steps of 6 dB (4.3.2.1). `fresh` frames don't need the one before.
+fn Celt.read_loud(mut c: Celt, mut r: Range, all: i32, long: u64, fresh: bool) {
+    let below: [f32; 2] = [0.0; 2]
+    for b in c.start..c.end {
+        for ch in 0..c.coded {
+            let left = all - r.used()
+            let change = if left >= 15 { read_change(mut r, CHANGES[long][if fresh { 1 } else { 0 }][b]) } else if left >= 2 {
+                let v = r.pick(SMALL_CHANGES, 2).to_i32()
+                if v == 1 { -1 } else { v / 2 }
+            } else if left == 1 && !r.is(1) { 0 } else { -1 }
+            let v = change.to_f32()
+            c.loud[ch][b] = (if fresh { 0.0 } else { FROM_BEFORE[long] }) * std.num.max<f32>(c.loud[ch][b], -9.0) + below[ch] + v
+            below[ch] = below[ch] + v - (if fresh { 4915.0 / 32768.0 } else { NOT_FROM_BELOW[long] }) * v
+        }
+    }
+}
+
+/// A change, of which each larger one is less likely by the same factor (4.3.2.1).
+fn read_change(mut r: Range, chance: [u32; 2]) -> i32 {
+    let (some, less) = (chance[0] << 7, chance[1] << 6)
+    let at = r.find(32768)
+    if at < some {
+        r.take(0, some, 32768)
+        return 0
+    }
+    // Each has the same place below 0 and above it.
+    let (v, from) = (1i32, some)
+    some = ((32736 - some) * (16384 - less) >> 15) + 1
+    while some > 1 && at >= from + 2 * some {
+        from += 2 * some
+        some = ((2 * some - 2) * less >> 15) + 1
+        v += 1
+    }
+    if some == 1 {
+        let more = (at - from) / 2
+        v += more.to_i32()
+        from += 2 * more
+    }
+    if at < from + some { v = -v } else { from += some }
+    r.take(from, std.num.min<u32>(from + some, 32768), 32768)
+    v
+}
+
+/// Whether each band is finer in time or in tone (4.3.1).
+fn Celt.read_finer(c: Celt, mut r: Range, all: i32, long: u64, short: bool) -> [i32; 21] {
+    let cost: u32 = if short { 2 } else { 4 }
+    let can_pick = long > 0 && r.used() + cost.to_i32() < all
+    let most = all - if can_pick { 1 } else { 0 }
+    let (now, any) = (false, false)
+    let changed: [bool; 21] = [false; 21]
+    for b in c.start..c.end {
+        if r.used() + cost.to_i32() <= most {
+            now = now != r.is(cost)
+            any = any || now
+        }
+        changed[b] = now
+        cost = if short { 4 } else { 5 }
+    }
+    let row: u64 = if short { 4 } else { 0 }
+    let one: u64 = if any { 1 } else { 0 }
+    if can_pick && FINER[long][row + one] != FINER[long][row + 2 + one] && r.is(1) { row += 2 }
+    let out: [i32; 21] = [0; 21]
+    for b in c.start..c.end { out[b] = FINER[long][row + if changed[b] { 1 } else { 0 }] }
+    out
+}
+
+/// Fills blocks without anything with noise as loud as the frames before, or they would be heard as holes (4.3.5).
+fn Celt.fill_empty(c: Celt, mut s: Shapes, share: Share, long: u64) {
+    let noise = s.noise
+    for b in c.start..c.end {
+        let lines = EDGES[b + 1] - EDGES[b]
+        let depth = (1 + share.lines[b]).to_u32() / lines.to_u32() >> long.to_u32()
+        let most = 0.5 * power_of_2(-0.125 * depth.to_f32())
+        for ch in 0..c.coded {
+            let (x, y) = (c.loud_1[ch][b], c.loud_2[ch][b])
+            if c.coded == 1 {
+                x = std.num.max<f32>(x, c.loud_1[1][b])
+                y = std.num.max<f32>(y, c.loud_2[1][b])
+            }
+            let g = 2.0 * power_of_2(-std.num.max<f32>(c.loud[ch][b] - std.num.min<f32>(x, y), 0.0))
+            if long == 3 { g *= 1.41421356 }
+            g = std.num.min<f32>(g, most) * (1.0 / std.f32.sqrt((lines << long).to_f32()))
+            let at = ch * LINES + (EDGES[b] << long)
+            let any = false
+            for k in 0..1u64 << long {
+                if s.filled[b][ch] >> k.to_u32() & 1 != 0 { continue }
+                any = true
+                for i in 0..lines {
+                    noise = next_noise(noise)
+                    s.lines[at + (i << long) + k] = if noise & 0x8000 != 0 { g } else { -g }
+                }
+            }
+            if any { level(mut s.lines, at, lines << long, 1.0) }
+        }
+    }
+}
+
+/// Makes samples of the shapes and how loud they are, after those that are kept.
+fn Celt.make_samples(mut c: Celt, mut room: Room, n: u64, long: u64, short: bool, silent: bool, coded: u64, t: Tables) {
+    c.scale(room.shapes, 0, n, long, silent, mut room.left)
+    if coded == 2 {
+        c.scale(room.shapes, 1, n, long, silent, mut room.right)
+        if c.channels == 1 { for i in 0..n { room.left[i] = 0.5 * (room.left[i] + room.right[i]) } }
+    }
+    let (blocks, size) = if short { (1u64 << long, 0u64) } else { (1u64, long) }
+    for ch in 0..c.channels {
+        for b in 0..blocks {
+            let at = KEPT - n + OVERLAP * b
+            if ch == 1 && coded == 2 { t.run(size, room.right, b, blocks, mut c.kept[ch], at) } else { t.run(size, room.left, b, blocks, mut c.kept[ch], at) }
+        }
+    }
+}
+
+/// The lines of one channel as loud as they are.
+fn Celt.scale(c: Celt, s: Shapes, ch: u64, n: u64, long: u64, silent: bool, mut out: Vec<f32>) {
+    std.slice.fill(mut out, 0.0)
+    if silent { return }
+    for b in c.start..c.end {
+        let g = power_of_2(std.num.min<f32>(c.loud[ch][b] + USUAL[b], 32.0))
+        for i in EDGES[b] << long..EDGES[b + 1] << long { out[i] = s.lines[ch * LINES + i] * g }
+    }
+}
+
+/// Adds the sound of one pitch before to `n` samples. It changes from one comb to the other in the first 120.
+fn add_comb(mut x: Vec<f32>, at: u64, n: u64, old: Comb, new: Comb, window: Vec<f32>) {
+    if old.gain == 0.0 && new.gain == 0.0 { return }
+    let (a, b, c) = (old.gain * COMBS[old.kind][0], old.gain * COMBS[old.kind][1], old.gain * COMBS[old.kind][2])
+    let (d, e, f) = (new.gain * COMBS[new.kind][0], new.gain * COMBS[new.kind][1], new.gain * COMBS[new.kind][2])
+    let (p, q) = (old.pitch, new.pitch)
+    let change = if old == new { 0u64 } else { OVERLAP }
+    for i in at..at + change {
+        let on = window[i - at] * window[i - at]
+        let off = 1.0 - on
+        x[i] = x[i] + off * a * x[i - p] + off * b * (x[i + 1 - p] + x[i - p - 1]) + off * c * (x[i + 2 - p] + x[i - p - 2]) + on * d * x[i - q] + on * e * (x[i + 1 - q] + x[i - q - 1]) + on * f * (x[i + 2 - q] + x[i - q - 2])
+    }
+    if new.gain == 0.0 { return }
+    for i in at + change..at + n { x[i] = x[i] + d * x[i - q] + e * (x[i + 1 - q] + x[i - q - 1]) + f * (x[i + 2 - q] + x[i - q - 2]) }
+}
+
+// ---------------------------------------------------------------- lost frames, which the standard leaves open
+
+/// Makes something for a frame that is lost: the last pitch again, or later noise, ever quieter.
+fn Celt.replace(mut c: Celt, n: u64, long: u64, t: Tables, mut room: Room) {
+    if c.lost < 5 && c.start == 0 && !c.unsure { c.repeat_pitch(n, t) } else {
+        let less: f32 = if c.lost == 0 { 1.5 } else { 0.5 }
+        room.shapes.noise = c.noise
+        for ch in 0..c.channels {
+            for b in c.start..c.end {
+                c.loud[ch][b] = std.num.max<f32>(c.quiet[ch][b], c.loud[ch][b] - less)
+                let (at, lines) = (ch * LINES + (EDGES[b] << long), wide(b).to_u64() << long)
+                for i in at..at + lines {
+                    room.shapes.noise = next_noise(room.shapes.noise)
+                    room.shapes.lines[i] = (room.shapes.noise.to_i32() >> 20).to_f32()
+                }
+                level(mut room.shapes.lines, at, lines, 1.0)
+            }
+            std.Vec.copy_within(mut c.kept[ch], 0, n, KEPT + OVERLAP / 2 - n)
+        }
+        c.noise = room.shapes.noise
+        c.make_samples(mut room, n, long, false, false, c.channels, t)
+    }
+    c.lost += 1
+}
+
+fn Celt.repeat_pitch(mut c: Celt, n: u64, t: Tables) {
+    let pitch = if c.lost == 0 { find_pitch(c.kept) } else { std.num.clamp<u64>(c.comb_before.pitch, 100, 720) }
+    // Kept there for the next one that is lost.
+    c.comb_before.pitch = pitch
+    let less = powered(0.8, c.lost + 1)
+    let end = KEPT - n
+    for ch in 0..c.channels {
+        let x = c.kept[ch]
+        let (before, now) = (0f32, 0f32)
+        for i in 0..pitch {
+            now += x[KEPT - pitch + i] * x[KEPT - pitch + i]
+            before += x[KEPT - 2 * pitch + i] * x[KEPT - 2 * pitch + i]
+        }
+        // It goes on as it did in the last two.
+        let quieter: f32 = if before > 0.0 { std.num.min<f32>(std.f32.sqrt(now / before), 1.0) } else { 0.0 }
+        let g: f32 = 1.0
+        let more: Vec<f32> = []
+        for i in 0..n + OVERLAP {
+            if i > 0 && i % pitch == 0 { g *= quieter }
+            more.push(x[KEPT - pitch + i % pitch] * g * less)
+        }
+        std.Vec.copy_within(mut c.kept[ch], 0, n, KEPT + OVERLAP / 2 - n)
+        for i in 0..n { c.kept[ch][end + i] = more[i] }
+        for i in 0..OVERLAP / 2 { c.kept[ch][KEPT + i] = t.window[i] * more[n + OVERLAP - 1 - i] + t.window[OVERLAP - 1 - i] * more[n + i] }
+    }
+}
+
+/// `x` times itself, `n` times, in the order that rounds as other systems do.
+fn powered(x: f32, n: u32) -> f32 {
+    let (out, square, rest) = (1f32, x, n)
+    while true {
+        if rest & 1 != 0 { out *= square }
+        rest = rest >> 1
+        if rest == 0 { break }
+        square *= square
+    }
+    out
+}
+
+/// How far back the last 304 samples are most alike, from 100 to 720.
+fn find_pitch(kept: Vec<Vec<f32>>) -> u64 {
+    let x: Vec<f32> = [if kept.len() == 2 { kept[0][KEPT - 1024 + i] + kept[1][KEPT - 1024 + i] } else { kept[0][KEPT - 1024 + i] } for i in 0..1024]
+    let all: f32 = 0.0
+    for i in 720..1024 { all += x[i] * x[i] }
+    all += 1e-9
+    let (best, most) = (100u64, -3.4028235e38f32)
+    for back in 100..721 {
+        let (both, one) = (0f32, 1e-9f32)
+        for i in 720..1024 {
+            both += x[i] * x[i - back]
+            one += x[i - back] * x[i - back]
+        }
+        let v = both / std.f32.sqrt(all * one)
+        if v > most {
+            most = v
+            best = back
+        }
+    }
+    best
+}

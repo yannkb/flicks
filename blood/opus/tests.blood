@@ -1,0 +1,647 @@
+namespace opus
+
+fn next(mut s: u64) -> u64 {
+    s = s ^ s << 13
+    s = s ^ s >> 7
+    s = s ^ s << 17
+    s
+}
+
+// ---------------------------------------------------------------- reading numbers
+
+/// Writes what `Range` reads (5.1).
+struct Writer {
+    out: Vec<u8> = []
+    range: u64 = 0x8000_0000
+    low: u64 = 0
+    /// Bits for the back.
+    bits: Vec<u8> = []
+}
+
+/// The sum of `out` and what is above it.
+fn Writer.carry(mut w: Writer) {
+    let i = w.out.len()
+    while i > 0 {
+        i -= 1
+        w.out[i] = w.out[i].wrapping_add(1)
+        if w.out[i] != 0 { return }
+    }
+}
+
+fn Writer.fill(mut w: Writer) {
+    if w.low >= 1u64 << 31 {
+        w.carry()
+        w.low -= 1u64 << 31
+    }
+    while w.range <= 1 << 23 {
+        w.out.push((w.low >> 23).to_u8())
+        w.low = (w.low & 0x7F_FFFF) << 8
+        w.range = w.range << 8
+    }
+}
+
+fn Writer.put(mut w: Writer, from: u64, to: u64, total: u64) {
+    let part = w.range / total
+    if from > 0 {
+        w.low += w.range - part * (total - from)
+        w.range = part * (to - from)
+    } else { w.range -= part * (total - to) }
+    w.fill()
+}
+
+/// Something true once in `2^rare` times, for which the last part of the range is.
+fn Writer.put_is(mut w: Writer, yes: bool, rare: u64) {
+    let part = w.range >> rare
+    if yes {
+        w.low += w.range - part
+        w.range = part
+    } else { w.range -= part }
+    w.fill()
+}
+
+/// What `Range.pick` gives as `v`.
+fn Writer.put_pick(mut w: Writer, table: [u8], v: u64) { w.put(if v == 0 { 0 } else { 256 - table[v - 1].to_u64() }, 256 - table[v].to_u64(), 256) }
+
+fn Writer.put_bits(mut w: Writer, v: u64, n: u64) { for i in 0..n { w.bits.push((v >> i & 1).to_u8()) } }
+
+fn Writer.put_below(mut w: Writer, v: u64, total: u64) {
+    let bits = bits_of((total - 1).to_u32()).to_u64()
+    if bits <= 8 { return w.put(v, v + 1, total) }
+    let low = bits - 8
+    w.put(v >> low, (v >> low) + 1, ((total - 1) >> low) + 1)
+    w.put_bits(v & (1u64 << low) - 1, low)
+}
+
+fn Writer.finish(mut w: Writer, size: u64) -> Vec<u8> {
+    // Any number from here on that is in the range does.
+    w.low += w.range - 1
+    if w.low >= 1u64 << 31 {
+        w.carry()
+        w.low -= 1u64 << 31
+    }
+    for i in 0..4u64 { w.out.push((w.low << 1 >> (24 - 8 * i)).to_u8()) }
+    let out = w.out.clone()
+    while out.len() < size { out.push(0) }
+    for i in 0..w.bits.len() { out[size - 1 - i / 8] = out[size - 1 - i / 8] | w.bits[i] << (i % 8).to_u8() }
+    out
+}
+
+test "numbers come back as they were written" {
+    let state: u64 = 1
+    let table: [u8; 4] = [200, 120, 30, 0]
+    for _ in 0..200 {
+        let what: Vec<(u64, u64, u64)> = []
+        let w = Writer {}
+        for _ in 0..next(mut state) % 200 + 1 {
+            let kind = next(mut state) % 5
+            let (v, n): (u64, u64) = match kind {
+                0 => (next(mut state), next(mut state) % 1000 + 2)
+                1 => (next(mut state) % 7 / 6, next(mut state) % 15 + 1)
+                2 => (next(mut state), next(mut state) % 24 + 1)
+                3 => (next(mut state), next(mut state) % 100000000 + 2)
+                _ => (next(mut state) % 4, 0)
+            }
+            match kind {
+                0 => {
+                    v = v % n
+                    w.put(v, v + 1, n)
+                }
+                1 => w.put_is(v == 1, n)
+                2 => {
+                    v = v & (1u64 << n) - 1
+                    w.put_bits(v, n)
+                }
+                3 => {
+                    v = v % n
+                    w.put_below(v, n)
+                }
+                _ => w.put_pick(table, v)
+            }
+            what.push((kind, v, n))
+        }
+        let d = w.finish(2000)
+        let r = Range.new(d)
+        for (kind, v, n) in what {
+            let total = n.to_u32()
+            let got = match kind {
+                0 => {
+                    let at = r.find(total)
+                    r.take(at, at + 1, total)
+                    at.to_u64()
+                }
+                1 => if r.is(total) { 1 } else { 0 }
+                2 => r.bits(total).to_u64()
+                3 => r.below(total).to_u64()
+                _ => r.pick(table, 8)
+            }
+            assert (kind, got) == (kind, v)
+        }
+    }
+}
+
+test "a new reader has used one bit" {
+    let r = Range.new([0, 0, 0, 0, 0, 0, 0, 0])
+    assert (r.used(), r.used_eighths()) == (1, 8)
+    // Past the end are zeros.
+    let e = Range.new([])
+    for i in 0..100u32 {
+        assert e.bits(1 + i % 20) == 0
+        assert e.below(3 + i * 77) < 3 + i * 77
+        assert e.pick([250, 100, 0], 8) < 3
+        e.is(1 + i % 15)
+    }
+    assert e.used() > 2000
+}
+
+// ---------------------------------------------------------------- heads and packets
+
+fn head(rest: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("OpusHead")
+    for b in rest { out.push(b) }
+    out
+}
+
+fn refused(d: [u8]) -> str { match try Head.read(d) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "a head for stereo" {
+    let d = head([1, 2, 0x38, 1, 0x80, 0xBB, 0, 0, 0, 1, 0])
+    let h = Head.read(d)?
+    assert h == Head { channels: 2, skip: 312, rate: 48000, gain: 256, family: 0, streams: 1, pairs: 1, mapping: [0, 1] }
+    assert h.to_bytes() == d
+    // MP4 has the same, with the high bytes first.
+    assert Head.from_dops([0, 2, 1, 0x38, 0, 0, 0xBB, 0x80, 1, 0, 0])? == h
+    h.gain = -2
+    assert Head.read(h.to_bytes())? == h
+}
+
+test "a head for six channels" {
+    let d = head([1, 6, 0x38, 1, 0x80, 0xBB, 0, 0, 0, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5])
+    let h = Head.read(d)?
+    assert (h.channels, h.streams, h.pairs) == (6, 4, 2)
+    assert h.mapping == [0u8, 4, 1, 2, 3, 5]
+    assert h.to_bytes() == d
+}
+
+fn with(channels: u8, rest: [u8]) -> Vec<u8> {
+    let d = head([1, channels, 0, 0, 0, 0, 0, 0, 0, 0])
+    for b in rest { d.push(b) }
+    d
+}
+
+test "heads that are wrong" {
+    assert refused([]) == "invalid header: missing OpusHead magic"
+    assert refused(std.bytes.of_str("OpusTags...........")) == "invalid header: missing OpusHead magic"
+    assert refused(head([1, 2, 0, 0, 0, 0, 0, 0, 0, 0])) == "invalid header: missing OpusHead magic"
+    assert refused(head([16, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0])) == "unsupported: OpusHead major version"
+    assert refused(with(0, [0])) == "invalid header: zero channels"
+    assert refused(with(3, [0])) == "invalid header: family 0 allows at most 2 channels"
+    assert refused(with(4, [3, 1, 1, 0, 1, 2, 3])) == "unsupported: channel mapping family 3 (projection)"
+    assert refused(with(2, [1, 1, 1, 0])) == "invalid header: truncated channel mapping table"
+    assert refused(with(2, [1, 0, 0, 0, 1])) == "invalid header: bad stream counts"
+    assert refused(with(2, [1, 1, 2, 0, 1])) == "invalid header: bad stream counts"
+    assert refused(with(2, [255, 200, 56, 0, 1])) == "invalid header: bad stream counts"
+    assert refused(with(9, [1, 9, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])) == "invalid header: family 1 allows 1 to 8 channels"
+    assert refused(with(2, [1, 1, 1, 0, 2])) == "invalid header: channel mapping out of range"
+    assert refused(with(2, [1, 1, 1, 0, 255])) == ""
+    assert match try Head.from_dops([0, 2]) { .Ok(_) => "", .Err(e) => e.message() } == "invalid header: dOps too short"
+    assert match try Head.from_dops([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]) { .Ok(_) => "", .Err(e) => e.message() } == "unsupported: dOps version"
+}
+
+test "how frames are stored" {
+    let widths: [u64; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 0, 0, 0, 0, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]
+    for i in 0..32 {
+        let k = Kind.read(i.to_u8() << 3 | 4)
+        assert k.stereo && k.width == widths[i]
+        assert k.samples == if i < 12 { [480u64, 960, 1920, 2880][i % 4] } else if i < 16 { [480u64, 960][i % 2] } else { [120u64, 240, 480, 960][i % 4] }
+        assert k.mode == if i < 12 { Mode.Silk } else if i < 16 { Mode.Hybrid } else { Mode.Celt }
+    }
+    assert !Kind.read(0).stereo
+}
+
+/// The bytes of each frame, and how many the packet has.
+fn frames(d: [u8], inner: bool) -> (Vec<Vec<u8>>, u64) {
+    match try Packet.read(d, inner) {
+        .Ok(p) => ([d[f.0..f.1].to_vec() for f in p.frames], p.size)
+        .Err(_) => ([], 0)
+    }
+}
+
+test "packets with one, two or more frames" {
+    assert frames([0, 1, 2, 3], false).0 == [[1u8, 2, 3]]
+    assert frames([0], false).0 == [Vec<u8>.new()]
+    assert frames([1, 1, 2, 3, 4], false).0 == [[1u8, 2], [3u8, 4]]
+    assert frames([2, 1, 9, 8, 7], false).0 == [[9u8], [8u8, 7]]
+    // With two bytes that aren't used, and one that says so.
+    assert frames([3, 0x42, 3, 1, 2, 3, 4, 0, 0, 0], false).0 == [[1u8, 2], [3u8, 4]]
+    assert frames([3, 0x83, 1, 2, 10, 20, 21, 30], false).0 == [[10u8], [20u8, 21], [30u8]]
+    let long: Vec<u8> = [2, 252, 1]
+    for _ in 0..256 { long.push(7) }
+    long.push(1)
+    let f = frames(long, false).0
+    assert (f[0].len(), f[1].len()) == (256, 1)
+    // 255 is for 254 bytes, and one more that says how many follow.
+    let more: Vec<u8> = [3, 0x41, 255, 1, 9]
+    for _ in 0..255 { more.push(0) }
+    assert frames(more, false).0 == [[9u8]]
+    // 254 is just 254.
+    more[2] = 254
+    more.truncate(259)
+    assert frames(more, false).0 == [[1u8, 9]]
+}
+
+test "packets that say how long they are" {
+    assert frames([0, 2, 5, 6, 0xAA, 0xBB], true) == ([[5u8, 6]], 4)
+    assert frames([1, 1, 5, 6, 9], true) == ([[5u8], [6u8]], 4)
+    assert frames([3, 0x82, 1, 2, 7, 8, 9, 0xFF], true) == ([[7u8], [8u8, 9]], 7)
+    assert frames([3, 0x41, 1, 1, 7, 0], true) == ([[7u8]], 6)
+}
+
+test "packets that are wrong" {
+    for d in [[1u8, 1, 2, 3].to_vec(), [2, 5, 1], [2], [2, 252], [3], [3, 0], [3 | 3 << 3, 3, 0], [3, 0x41], [3, 0x41, 9, 1], [3, 0x41, 255], [3, 2, 1], [3, 0x83, 1, 2, 10]] { assert frames(d, false).1 == 0 }
+    for d in [[0u8].to_vec(), [0, 3, 1, 2], [1, 2, 1, 2, 3], [2, 1, 2, 9, 9], [0, 252]] { assert frames(d, true).1 == 0 }
+    let long: Vec<u8> = std.Vec.filled(1277, 0u8)
+    assert frames(long, false).1 == 0
+    long.truncate(1276)
+    assert frames(long, false).1 == 1276
+}
+
+// ---------------------------------------------------------------- CELT
+
+test "sizes are those of the ways to spread pulses" {
+    let t = ways()
+    assert (t[5 * 129 + 1], t[129 + 7], t[2 * 129 + 9], t[3 * 129 + 2]) == (10, 2, 36, 18)
+    assert (t[0], t[3]) == (1, 0)
+    for long in 0..5 {
+        for b in 0..21 {
+            let lines = (EDGES[b + 1] - EDGES[b]) << long >> 1
+            if lines == 0 { continue }
+            let at = SIZES_AT[long][b]
+            for q in 1..SIZES[at].to_u64() + 1 {
+                let k = if q < 8 { q } else { (8 + (q & 7)) << (q / 8 - 1) }
+                let exact = 8.0 * std.f64.log2(t[lines * 129 + k].to_f64())
+                let size = SIZES[at + q].to_f64() + 1.0
+                assert size > exact - 0.000001 && size < exact + 1.1
+            }
+        }
+    }
+    for b in 0..21 { assert std.f64.abs(LOG_WIDTH[b].to_f64() - 8.0 * std.f64.log2(wide(b).to_f64())) < 1.0 }
+}
+
+test "each number is another way to spread pulses" {
+    let t = ways()
+    for n in 1..6 {
+        for k in 1..5 {
+            let total = t[n * 129 + k].to_u64()
+            let seen: std.Set<Vec<i32>> = std.Set.new()
+            for i in 0..total {
+                let w = Writer {}
+                w.put_below(i, total)
+                let d = w.finish(16)
+                let (r, out) = (Range.new(d), std.Vec.filled(n, 0i32))
+                let squares = read_pulses(mut r, t, n, k, mut out)
+                let (sum, all) = (0u64, 0i32)
+                for v in out {
+                    sum += v.unsigned_abs().to_u64()
+                    all += v * v
+                }
+                assert (sum, all.to_f32()) == (k, squares)
+                seen.insert(out)
+            }
+            assert seen.len() == total
+        }
+    }
+}
+
+test "angles are the same everywhere" {
+    assert (exact_cosine(0), exact_cosine(8192)) == (32768, 23171)
+    assert exact_log_ratio(16384, 16384) == 0
+    for v in [0u32, 1, 2, 3, 4, 15, 16, 17, 99, 100, 1 << 20, 0xFFFF_FFFF] {
+        let r = root(v).to_u64()
+        assert r * r <= v.to_u64() && (r + 1) * (r + 1) > v.to_u64()
+    }
+}
+
+test "blocks can be put together and in turn again" {
+    let (x, spare) = ([i.to_f32() for i in 0..18], std.Vec.filled(16, 0.0f32))
+    let y = x.clone()
+    for sorted in [false, true] {
+        sort_blocks(mut y, 1, 4, 4, sorted, false, mut spare)
+        assert y[1..5] == if sorted { [2.0f32, 6.0, 10.0, 14.0] } else { [1.0f32, 5.0, 9.0, 13.0] }
+        sort_blocks(mut y, 1, 4, 4, sorted, true, mut spare)
+        assert y == x
+    }
+    for _ in 0..2 { mix_pairs(mut y, 1, 16, 1) }
+    for i in 0..18 { assert std.f32.abs(y[i] - x[i]) < 0.0001 }
+}
+
+test "changes of how loud a band is" {
+    for (some, less) in [(72u32, 127u32), (24, 179), (177, 11)] {
+        // All that are less than once in 32768 have the same size.
+        let at: u64 = 0
+        let sizes: Vec<(i32, u64)> = []
+        while at < 32768 {
+            let w = Writer {}
+            w.put(at, at + 1, 32768)
+            let d = w.finish(8)
+            let r = Range.new(d)
+            let v = read_change(mut r, [some, less])
+            if sizes.len() > 0 && sizes[sizes.len() - 1].0 == v { sizes[sizes.len() - 1].1 += 1 } else { sizes.push((v, 1)) }
+            at += 1
+        }
+        assert sizes[0] == (0, some.to_u64() << 7)
+        for v in 1..8i32 {
+            let below = sizes.find_index { x => x.0 == -v } ?? 0
+            assert sizes[below + 1] == (v, sizes[below].1)
+        }
+    }
+}
+
+test "samples are those of the definition" {
+    let t = Tables.new()
+    for size in 0..4u64 {
+        let n = 120u64 << size
+        let lines: Vec<f32> = [((i * 37 % 11).to_f32() - 5.0) / 5.0 for i in 0..n]
+        let out = std.Vec.filled(n + OVERLAP, 0.0f32)
+        t.run(size, lines, 0, 1, mut out, 0)
+        for i in 0..n + 60 {
+            // The first 120 samples only have the window yet, and the last 60 none.
+            let sum: f64 = 0.0
+            for k in 0..n { sum += lines[k].to_f64() * std.f64.cos(std.f64.PI / n.to_f64() * (i.to_f64() + 0.5 + n.to_f64() - 60.0) * (k.to_f64() + 0.5)) }
+            assert std.f64.abs(sum * (if i < 120 { t.window[i].to_f64() } else { 1.0 }) - out[i].to_f64()) < 0.0002
+        }
+    }
+    for i in 0..120 { assert std.f32.abs(t.window[i] * t.window[i] + t.window[119 - i] * t.window[119 - i] - 1.0) < 0.000001 }
+}
+
+// ---------------------------------------------------------------- SILK
+
+test "a flat shape is a filter that does nothing" {
+    for n in [10u64, 16] {
+        let shape: [i32; 16] = [0; 16]
+        for k in 0..n { shape[k] = (k.to_i32() + 1) * 32768 / (n.to_i32() + 1) }
+        for v in find_filter(shape, n) { assert v.unsigned_abs() < 600 }
+    }
+}
+
+test "parts of a shape stay apart" {
+    let state: u64 = 5
+    let x: [i32; 16] = [100, 90, 80, 30000, 30001, 30002, 31000, 32000, 32700, 32760, 0, 0, 0, 0, 0, 0]
+    for _ in 0..500 {
+        keep_apart(mut x, 10, SHAPE_APART[0])
+        assert x[0] >= 250 && 32768 - x[9] >= 461
+        for i in 1..10 { assert x[i] - x[i - 1] >= SHAPE_APART[0][i] }
+        // In no order, some of them the same.
+        for i in 0..10 { x[i] = (next(mut state) % 32768 >> next(mut state) % 15).to_i32() }
+    }
+}
+
+test "about a ratio" {
+    for b in [65536i32, 100000, 1 << 20, 81920, 1686110208] { assert std.f64.abs(inverse(b, 47).to_f64() * b.to_f64() / 140737488355328.0 - 1.0) < 0.001 }
+    assert (ratio(65536, 131072) - 32768).unsigned_abs() < 2
+    assert (ratio(-131072, 65536) + 131072).unsigned_abs() < 4
+    for x in [1i32 << 16, 3 << 20, 32767 << 16] { assert std.f64.abs(rough_root(x).to_f64() / std.f64.sqrt(x.to_f64()) - 1.0) < 0.02 }
+    assert to_gain(2090) == 81920
+}
+
+test "going to 48 kHz only makes the sound later" {
+    let t = Tables.new()
+    for (which, khz, later) in [(0u64, 8u64, 0.538f64), (1, 12, 0.692), (2, 16, 0.706)] {
+        let (before, out) = ([0.0f32; 40], std.Vec.filled(4800, 0.0f32))
+        let turn = 2.0 * std.f64.PI * 440.0
+        for f in 0..5 {
+            let x: [i16; 322] = [0; 322]
+            let n = 20 * khz
+            for i in 0..n { x[1 + i] = (std.f64.sin(turn * (f * n + i).to_f64() / (khz * 1000).to_f64()) * 10000.0).to_i16() }
+            t.faster[which].run(x, 1, n, mut before, mut out, f * 960)
+        }
+        for i in 480..4800 { assert std.f64.abs(out[i].to_f64() - std.f64.sin(turn * (i.to_f64() / 48000.0 - later / 1000.0)) * 10000.0 / 32768.0) < 0.004 }
+    }
+}
+
+test "a pulse with ten low bits" {
+    // The counts say ten times that there is one more low bit. Then they can't any more.
+    let w = Writer {}
+    w.put_pick(PULSE_LISTS[0], 0)
+    w.put_pick(PULSES[0], 17)
+    for _ in 0..9 { w.put_pick(PULSES[9], 17) }
+    w.put_pick(PULSES[10], 1)
+    // The pulse is the first of 16.
+    for i in 0..4 { w.put_pick(HALVES[3 - i][0], 1) }
+    for i in 0..160 { w.put_pick(LOW_BIT, if i == 9 || i == 19 { 1 } else { 0 }) }
+    w.put_pick(SIGNS[1], 1)
+    w.put_pick(SIGNS[1], 0)
+    let out = read_speech_pulses(mut Range.new(w.finish(200)), Speech { kind: 0, noisy: 0 }, 16)
+    assert (out[0], out[1], out[2]) == (1025, -1, 0)
+}
+
+// ---------------------------------------------------------------- whole sounds
+
+/// A sound of packets that each have a first byte and then as many of `random`. Without any it is lost.
+struct Sound {
+    seed: u64
+    channels: u8
+    gain: i16
+    packets: Vec<(u8, u64)>
+}
+
+fn random(mut s: u64, n: u64) -> Vec<u8> { [(next(mut s) >> 32).to_u8() for _ in 0..n] }
+
+fn Sound.bytes(s: Sound) -> Vec<Vec<u8>> {
+    let (out, state): (Vec<Vec<u8>>, u64) = ([], s.seed + 1)
+    for (first, n) in s.packets {
+        let packet: Vec<u8> = if n > 0 { [first] } else { [] }
+        for b in random(mut state, n) { packet.push(b) }
+        out.push(packet)
+    }
+    out
+}
+
+/// How much of what is in a sound, so that a small difference anywhere shows.
+fn weigh(x: Vec<f32>) -> (f64, f64) {
+    let (sum, size) = (0.0f64, 0.0f64)
+    for n in 0..x.len() {
+        sum += x[n].to_f64() * std.f64.cos(n.to_f64())
+        size += std.f64.abs(x[n].to_f64())
+    }
+    (sum, size)
+}
+
+/// What `weigh` says of each channel of each packet, and what is left of the reader, both by the Rust decoder.
+const KNOWN: [f64; 140] = [0.016891837590477334, 0.22442106085993443, -0.04065495066573546, 0.011692530980157184, 0.0782601609971173, -0.088953051779203, 0.006337343917885397, -0.003079082359629351, 0.02440892565136794, 0.005706229714968978, 0.00021227244166965864, -0.024604371696298477, 0.044273475423667, -0.04572651328465572, -0.03488054737414074, 0.054889839548114154, -0.03915812855308557, 0.059064307162530055, 0.16826355986323033, 0.0009138753812369038, 0.0009138753812369038, -0.0097925900441867, -0.005089203356382244, -0.1295422418443393, 0.1277837303545547, 0.29033750362538013, -0.005908679602638529, 1.4674554358133491, -0.05058586121690904, -0.38671966829421606, 0.060661985240853374, 0.002219150507372203, 0.002219150507372203, 0.014216207327630494, 0.017529714382710018, 0.028936112527887466, 0.050473198467004, -0.022589586507726245, -0.022589586507726245, 0.002054051773312463, 0.002054051773312463, -0.0012090359360907332, -0.0012090359360907332, 0.0008086632893760242, 0.0008086633095434344, -0.37760503425663033, -0.001196108091839204, 0.03584889842058259, 0.9842212461440393, -0.026468079430561113, -1.2148965274649066, -0.006396693499962559, -0.08888699696053202, -0.6573911025140898, -1.2024206682231464, -0.005243124269492977, -0.096343343345566, -0.01591630942850201, -0.0063434011061733785, -0.002282337652639448, -0.002282337652639448, 0.07650683389492526, 0.22589500573134344, -0.00016922386379565613, 0.005993434362642607, -0.024940498407585117, 0.16956529280112742, -0.004048652394748962, -1.078446542808465, 0.046278116310478845, 0.03514850735248477, 0.04677738218490742, 0.01933356556073804, 0.039351968164126436, 0.0019582567979712045, 0.015375449244034568, 4.481443098705412e-06, 0.0043864213591840945, 2.4589825858131116e-05, -0.00020443129151630505, -0.00010243336637316938, -0.04003231330995259, -0.01498057907772854, -0.044248529897173594, -0.0047881193772388725, 0.09511380636443204, 0.3569642777049161, -0.04733930620839142, -0.6126548147289459, 0.2903939712873869, -0.2565367908559215, 0.0012832180969205415, 0.0012832180978190042, 0.0012556160758363357, 0.0012556160758363357, -0.004732848415346314, -0.004732848415346314, 0.002997037803960013, 0.002997037803960013, -0.0004751576971226356, -0.0012756875178834494, -0.0026418722192411933, -0.0002307289593972393, -0.10899674384978934, -0.1084095241451956, -0.10085802327191236, -0.10085802327191236, 0.005147537866797778, 0.005147537866797778, -2.72574815392718e-07, -0.00034205345377105257, -0.002322325996578861, -0.04342616087462349, -0.016400223343958936, -0.019033300992530523, 0.019756640670023064, 0.007575304746115453, 0.6834854018182797, 0.0020204222272167754, 0.0020204222272167754, 0.1276441698552641, -0.09924641673948555, -52749.831667978055, -52749.878659787806, -36562.92271538022, -36562.919645189606, -0.002024739081530146, -0.002024739081530146, 0.012178041812539477, 0.012178041812539477, -0.05392342833276986, -0.15351871917307985, 0.053529777623435595, 0.07080019205967837, -0.035224486153854026, -0.016909451992644032, -0.003998231028260569, -0.003998231028260569, 0.07306054775590515, 0.07306054775590515]
+const LEFT: [u32; 75] = [465722880, 9666447, 130342656, 1951519696, 42267004, 458494600, 1726219392, 1332892464, 402385920, 0, 1757112064, 341648896, 962143042, 619934346, 1113893888, 14646834, 1310822400, 327650304, 281729790, 23739822, 193484288, 327548026, 38945536, 0, 506602240, 54197760, 0, 1025346560, 25585920, 318145280, 454510197, 8608572, 81514518, 725480960, 16331772, 42866112, 76158464, 0, 0, 0, 0, 0, 0, 0, 64305402, 0, 27711453, 0, 155625472, 0, 0, 264530936, 0, 555950304, 0, 50179404, 1573729144, 1650169344, 15409152, 1893799936, 98994900, 641356544, 167594249, 19758321, 172408570, 43480320, 73829376, 0, 21620720, 444568064, 162325888, 87752192, 42269952, 21048064, 0]
+
+fn start(s: Sound) -> Decoder fails { Error } {
+    let gain = s.gain.to_u16()
+    Decoder.new(head([1, s.channels, 56, 1, 0x80, 0xBB, 0, 0, gain.to_u8(), (gain >> 8).to_u8(), 0]))?
+}
+
+/// Together they use every part of the decoder: speech, music, both, changes between them, and lost packets.
+fn sounds() -> Vec<Sound> {
+    [
+        Sound { seed: 9933, channels: 2, gain: -600, packets: [(220, 40), (52, 90), (220, 90)] },
+        Sound { seed: 4774, channels: 2, gain: 0, packets: [(4, 60), (4, 60), (20, 90), (16, 90), (4, 40)] },
+        Sound { seed: 7691, channels: 1, gain: 0, packets: [(116, 40), (0, 0), (116, 150)] },
+        Sound { seed: 9778, channels: 2, gain: -600, packets: [(224, 90), (20, 150), (20, 8), (228, 150), (228, 40), (228, 40)] },
+        Sound { seed: 5435, channels: 2, gain: -600, packets: [(224, 8), (20, 8), (16, 20), (224, 150), (16, 60)] },
+        Sound { seed: 10810, channels: 2, gain: 0, packets: [(104, 8), (0, 0), (68, 150)] },
+        Sound { seed: 1508, channels: 2, gain: 0, packets: [(188, 40), (0, 0), (184, 90)] },
+        Sound { seed: 11215, channels: 2, gain: 0, packets: [(116, 150), (116, 150), (36, 8), (112, 150), (36, 20)] },
+        Sound { seed: 11535, channels: 2, gain: 0, packets: [(196, 40), (252, 90), (252, 20)] },
+        Sound { seed: 101750, channels: 2, gain: 0, packets: [(244, 150), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)] },
+        Sound { seed: 100560, channels: 2, gain: 0, packets: [(108, 20), (0, 0), (104, 60), (0, 0)] },
+        Sound { seed: 104807, channels: 2, gain: 0, packets: [(184, 60), (0, 0), (0, 0)] },
+        Sound { seed: 101643, channels: 2, gain: 0, packets: [(20, 40), (0, 0), (16, 20), (0, 0), (32, 90), (36, 40)] },
+        Sound { seed: 101545, channels: 1, gain: 0, packets: [(160, 40), (160, 40), (104, 60), (32, 60), (160, 40)] },
+        Sound { seed: 100832, channels: 1, gain: 0, packets: [(16, 40), (84, 90)] },
+        Sound { seed: 103405, channels: 2, gain: 0, packets: [(32, 60), (188, 60), (184, 40), (0, 0)] },
+        Sound { seed: 103521, channels: 2, gain: 0, packets: [(184, 8), (184, 40), (188, 8), (188, 8), (184, 20)] },
+        Sound { seed: 200001, channels: 2, gain: 0, packets: [(248, 40), (16, 1)] }
+    ]
+}
+
+test "known sounds of every kind" {
+    let (at, left) = (0u64, 0u64)
+    for s in sounds() {
+        let d = start(s)?
+        for packet in s.bytes() {
+            for c in d.decode(packet)? {
+                let (sum, size) = weigh(c)
+                assert std.f64.abs(sum - KNOWN[at]) <= size * 0.000001
+                at += 1
+            }
+            assert d.check() == LEFT[left]
+            left += 1
+        }
+    }
+    assert (at, left) == (KNOWN.len(), LEFT.len())
+}
+
+test "random input never ends the program" {
+    let state: u64 = 0x5EED
+    // Two streams, the first for two channels, and one channel without sound.
+    let d = Decoder.new(head([1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 255, 2, 1, 2, 0, 1, 255]))?
+    let one = Decoder.new(head([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?
+    let decoded: u64 = 0
+    for i in 0..400 {
+        let x = random(mut state, [0u64, 1, 2, 5, 60, 400][i % 6])
+        if x.len() > 0 && i % 4 > 0 { x[0] = x[0] & 0xFC }
+        if (try one.decode(x)) is .Ok(y) {
+            assert y.len() == 2 && y[0].len() == y[1].len() && y[0].len() <= 5760
+            decoded += 1
+        }
+        // The first stream says how long it is.
+        let both: Vec<u8> = [next(mut state).to_u8() & 0xFC, 20]
+        for b in random(mut state, 20) { both.push(b) }
+        both.push(both[0])
+        for b in random(mut state, i % 50) { both.push(b) }
+        if (try d.decode(both)) is .Ok(y) {
+            assert y.len() == 4 && loudest(y[3]) == 0.0
+            decoded += 1
+        }
+    }
+    assert decoded > 400
+}
+
+fn loudest(x: Vec<f32>) -> f32 {
+    let most: f32 = 0.0
+    for v in x { most = std.num.max<f32>(most, std.f32.abs(v)) }
+    most
+}
+
+test "only background noise stays when packets are lost" {
+    for s in sounds() {
+        let d = start(s)?
+        for packet in s.bytes() { d.decode(packet)? }
+        let x: Vec<f32> = []
+        for _ in 0..100 { x = d.decode([])?[0].clone() }
+        assert loudest(x) < 0.1
+    }
+}
+
+test "packets with several streams" {
+    let d = Decoder.new(head([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 255, 2, 0, 0, 1]))?
+    // 20 ms and 10 ms of music.
+    assert match try d.decode([31 << 3, 2, 1, 2, 30 << 3, 1, 2]) { .Ok(_) => "", .Err(e) => e.message() } == "invalid packet: multistream frame durations differ"
+    assert match try d.decode([31 << 3, 2, 1, 2]) { .Ok(_) => "", .Err(e) => e.message() } == "invalid packet: truncated multistream packet"
+    assert d.decode([31 << 3, 2, 1, 2, 31 << 3, 1, 2])?[1].len() == 960
+}
+
+/// A packet of one frame, and the same for a stream that isn't the last.
+fn packet(first: u8, body: [u8], inner: bool) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if inner { out.push(body.len().to_u8()) }
+    for b in body { out.push(b) }
+    out
+}
+
+test "each channel has its own stream" {
+    // Two streams of two channels and two of one, in another order, and a channel without any.
+    let d = Decoder.new(head([1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 255, 4, 2, 5, 3, 0, 255, 4, 1, 2]))?
+    let alone = [Decoder.new(head([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?, Decoder.new(head([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?, Decoder.new(head([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?, Decoder.new(head([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?]
+    let state: u64 = 77
+    for turn in 0..6 {
+        let all: Vec<u8> = []
+        let made: Vec<Vec<f32>> = []
+        for i in 0..4 {
+            // The fourth is lost.
+            let body = random(mut state, 60)
+            if turn != 3 { for b in packet(31 << 3 | 4, body, i < 3) { all.push(b) } }
+            let one: Vec<u8> = if turn == 3 { [] } else { packet(31 << 3 | 4, body, false) }
+            for c in alone[i].decode(one)? { made.push(c.clone()) }
+        }
+        let out = d.decode(all)?
+        assert made.len() == 6 && made[0] != made[2] && made[2] != made[4] && made[4] != made[5]
+        for (c, from) in [(0u64, 5u64), (1, 3), (2, 0), (4, 4), (5, 1), (6, 2)] { assert out[c] == made[from] }
+        assert loudest(out[3]) == 0.0
+    }
+}
+
+test "lost packets are as long as those before" {
+    let d = Decoder.new(head([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]))?
+    // Before the first packet nothing says how long.
+    assert d.decode([])?[0].len() == 960
+    let state: u64 = 3
+    for (kind, size) in [(3u8, 2880u64), (2, 1920), (13, 960), (16, 120), (31, 960)] {
+        assert d.decode(packet(kind << 3, random(mut state, 50), false))?[0].len() == size
+        for _ in 0..3 { assert d.decode([])?[0].len() == size }
+    }
+}
+
+/// What `weigh` says of both channels of the lost packets below, by the Rust decoder.
+const UNEVEN: [f64; 16] = [0.14308234631137523, 0.012292873402208816, -0.049054612429051986, -0.010904952489663906, 0.14308234631137523, -0.039072576593741984, -0.049054612429051986, 0.00116779969668581, 0.006583396441544213, 0.0019830229013440524, -0.008441851765370524, 0.0019334794741969986, 0.006583396441544213, 0.4042896730774743, -0.008441851765370524, 0.0068208988110613576]
+
+test "streams that aren't as long as each other, then lost packets" {
+    // Three short frames in the first. The packet is refused, but both streams have it, and the second goes on in parts
+    // of its frame.
+    let at: u64 = 0
+    for (first, second, size) in [(16u8, 1u8, 360u64), (16, 31, 360), (17, 1, 720), (17, 13, 720)] {
+        let d = Decoder.new(head([1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 255, 2, 0, 0, 1]))?
+        let x: Vec<u8> = [first << 3 | 3, 3, 20]
+        for b in random(mut 9, 60) { x.push(b) }
+        x.push(second << 3)
+        for b in random(mut 9, 60) { x.push(b) }
+        assert (try d.decode(x)) is .Err(_)
+        for _ in 0..2 {
+            for c in d.decode([])? {
+                let (sum, all) = weigh(c)
+                assert c.len() == size && std.f64.abs(sum - UNEVEN[at]) <= all * 0.000001
+                at += 1
+            }
+        }
+    }
+    assert at == UNEVEN.len()
+}
+
+test "how long the extra frame in a hybrid one is" {
+    for (says, bytes) in [(10u64, 12u64), (37, 0)] {
+        let w = Writer {}
+        w.put_is(true, 12)
+        w.put_is(true, 1)
+        w.put_below(says, 256)
+        let d = w.finish(40)
+        let r = Range.new(d)
+        let j = Joint.read(mut r, 40, true)
+        // 39 of 40 bytes would leave less than was read. Then there is nothing.
+        assert j.first && (j.has, j.size, j.from, r.size) == (bytes > 0, bytes, if bytes > 0 { 28 } else { 0 }, 40 - bytes)
+    }
+}

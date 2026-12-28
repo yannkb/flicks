@@ -1,0 +1,79 @@
+/// The other half is `crates/opus/examples/opus.rs`.
+namespace compare.opus
+
+fn put_head(mut o: std.bytes.Bytes, h: opus.Head) { o.push_str("${h.channels} ${h.skip} ${h.rate} ${h.gain} ${h.family} ${h.streams} ${h.pairs} ${list(h.mapping)} ${list(h.to_bytes())}\n") }
+
+fn list(v: Vec<u8>) -> str {
+    let s = "["
+    for i in 0..v.len() { s.push(if i > 0 { ", ${v[i]}" } else { "${v[i]}" }) }
+    s.push("]")
+    s
+}
+
+fn time(d: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, opus.Error } {
+    for _ in 0..7 {
+        let start = std.perf.now_ns()
+        let r = std.bytes.Reader.new(d)
+        let decoder: Vec<opus.Decoder> = []
+        let (count, sum) = (0u64, 0.0f32)
+        while r.u32_be() is .Some(n) {
+            let .Some(x) = r.take(n.to_u64()) else { break }
+            if x[0] == 0 {
+                decoder.clear()
+                decoder.push(opus.Decoder.new(x[1..])?)
+                continue
+            }
+            sum += decoder[0].decode(x[1..])?[0][0]
+            count += 1
+        }
+        std.sys.Stdio.eprintln("$count packets in ${(std.perf.now_ns() - start) / 1000} us ($sum)")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, opus.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let d = std.sys.Fs.read(args[1])?
+        if args[0] == "time" { return time(d)? }
+        let (o, raw) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let r = std.bytes.Reader.new(d)
+        // The one for the packets that follow, if its head is right.
+        let decoder: Vec<opus.Decoder> = []
+        while r.u32_be() is .Some(n) {
+            let .Some(x) = r.take(n.to_u64()) else { break }
+            let body = x[1..]
+            if x[0] == 0 {
+                decoder.clear()
+                match try opus.Decoder.new(body) {
+                    .Ok(d) => {
+                        put_head(mut o, d.head)
+                        decoder.push(move d)
+                    }
+                    .Err(e) => o.push_str("${e.message()}\n")
+                }
+            } else if x[0] == 2 {
+                match try opus.Head.from_dops(body) {
+                    .Ok(h) => put_head(mut o, h)
+                    .Err(e) => o.push_str("${e.message()}\n")
+                }
+            } else if !decoder.is_empty() {
+                match try decoder[0].decode(body) {
+                    .Ok(x) => {
+                        o.push_str("${decoder[0].check()}")
+                        for c in x {
+                            let s: u32 = 7
+                            for v in c {
+                                s = s.wrapping_mul(31).wrapping_add(v.to_bits())
+                                if args[0] == "raw" { raw.push_u32_le(v.to_bits()) }
+                            }
+                            o.push_str(" ${c.len()}:$s")
+                        }
+                        o.push_byte('\n')
+                    }
+                    .Err(e) => o.push_str("${e.message()}\n")
+                }
+            }
+        }
+        std.sys.Stdio.write_out(if args[0] == "raw" { raw } else { o })?
+    }
+}

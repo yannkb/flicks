@@ -1,0 +1,3 @@
+/// Decodes Opus sound (RFC 6716, with the corrections of RFC 8251), always to 48000 samples a second. Ported from
+/// `crates/opus` (MIT OR Apache-2.0).
+Package { name: "opus", caps: [] }

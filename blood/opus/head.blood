@@ -1,0 +1,195 @@
+/// What is in a packet, and how the sound of it is made (RFC 6716, 3 and appendix B; RFC 7845, 5.1).
+///
+/// Ported from `crates/opus/src/{packet,header}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+@derive(Eq, Show)
+pub enum Error {
+    Packet { message: str }
+    Head { message: str }
+    Unsupported { what: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Packet { message } => "invalid packet: $message"
+        .Head { message } => "invalid header: $message"
+        .Unsupported { what } => "unsupported: $what"
+    }
+}
+
+/// How the channels are stored.
+@derive(Eq, Show)
+pub struct Head {
+    channels: u64
+    /// Samples at the start that aren't of the sound.
+    skip: u16
+    /// Of the sound before it was Opus: it doesn't change anything.
+    rate: u32
+    /// How much louder it should be, in 256ths of a decibel.
+    gain: i16
+    /// Which channels there are: 0 is mono or stereo, 1 is the order of Vorbis, 255 says nothing.
+    family: u8
+    /// Each has one channel, or two for the first `pairs`.
+    streams: u64
+    pairs: u64
+    /// Which of all these each channel is, or 255 for silence.
+    mapping: Vec<u8>
+}
+
+/// Reads an `OpusHead`, which Ogg and Matroska have.
+pub fn Head.read(d: [u8]) -> Head fails { Error } {
+    if d.len() < 19 || d[..8] != b"OpusHead" { fail Error.Head { message: "missing OpusHead magic" } }
+    if d[8] >> 4 != 0 { fail Error.Unsupported { what: "OpusHead major version" } }
+    let r = std.bytes.Reader.new(d[10..18])
+    let (skip, rate, gain) = (r.u16_le() ?? 0, r.u32_le() ?? 0, r.u16_le() ?? 0)
+    build(d[9], skip, rate, gain, d[18..])?
+}
+
+/// Reads the `dOps` box that MP4 has.
+pub fn Head.from_dops(d: [u8]) -> Head fails { Error } {
+    if d.len() < 11 { fail Error.Head { message: "dOps too short" } }
+    if d[0] != 0 { fail Error.Unsupported { what: "dOps version" } }
+    let r = std.bytes.Reader.new(d[2..10])
+    let (skip, rate, gain) = (r.u16_be() ?? 0, r.u32_be() ?? 0, r.u16_be() ?? 0)
+    build(d[1], skip, rate, gain, d[10..])?
+}
+
+/// `rest` is the family and what follows it.
+fn build(count: u8, skip: u16, rate: u32, gain: u16, rest: [u8]) -> Head fails { Error } {
+    let channels = count.to_u64()
+    if channels == 0 { fail Error.Head { message: "zero channels" } }
+    let h = Head { channels, skip, rate, gain: gain.to_i16(), family: rest[0], streams: 1, pairs: channels - 1, mapping: [] }
+    if h.family == 0 {
+        if channels > 2 { fail Error.Head { message: "family 0 allows at most 2 channels" } }
+        for c in 0..count { h.mapping.push(c) }
+        return h
+    }
+    if h.family == 3 { fail Error.Unsupported { what: "channel mapping family 3 (projection)" } }
+    if rest.len() < 3 + channels { fail Error.Head { message: "truncated channel mapping table" } }
+    h.streams = rest[1].to_u64()
+    h.pairs = rest[2].to_u64()
+    if h.streams == 0 || h.pairs > h.streams || h.streams + h.pairs > 255 { fail Error.Head { message: "bad stream counts" } }
+    if h.family == 1 && channels > 8 { fail Error.Head { message: "family 1 allows 1 to 8 channels" } }
+    h.mapping = rest[3..3 + channels].to_vec()
+    for m in h.mapping { if m != 255 && m.to_u64() >= h.streams + h.pairs { fail Error.Head { message: "channel mapping out of range" } } }
+    h
+}
+
+/// Writes it as an `OpusHead`.
+pub fn Head.to_bytes(h: Head) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    o.push_str("OpusHead")
+    o.push_byte(1)
+    o.push_byte(h.channels.to_u8())
+    o.push_u16_le(h.skip)
+    o.push_u32_le(h.rate)
+    o.push_u16_le(h.gain.to_u16())
+    o.push_byte(h.family)
+    if h.family != 0 {
+        o.push_byte(h.streams.to_u8())
+        o.push_byte(h.pairs.to_u8())
+        o.push_bytes(h.mapping)
+    }
+    o.into_vec()
+}
+
+/// SILK is made for speech and CELT for everything. Hybrid has the low part in SILK and the high part in CELT.
+@derive(Copy, Eq, Show)
+enum Mode { Silk, Hybrid, Celt }
+
+/// What all frames of a packet have in common (3.1).
+@derive(Copy, Eq, Show)
+struct Kind {
+    mode: Mode
+    /// How high it goes: 4, 6, 8, 12 or 20 kHz.
+    width: u64
+    /// Of each frame.
+    samples: u64
+    stereo: bool
+}
+
+fn Kind.read(b: u8) -> Kind {
+    let (c, stereo) = ((b >> 3).to_u64(), b & 4 != 0)
+    if c < 12 { return Kind { mode: .Silk, width: c / 4, samples: [480u64, 960, 1920, 2880][c & 3], stereo } }
+    if c < 16 { return Kind { mode: .Hybrid, width: c / 2 - 3, samples: 480 << (c & 1), stereo } }
+    Kind { mode: .Celt, width: [0u64, 2, 3, 4][c / 4 - 4], samples: 120 << (c & 3), stereo }
+}
+
+struct Packet {
+    kind: Kind
+    /// Where each frame begins and ends.
+    frames: Vec<(u64, u64)>
+    /// Bytes of the whole packet, if that is `inner`.
+    size: u64
+}
+
+fn malformed() -> Error { Error.Packet { message: "malformed packet framing" } }
+
+/// How long a frame is takes one byte, or two from 252 on.
+fn read_size(d: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    if at >= end { fail malformed() }
+    let n = d[at].to_u64()
+    at += 1
+    if n < 252 { return n }
+    if at >= end { fail malformed() }
+    at += 1
+    n + 4 * d[at - 1].to_u64()
+}
+
+/// Finds the frames of a packet (3.2). If it is `inner`, it says itself how long it is, and others follow it.
+fn Packet.read(d: [u8], inner: bool) -> Packet fails { Error } {
+    if d.is_empty() { fail Error.Packet { message: "empty packet" } }
+    let kind = Kind.read(d[0])
+    let (at, end, count, same) = (1u64, d.len(), 1u64, false)
+    match d[0] & 3 {
+        0 => {}
+        1 => {
+            count = 2
+            same = true
+        }
+        2 => count = 2
+        _ => {
+            if end < 2 { fail malformed() }
+            count = (d[1] & 63).to_u64()
+            same = d[1] & 128 == 0
+            at = 2
+            if count == 0 || kind.samples * count > 5760 { fail malformed() }
+            let more = d[1] & 64 != 0
+            while more {
+                // Bytes at the end that aren't used.
+                if at >= end { fail malformed() }
+                more = d[at] == 255
+                let n = std.num.min<u64>(d[at].to_u64(), 254)
+                at += 1
+                if n > end - at { fail malformed() }
+                end -= n
+            }
+        }
+    }
+    let unused = d.len() - end
+    let sizes: Vec<u64> = []
+    if !same { for _ in 1..count { sizes.push(read_size(d, mut at, end)?) } }
+    if inner {
+        let n = read_size(d, mut at, end)?
+        for _ in 0..if same { count } else { 1 } { sizes.push(n) }
+    } else if same {
+        if (end - at) % count != 0 { fail malformed() }
+        for _ in 0..count { sizes.push((end - at) / count) }
+    } else {
+        let left = end - at
+        for n in sizes {
+            if n > left { fail malformed() }
+            left -= n
+        }
+        sizes.push(left)
+    }
+    let p = Packet { kind, frames: [], size: 0 }
+    for n in sizes {
+        if n > 1275 || n > end - at { fail malformed() }
+        p.frames.push((at, at + n))
+        at += n
+    }
+    p.size = at + unused
+    p
+}

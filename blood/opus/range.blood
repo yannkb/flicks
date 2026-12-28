@@ -1,0 +1,154 @@
+/// Reads numbers that take parts of a bit (RFC 6716, 4.1). They come from the front, and whole bits from the back. Past
+/// the end are zeros.
+///
+/// Ported from `crates/opus/src/range.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace opus
+
+struct Range {
+    d: [u8]
+    /// Bytes it may read, which can become fewer.
+    size: u64
+    at: u64 = 0
+    range: u32 = 128
+    value: u32 = 0
+    /// The byte read last: one bit of it isn't used yet.
+    last: u32 = 0
+    /// What one part of the total is, between `find` and `take`.
+    part: u32 = 0
+    /// Bits so far, as if the range were full.
+    count: i32 = 9
+    // Bytes read from the back, and bits of them that aren't used yet.
+    back: u64 = 0
+    rest: u32 = 0
+    has: u32 = 0
+}
+
+/// How many bits a number has.
+@inline
+fn bits_of(x: u32) -> u32 { 32 - x.leading_zeros() }
+
+fn Range.new(d: [u8]) -> Range from { d } {
+    let r = Range { d, size: d.len() }
+    r.last = r.next_byte()
+    r.value = 127 - (r.last >> 1)
+    r.fill()
+    r
+}
+
+@inline
+fn Range.next_byte(mut r: Range) -> u32 {
+    if r.at >= r.size { return 0 }
+    r.at += 1
+    r.d[r.at - 1].to_u32()
+}
+
+@inline
+@overflow(wrap)
+fn Range.fill(mut r: Range) {
+    while r.range <= 1 << 23 {
+        r.count += 8
+        r.range = r.range << 8
+        let next = r.next_byte()
+        r.value = (r.value << 8) + (255 & ~((r.last << 8 | next) >> 1)) & 0x7FFF_FFFF
+        r.last = next
+    }
+}
+
+/// Where the next number lies in `total`. `take` has to follow.
+@inline
+@overflow(wrap)
+fn Range.find(mut r: Range, total: u32) -> u32 {
+    r.part = r.range / total
+    total - std.num.min<u32>(r.value / r.part + 1, total)
+}
+
+/// Goes past a number that has the place `from` to `to` in `total`.
+@inline
+@overflow(wrap)
+fn Range.take(mut r: Range, from: u32, to: u32, total: u32) {
+    let above = r.part * (total - to)
+    r.value -= above
+    r.range = if from > 0 { r.part * (to - from) } else { r.range - above }
+    r.fill()
+}
+
+/// Something that is true once in `2^rare` times.
+@inline
+@overflow(wrap)
+fn Range.is(mut r: Range, rare: u32) -> bool {
+    let low = r.range >> rare
+    let yes = r.value < low
+    if yes { r.range = low } else {
+        r.value -= low
+        r.range -= low
+    }
+    r.fill()
+    yes
+}
+
+/// One of the choices of a table, which has what is left above each of them of `2^bits`, and 0 at last.
+@inline
+@overflow(wrap)
+fn Range.pick(mut r: Range, table: [u8], bits: u32) -> u64 {
+    let part = r.range >> bits
+    let (i, above, low) = (0u64, r.range, part * table[0].to_u32())
+    while r.value < low {
+        i += 1
+        above = low
+        low = part * table[i].to_u32()
+    }
+    r.value -= low
+    r.range = above - low
+    r.fill()
+    i
+}
+
+/// A number below `total`, which is at least 2, if all are as likely.
+fn Range.below(mut r: Range, total: u32) -> u32 {
+    let bits = bits_of(total - 1)
+    if bits <= 8 {
+        let v = r.find(total)
+        r.take(v, v + 1, total)
+        return v
+    }
+    let low = bits - 8
+    let high = ((total - 1) >> low) + 1
+    let v = r.find(high)
+    r.take(v, v + 1, high)
+    std.num.min<u32>(v << low | r.bits(low), total - 1)
+}
+
+/// Up to 25 whole bits, from the back.
+@overflow(wrap)
+fn Range.bits(mut r: Range, n: u32) -> u32 {
+    if r.has < n {
+        while r.has <= 24 {
+            if r.back < r.size {
+                r.back += 1
+                r.rest = r.rest | r.d[r.size - r.back].to_u32() << r.has
+            }
+            r.has += 8
+        }
+    }
+    let v = r.rest & (1 << n) - 1
+    r.rest = r.rest >> n
+    r.has -= n
+    r.count += n.to_i32()
+    v
+}
+
+/// Bits used so far, at least 1.
+@inline
+fn Range.used(r: Range) -> i32 { r.count - bits_of(r.range).to_i32() }
+
+/// The same in eighths.
+fn Range.used_eighths(r: Range) -> i32 {
+    let whole = bits_of(r.range)
+    let (x, parts) = (r.range >> (whole - 16), whole)
+    for _ in 0..3 {
+        x = x * x >> 15
+        parts = parts << 1 | x >> 16
+        x = x >> (x >> 16)
+    }
+    (r.count << 3) - parts.to_i32()
+}
