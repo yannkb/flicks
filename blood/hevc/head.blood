@@ -1,0 +1,275 @@
+/// The head of a slice (ITU-T H.265, 7.3.1.2 and 7.3.6).
+///
+/// Ported from `crates/hevc/src/slice.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// The first two bytes of a NAL unit.
+@derive(Copy)
+struct Unit { kind: u8, layer: u8, level: u8 }
+
+fn Unit.read(d: [u8]) -> Unit fails { Error } {
+    if d.len() < 2 { fail invalid("NAL unit too short") }
+    if d[0] & 0x80 != 0 { fail invalid("forbidden_zero_bit set") }
+    if d[1] & 7 == 0 { fail invalid("nuh_temporal_id_plus1 is 0") }
+    Unit { kind: d[0] >> 1 & 0x3f, layer: (d[0] & 1) << 5 | d[1] >> 3, level: (d[1] & 7) - 1 }
+}
+
+/// Films can start here.
+fn Unit.is_start(u: Unit) -> bool { u.kind >= 16 && u.kind <= 23 }
+
+/// Nothing after it needs anything before it.
+fn Unit.is_reset(u: Unit) -> bool { u.kind is 19 | 20 }
+
+/// A start where a film was cut.
+fn Unit.is_cut(u: Unit) -> bool { u.kind is 16 | 17 | 18 }
+
+/// Shown before a start but stored after it: with pictures from before the start, or without.
+fn Unit.is_leading(u: Unit) -> bool { u.kind is 8 | 9 }
+
+fn Unit.is_leading_alone(u: Unit) -> bool { u.kind is 6 | 7 }
+
+/// Nothing of the same level is predicted from it.
+fn Unit.is_loose(u: Unit) -> bool { u.kind <= 14 && u.kind % 2 == 0 }
+
+@derive(Copy, Eq)
+enum Kind { B, P, I }
+
+/// What the samples of a picture are multiplied with, and what is added.
+@derive(Copy, Eq)
+struct Weight { by: i32 = 1, add: i32 = 0 }
+
+/// The weights of each picture of a list: brightness and two colours. They are divided by a power of two.
+struct Weights { shift: [u32; 2], lists: [Vec<[Weight; 3]>; 2] = [[], []] }
+
+/// A picture that is kept for long: its place, whether it is used, and how far back its cycle is, if that is stored.
+@derive(Copy)
+struct Long { order: u32, used: bool, cycle: Option<u32> }
+
+struct Head {
+    unit: Unit
+    first: bool
+    /// Pictures before this one that weren't shown yet are dropped.
+    drop_others: bool
+    pps: u64
+    /// It goes on with the slice before.
+    dependent: bool = false
+    /// Its first block.
+    at: u64 = 0
+    kind: Kind = .I
+    shown: bool = true
+    order: u32 = 0
+    around: Around = Around {}
+    long: Vec<Long> = []
+    old_moves: bool = false
+    sao: [bool; 2] = [false; 2]
+    refs: [u32; 2] = [0; 2]
+    changes: [Option<Vec<u32>>; 2] = [.None, .None]
+    /// The second list has no differences of moves.
+    second_as_expected: bool = false
+    other_table: bool = false
+    /// The picture whose moves are looked at: of the first list, and which.
+    old_first: bool = true
+    old: u32 = 0
+    weights: Option<Weights> = .None
+    candidates: u64 = 5
+    qp: i32 = 0
+    chroma_qp: [i32; 2] = [0; 2]
+    unfiltered: bool
+    beta: i32
+    tc: i32
+    across: bool
+    /// Where the blocks start.
+    data: u64 = 0
+}
+
+/// How many pictures the slice can be predicted from.
+fn Head.total(h: Head) -> u32 {
+    let n: u32 = 0
+    for a in h.around.before { if a.1 { n += 1 } }
+    for a in h.around.after { if a.1 { n += 1 } }
+    for l in h.long { if l.used { n += 1 } }
+    n
+}
+
+/// Reads the head of a slice. `last` is that of the last slice of the picture that didn't go on with another.
+fn Head.read(mut r: container.BitReader, unit: Unit, first: bool, drop_others: bool, p: Pps, s: Sps, last: Option<Head>) -> Head fails { Error, container.BitError } {
+    let (dependent, at) = (false, 0u32)
+    if !first {
+        if p.dependent { dependent = r.read_bit()? }
+        let size = s.wide() * s.high()
+        at = r.read_bits(bits_below(size))?
+        if at >= size { fail invalid("slice_segment_address out of range") }
+    }
+    let h = Head { unit, first, drop_others, pps: p.id, unfiltered: p.unfiltered, beta: p.beta, tc: p.tc, across: p.across }
+    if dependent {
+        let .Some(l) = last else { fail invalid("dependent slice segment without a preceding slice") }
+        h = l.clone()
+        h.unit = unit
+        h.first = first
+        h.drop_others = drop_others
+        h.dependent = true
+    }
+    h.at = at.to_u64()
+    if !dependent { h.read_own(mut r, p, s)? }
+    if p.tiles is .Some(_) || p.waves {
+        let n = r.read_ue()?
+        if n > s.wide() * s.high() { fail invalid("num_entry_point_offsets out of range") }
+        if n > 0 {
+            let size = r.read_ue()?.wrapping_add(1)
+            if size > 32 { fail invalid("offset_len_minus1 out of range") }
+            for _ in 0..n { r.read_bits(size)? }
+        }
+    }
+    if p.extension {
+        let n = r.read_ue()?
+        if n > 256 { fail invalid("slice_segment_header_extension_length out of range") }
+        r.skip(8 * n.to_u64())?
+    }
+    if !r.read_bit()? { fail invalid("missing alignment_bit_equal_to_one") }
+    r.byte_align()
+    h.data = r.byte_pos()
+    h
+}
+
+/// What slices that go on with another take from it.
+priv fn Head.read_own(mut h: Head, mut r: container.BitReader, p: Pps, s: Sps) fails { Error, container.BitError } {
+    r.skip(p.extra_bits.to_u64())?
+    let kind = r.read_ue()?
+    h.kind = match kind {
+        0 => .B
+        1 => .P
+        2 => .I
+        _ => fail invalid("slice_type $kind")
+    }
+    if h.unit.is_start() && h.kind != .I { fail invalid("IRAP picture with inter slice") }
+    if p.hides { h.shown = r.read_bit()? }
+    if s.apart { r.skip(2)? }
+    if !h.unit.is_reset() { h.read_refs(mut r, s)? }
+    if s.sao {
+        h.sao[0] = r.read_bit()?
+        if !s.apart && s.chroma != 0 { h.sao[1] = r.read_bit()? }
+    }
+    if h.kind != .I { h.read_lists(mut r, p, s)? }
+    h.qp = r.read_se()?.wrapping_add(p.qp)
+    if h.qp < -6 * (s.luma_bits.to_i32() - 8) || h.qp > 51 { fail invalid("SliceQpY ${h.qp} out of range") }
+    if p.slice_chroma_qp {
+        h.chroma_qp = [r.read_se()?, r.read_se()?]
+        for q in h.chroma_qp { if q < -12 || q > 12 { fail invalid("slice chroma QP offset out of range") } }
+    }
+    if p.says_filter && r.read_bit()? {
+        h.unfiltered = r.read_bit()?
+        if !h.unfiltered {
+            h.beta = r.read_se()?
+            h.tc = r.read_se()?
+            if h.beta < -6 || h.beta > 6 || h.tc < -6 || h.tc > 6 { fail invalid("deblocking offsets out of range") }
+        }
+    }
+    if p.across && (h.sao[0] || h.sao[1] || !h.unfiltered) { h.across = r.read_bit()? }
+}
+
+/// The place of the picture in the order, and the pictures that are kept.
+priv fn Head.read_refs(mut h: Head, mut r: container.BitReader, s: Sps) fails { Error, container.BitError } {
+    h.order = r.read_bits(s.order_bits)?
+    let count = s.sets.len()
+    if !r.read_bit()? { h.around = Around.read(mut r, count, s.sets, count)? } else {
+        if count == 0 { fail invalid("no short-term RPS in the SPS") }
+        let i = r.read_bits(bits_below(count.to_u32()))?.to_u64()
+        if i >= count { fail invalid("short_term_ref_pic_set_idx out of range") }
+        h.around = s.sets[i].clone()
+    }
+    if s.has_long {
+        let given = if s.long.is_empty() { 0 } else { r.read_ue()? }
+        if given.to_u64() > s.long.len() { fail invalid("num_long_term_sps out of range") }
+        let all = r.read_ue()?.wrapping_add(given)
+        if all > 32 { fail invalid("too many long-term pictures") }
+        let back: u32 = 0
+        for i in 0..all {
+            let one: (u32, bool) = (0, false)
+            if i < given {
+                let k = r.read_bits(bits_below(s.long.len().to_u32()))?.to_u64()
+                if k >= s.long.len() { fail invalid("lt_idx_sps out of range") }
+                one = s.long[k]
+            } else { one = (r.read_bits(s.order_bits)?, r.read_bit()?) }
+            let far = r.read_bit()?
+            let cycle = if far { r.read_ue()? } else { 0 }
+            back = if i == 0 || i == given { cycle } else { back.wrapping_add(cycle) }
+            h.long.push(Long { order: one.0, used: one.1, cycle: if far { .Some(back) } else { .None } })
+        }
+    }
+    if s.old_moves { h.old_moves = r.read_bit()? }
+}
+
+/// What only slices that are predicted from other pictures have.
+priv fn Head.read_lists(mut h: Head, mut r: container.BitReader, p: Pps, s: Sps) fails { Error, container.BitError } {
+    let lists: u64 = if h.kind == .B { 2 } else { 1 }
+    let own = r.read_bit()?
+    for l in 0..lists { h.refs[l] = if own { r.read_ue()?.wrapping_add(1) } else { p.refs[l] } }
+    if h.refs[0] > 15 || h.refs[1] > 15 { fail invalid("num_ref_idx_active out of range") }
+    let total = h.total()
+    if total == 0 { fail invalid("inter slice without reference pictures in the RPS") }
+    if p.changes_lists && total > 1 {
+        for l in 0..lists {
+            if !r.read_bit()? { continue }
+            let list: Vec<u32> = []
+            for _ in 0..h.refs[l] {
+                let v = r.read_bits(bits_below(total))?
+                if v >= total { fail invalid("list_entry out of range") }
+                list.push(v)
+            }
+            h.changes[l] = .Some(move list)
+        }
+    }
+    if h.kind == .B { h.second_as_expected = r.read_bit()? }
+    if p.says_table { h.other_table = r.read_bit()? }
+    if h.old_moves {
+        if h.kind == .B { h.old_first = r.read_bit()? }
+        let n = h.refs[if h.old_first { 0 } else { 1 }]
+        if n > 1 {
+            h.old = r.read_ue()?
+            if h.old >= n { fail invalid("collocated_ref_idx out of range") }
+        }
+    }
+    if (p.weighted && h.kind == .P) || (p.weighted_b && h.kind == .B) { h.weights = .Some(h.read_weights(mut r, s, lists)?) }
+    let fewer = r.read_ue()?
+    if fewer > 4 { fail invalid("five_minus_max_num_merge_cand out of range") }
+    h.candidates = 5 - fewer.to_u64()
+}
+
+/// 7.3.6.3 and 7.4.7.3.
+priv fn Head.read_weights(h: Head, mut r: container.BitReader, s: Sps, lists: u64) -> Weights fails { Error, container.BitError } {
+    let shift = r.read_ue()?
+    if shift > 7 { fail invalid("luma_log2_weight_denom out of range") }
+    let colour = !s.apart && s.chroma != 0
+    let shift_chroma = shift.to_i32()
+    if colour {
+        shift_chroma = shift_chroma.wrapping_add(r.read_se()?)
+        if shift_chroma < 0 || shift_chroma > 7 { fail invalid("ChromaLog2WeightDenom out of range") }
+    } else { shift_chroma = 0 }
+    let w = Weights { shift: [shift, shift_chroma.to_u32()] }
+    let (one, one_chroma) = ((1u32 << shift).to_i32(), 1i32 << shift_chroma)
+    for l in 0..lists {
+        let n = h.refs[l]
+        let luma = std.Vec.filled(n.to_u64(), false)
+        for x in mut luma { x = r.read_bit()? }
+        let chroma = std.Vec.filled(n.to_u64(), false)
+        if colour { for x in mut chroma { x = r.read_bit()? } }
+        for i in 0..n.to_u64() {
+            let e: [Weight; 3] = [Weight { by: one }, Weight { by: one_chroma }, Weight { by: one_chroma }]
+            if luma[i] {
+                let (by, add) = (r.read_se()?, r.read_se()?)
+                if by < -128 || by > 127 || add < -128 || add > 127 { fail invalid("luma weight out of range") }
+                e[0] = Weight { by: one + by, add }
+            }
+            if chroma[i] {
+                for c in 1..3u64 {
+                    let (more, add) = (r.read_se()?, r.read_se()?)
+                    if more < -128 || more > 127 || add < -512 || add > 511 { fail invalid("chroma weight out of range") }
+                    let by = one_chroma + more
+                    e[c] = Weight { by, add: std.num.clamp<i32>(128 - (128 * by >> shift_chroma) + add, -128, 127) }
+                }
+            }
+            w.lists[l].push(e)
+        }
+    }
+    w
+}

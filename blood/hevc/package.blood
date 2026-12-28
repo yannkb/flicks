@@ -1,0 +1,8 @@
+/// Decodes H.265 video (HEVC, ITU-T H.265, ISO/IEC 23008-2): 8 to 12 bits, 4:2:0. Ported from `crates/hevc` (FilmCraft,
+/// MIT OR Apache-2.0).
+Package {
+    name: "hevc"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }]
+}

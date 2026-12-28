@@ -1,0 +1,61 @@
+/// The other half is `crates/hevc/examples/hevc.rs`.
+namespace compare.hevc
+
+fn hash(p: hevc.Plane) -> u32 {
+    let s: u32 = 7
+    match p {
+        .Small { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+        .Large { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+    }
+    s
+}
+
+fn bit(x: bool) -> str { if x { "1" } else { "0" } }
+
+fn put(mut o: std.bytes.Bytes, pictures: Vec<hevc.Picture>) {
+    for p in pictures {
+        let v = p.vui
+        o.push_str("${p.width} ${p.height} ${p.bits} ${p.pts} ${p.order} ${bit(p.key)} ${bit(v.full_range)} ${v.primaries} ${v.transfer} ${v.matrix} ")
+        o.push_str("${v.sar.0} ${v.sar.1} ${hash(p.y)} ${hash(p.u)} ${hash(p.v)}\n")
+    }
+}
+
+fn run(d: [u8], threads: u64, timed: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let o = std.bytes.Bytes.new()
+    let r = std.bytes.Reader.new(d)
+    let decoder = hevc.Decoder.new(threads)
+    let (n, count) = (0i64, 0u64)
+    let from = std.perf.now_ns()
+    while r.u32_be() is .Some(size) {
+        let .Some(x) = r.take(size.to_u64()) else { break }
+        let body = x[1..]
+        let pictures: Vec<hevc.Picture> = []
+        if x[0] == 0 {
+            decoder = hevc.Decoder.new(threads)
+            n = 0
+            o.push_str("new\n")
+            if body.len() > 0 { try { decoder.configure(body)? } catch { e => o.push_str("${e.message()}\n") } }
+        } else if x[0] == 1 {
+            n += 1
+            match try decoder.decode(body, n * 1000) {
+                .Ok(p) => pictures = move p
+                .Err(e) => o.push_str("${e.message()}\n")
+            }
+        } else {
+            pictures = decoder.flush()
+            if decoder.take_error() is .Some(e) { o.push_str("${e.message()}\n") }
+        }
+        count += pictures.len()
+        if !timed { put(mut o, pictures) }
+    }
+    if timed { std.sys.Stdio.eprintln("$count pictures in ${(std.perf.now_ns() - from) / 1000} us") } else { std.sys.Stdio.write_out(o)? }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let d = std.sys.Fs.read(args[1])?
+        let threads = std.text.parse_u64(args[2]) ?? 1
+        for _ in 0..(if args[0] == "time" { 5u64 } else { 1u64 }) { run(d, threads, args[0] == "time")? }
+    }
+}

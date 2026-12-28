@@ -1,0 +1,282 @@
+/// The numbers of a block, and from frequencies to samples (ITU-T H.265, 7.3.8.11, 8.6.3 and 8.6.4). Damaged numbers wrap.
+///
+/// Ported from `crates/hevc/src/{transform,slicedec/transform_tree}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// What a step counts for each sixth (8-309).
+const STEPS: [i64; 6] = [40, 45, 51, 57, 64, 72]
+
+/// The waves for blocks of 4x4 of the brightness, predicted from the same picture. 8 can be read of each.
+const WAVES_4: [i32; 32] = [
+    29, 55, 74, 84, 0, 0, 0, 0, 74, 74, 0, -74, 0, 0, 0, 0, 84, -29, -74, 55, 0, 0, 0, 0, 55, -84, 74, -29, 0, 0, 0, 0
+]
+
+/// The state for each place of a part of 4x4, by which of the parts right (1) and below (2) have numbers.
+const PLACE_STATE: [u8; 64] = [
+    2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+]
+
+/// The same for blocks of 4x4.
+const SMALL_STATE: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8]
+
+/// The places of a part of 4x4, or of the parts of a block, for each kind of scan.
+struct Scans { small: [[u64; 64]; 3], parts: [[[u64; 64]; 3]; 4] }
+
+fn Scans.new() -> Scans {
+    let s = Scans { small: [[0; 64]; 3], parts: [[[0; 64]; 3]; 4] }
+    for kind in 0..3u64 {
+        s.small[kind] = scan(4, kind)
+        for size in 0..4u64 { s.parts[size][kind] = scan(1u64 << size, kind) }
+    }
+    s
+}
+
+/// What a block of `1 << size` numbers is.
+@derive(Copy)
+struct Block { size: u64, plane: u64, scan: u64, hides_signs: bool }
+
+/// How far numbers that aren't zero reach.
+@derive(Copy)
+struct Reach { x: u64 = 0, y: u64 = 0 }
+
+/// Where the last number is, before the turn for a scan by columns.
+priv fn Cabac.last_place(mut c: Cabac, b: Block) -> (u64, u64) {
+    let most = b.size * 2 - 1
+    let (first, shift): (u64, u64) = if b.plane == 0 { (3 * (b.size - 2) + ((b.size - 1) >> 2), (b.size + 1) >> 2) } else { (15, b.size - 2) }
+    let out: [u64; 2] = [0; 2]
+    for i in 0..2u64 { while out[i] < most && c.bit((if i == 0 { LAST_X } else { LAST_Y }) + first + (out[i] >> shift)) { out[i] += 1 } }
+    for v in mut out {
+        if v > 3 {
+            let bits = v / 2 - 1
+            v = (2 + v % 2) << bits | c.many(bits.to_u32()).to_u64()
+        }
+    }
+    (out[0], out[1])
+}
+
+/// Reads the numbers of a block into `out`, line by line.
+@overflow(wrap)
+fn Cabac.read_block(mut c: Cabac, b: Block, scans: Scans, mut out: [i32]) -> Reach fails { Error } {
+    let n = 1u64 << b.size
+    let (last_x, last_y) = c.last_place(b)
+    if b.scan == 2 {
+        let x = last_x
+        last_x = last_y
+        last_y = x
+    }
+    if last_x >= n || last_y >= n { fail invalid("last significant coefficient outside the block") }
+    std.slice.fill(mut out[0..n * n], 0)
+    let side = n / 4
+    let places: [u64; 16] = [0; 16]
+    for i in 0..16u64 { places[i] = scans.small[b.scan][i] }
+    let last_part: u64 = 0
+    while scans.parts[b.size - 2][b.scan][last_part] != last_y / 4 * side + last_x / 4 { last_part = last_part + 1 }
+    let last: u64 = 0
+    while places[last & 15] != last_y % 4 * 4 + last_x % 4 { last = last + 1 }
+    let reach = Reach {}
+    // Which parts have numbers, with room for one more to the right and below.
+    let filled: [u8; 81] = [0; 81]
+    let chroma = b.plane > 0
+    // Whether the part before had one above 1, once there was one.
+    let high = false
+    let part = last_part + 1
+    let a = c.at
+    while part > 0 {
+        part = part - 1
+        let where = scans.parts[b.size - 2][b.scan][part]
+        let (px, py) = (where % side, where / side)
+        let spot = py * 9 + px
+        let beside = filled[spot + 1] | filled[spot + 9] << 1
+        let (is_last, given) = (part == last_part, part < last_part && part > 0)
+        if given && !a.bit(mut c.states, c.data, PART_FILLED + (if beside == 0 { 0 } else { 1 }) + (if chroma { 2 } else { 0 })) { continue }
+        filled[spot] = 1
+        // Which places have numbers, from the last on.
+        let (list, count): ([u8; 16], u64) = ([0; 16], 0)
+        let k: u64 = 16
+        if is_last {
+            list[0] = last.to_u8()
+            count = 1
+            k = last
+        }
+        let base = FILLED + (if chroma { 27u64 } else { 0u64 }) + (if b.size == 2 { 0 } else if chroma { if b.size == 3 { 9 } else { 12 } } else {
+            (if part > 0 { 3 } else { 0 }) + (if b.size == 3 { if b.scan == 0 { 9 } else { 15 } } else { 21 })
+        })
+        let row = beside.to_u64() * 16
+        while k > 0 {
+            k = k - 1
+            if k == 0 && given && count == 0 {
+                count = 1
+                break
+            }
+            let at = places[k & 15]
+            let state = if b.size == 2 { base + SMALL_STATE[at & 15].to_u64() } else if k == 0 && part == 0 { FILLED + (if chroma { 27 } else { 0 }) } else { base + PLACE_STATE[row + at & 63].to_u64() }
+            if a.bit(mut c.states, c.data, state) {
+                list[count & 15] = k.to_u8()
+                count = count + 1
+            }
+        }
+        if count == 0 { continue }
+        // Which are above 1, and whether the first of them is above 2.
+        let set = (if part == 0 || chroma { 0u64 } else { 2u64 }) + (if high { 1 } else { 0 })
+        let ones = ABOVE_ONE + set * 4 + (if chroma { 16 } else { 0 })
+        let (state, first, above) = (1u64, 16u64, 0u32)
+        for i in 0..std.num.min<u64>(count, 8) {
+            if a.bit(mut c.states, c.data, ones + std.num.min<u64>(state, 3)) {
+                above = above | 1u32 << i.to_u32()
+                state = 0
+                if first == 16 { first = i }
+            } else if state > 0 { state = state + 1 }
+        }
+        high = state == 0
+        let two = first < 16 && a.bit(mut c.states, c.data, ABOVE_TWO + set + (if chroma { 4 } else { 0 }))
+        // The sign of the last one is hidden in the sum of all.
+        let hides = b.hides_signs && list[0] - list[count - 1 & 15] > 3
+        let said = (if hides { count - 1 } else { count }).to_u32()
+        let signs = if said > 0 { a.many(c.data, said) << (32 - said) } else { 0 }
+        let (rice, sum) = (0u32, 0i32)
+        for i in 0..count {
+            let v: i32 = if above >> i.to_u32() & 1 == 1 { 2 } else { 1 }
+            let most: i32 = if i >= 8 { 1 } else if i == first { 3 } else { 2 }
+            if i == first && two { v = 3 }
+            if v == most {
+                let ones: u32 = 0
+                while ones < 32 && a.even(c.data) { ones = ones + 1 }
+                if ones == 32 { fail invalid("invalid coeff_abs_level_remaining") }
+                if ones <= 3 { v = v + ((ones << rice) + a.many(c.data, rice)).to_i32() } else {
+                    let bits = ones - 3 + rice
+                    if bits > 24 { fail invalid("coeff_abs_level_remaining too large") }
+                    v = v + ((((1u32 << (ones - 3)) + 2) << rice) + a.many(c.data, bits)).to_i32()
+                }
+                if v > (3u32 << rice).to_i32() { rice = std.num.min<u32>(rice + 1, 4) }
+            }
+            sum = sum + v
+            let minus = if i.to_u32() < said { signs >> (31 - i.to_u32()) & 1 == 1 } else { sum & 1 == 1 }
+            let at = places[(list[i & 15] & 15).to_u64()]
+            let (x, y) = (px * 4 + at % 4, py * 4 + at / 4)
+            out[y * n + x] = if minus { -v } else { v }
+            reach.x = std.num.max<u64>(reach.x, x)
+            reach.y = std.num.max<u64>(reach.y, y)
+        }
+    }
+    c.at = a
+    reach
+}
+
+// ---------------------------------------------------------------- transforms
+
+const NO_SCALES: [u8; 0] = []
+
+/// What the numbers stand for, with a step of `qp`. `scales` has one for each, or none if all are 16.
+@overflow(wrap)
+fn scale(mut v: [i32], n: u64, r: Reach, qp: i32, shift: i32, scales: [u8]) {
+    let half = 1i64 << (shift - 1).to_i64()
+    let step = STEPS[(qp % 6).to_u64()] << (qp / 6).to_i64()
+    let plain = scales.len() == 0
+    for y in 0..r.y + 1 {
+        for x in 0..r.x + 1 {
+            let at = y * n + x
+            if v[at] == 0 { continue }
+            let by = if plain { 16 } else { scales[at].to_i64() }
+            v[at] = std.num.clamp<i64>((v[at].to_i64() * by * step + half) >> shift.to_i64(), -32768, 32767).to_i32()
+        }
+    }
+}
+
+/// From frequencies to samples: waves of `n` samples, `gap` waves apart, each as strong as its number says.
+@inline
+@overflow(wrap)
+fn turn(mut v: [i32], n: u64, r: Reach, waves: [i32], gap: u64, shift: i32) {
+    let zero = std.simd.i32x8.splat(0)
+    // The columns first, of which each becomes a line.
+    let half: [i32; 1024] = [0; 1024]
+    let (low, high) = (std.simd.i32x8.splat(-32768), std.simd.i32x8.splat(32767))
+    for x in 0..r.x + 1 {
+        let sum = [zero, zero, zero, zero]
+        for j in 0..r.y + 1 {
+            let d = v[j * n + x]
+            if d == 0 { continue }
+            let by = std.simd.i32x8.splat(d)
+            let k: u64 = 0
+            while k * 8 < n {
+                sum[k] = sum[k] + std.simd.i32x8.load_slice(waves, j * gap + k * 8) * by
+                k = k + 1
+            }
+        }
+        let k: u64 = 0
+        while k * 8 < n {
+            let s = (sum[k] + std.simd.i32x8.splat(64)) >> std.simd.i32x8.splat(7)
+            std.simd.i32x8.store_slice(std.simd.i32x8.min(std.simd.i32x8.max(s, low), high), mut half, x * 32 + k * 8)
+            k = k + 1
+        }
+    }
+    let round = std.simd.i32x8.splat((1u32 << (shift - 1).to_u32()).to_i32())
+    for y in 0..n {
+        let sum = [round, round, round, round]
+        for j in 0..r.x + 1 {
+            let d = half[j * 32 + y]
+            if d == 0 { continue }
+            let by = std.simd.i32x8.splat(d)
+            let k: u64 = 0
+            while k * 8 < n {
+                sum[k] = sum[k] + std.simd.i32x8.load_slice(waves, j * gap + k * 8) * by
+                k = k + 1
+            }
+        }
+        if n == 4 {
+            let one = std.simd.i32x8.to_array(sum[0] >> std.simd.i32x8.splat(shift))
+            for k in 0..4u64 { v[y * 4 + k] = one[k] }
+            continue
+        }
+        let k: u64 = 0
+        while k * 8 < n {
+            std.simd.i32x8.store_slice(sum[k] >> std.simd.i32x8.splat(shift), mut v, y * n + k * 8)
+            k = k + 1
+        }
+    }
+}
+
+/// Changes the numbers of a block to what is added to its samples. `other` for the waves of `WAVES_4`.
+@overflow(wrap)
+fn transform(mut v: [i32], n: u64, r: Reach, other: bool, shift: i32) {
+    if other {
+        turn(mut v, 4, r, WAVES_4, 8, shift)
+        return
+    }
+    if r.x == 0 && r.y == 0 {
+        // The lowest frequency alone is the same everywhere.
+        let half = std.num.clamp<i32>((64 * v[0] + 64) >> 7, -32768, 32767)
+        std.slice.fill(mut v[0..n * n], (64 * half + (1i32 << (shift - 1))) >> shift)
+        return
+    }
+    match n {
+        4 => turn(mut v, 4, r, WAVES, 256, shift)
+        8 => turn(mut v, 8, r, WAVES, 128, shift)
+        16 => turn(mut v, 16, r, WAVES, 64, shift)
+        _ => turn(mut v, 32, r, WAVES, 32, shift)
+    }
+}
+
+/// For a block whose numbers are samples already, only larger.
+@overflow(wrap)
+fn unscale(mut v: [i32], n: u64, up: i32, shift: i32) { for i in 0..n * n { v[i] = ((v[i] << up) + (1i32 << (shift - 1))) >> shift } }
+
+/// Adds the numbers of a block to its samples.
+@overflow(wrap)
+fn add_block(v: [i32], mut out: [i16], to: u64, step: u64, n: u64, bits: u32) {
+    let most = (1u32 << bits).to_i32() - 1
+    if n == 4 {
+        for y in 0..4u64 { for x in 0..4u64 { out[to + y * step + x] = std.num.clamp<i32>(out[to + y * step + x].to_i32() + v[y * 4 + x], 0, most).to_i16() } }
+        return
+    }
+    let (zero, top) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(most))
+    for y in 0..n {
+        let x: u64 = 0
+        while x < n {
+            let at = to + y * step + x
+            let sum = std.simd.i32x8.min(std.simd.i32x8.max(wide_load(out, at) + std.simd.i32x8.load_slice(v, y * n + x), zero), top)
+            put(narrow(sum, sum), mut out, at, 8)
+            x = x + 8
+        }
+    }
+}

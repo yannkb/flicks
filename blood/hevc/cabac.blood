@@ -1,0 +1,179 @@
+/// Reads bits that were stored by how likely they are (CABAC, ITU-T H.265, 9.3).
+///
+/// Ported from `crates/hevc/src/cabac.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// Where the states of each kind of value are.
+const SAO_SAME: u64 = 0
+const SAO_KIND: u64 = 1
+const CUT_BLOCK: u64 = 2
+const EXACT: u64 = 5
+const SKIPPED: u64 = 6
+const INSIDE: u64 = 9
+const PARTS: u64 = 10
+const EXPECTED_WAY: u64 = 14
+const CHROMA_WAY: u64 = 15
+const HAS_ANY: u64 = 16
+const MERGED: u64 = 17
+const MERGED_WITH: u64 = 18
+const LISTS: u64 = 19
+const WHICH: u64 = 24
+const EXPECTED_MOVE: u64 = 26
+const CUT_SHAPE: u64 = 27
+const HAS_LUMA: u64 = 30
+const HAS_CHROMA: u64 = 32
+const MOVE_ANY: u64 = 37
+const MOVE_MORE: u64 = 38
+const QP_MORE: u64 = 39
+const NO_SHAPE: u64 = 41
+const LAST_X: u64 = 43
+const LAST_Y: u64 = 61
+const PART_FILLED: u64 = 79
+const FILLED: u64 = 83
+const ABOVE_ONE: u64 = 127
+const ABOVE_TWO: u64 = 151
+
+/// Where the reader is. Loops over many bits work on a copy, which stays in registers.
+@derive(Copy)
+struct At {
+    /// The byte to load next.
+    next: u64
+    range: u32 = 510
+    /// How many bits at the end of `value` don't count yet.
+    spare: u32 = 0
+    value: u64 = 0
+}
+
+struct Cabac {
+    data: [u8]
+    at: At
+    /// How likely each kind of bit is, `<< 1`, and its likely value.
+    states: [u8; 256] = [0; 256]
+}
+
+/// The states at the start of a slice of a kind: 0 without other pictures, 1 or 2 with them.
+fn start_states(qp: i32, kind: u64) -> [u8; 256] {
+    let out: [u8; 256] = [0; 256]
+    let qp = std.num.clamp<i32>(qp, 0, 51)
+    for i in 0..163u64 {
+        let v = START[kind * 163 + i].to_i32()
+        let at = std.num.clamp<i32>((((v >> 4) * 5 - 45) * qp >> 4) + ((v & 15) << 3) - 16, 1, 126)
+        out[i] = (if at <= 63 { (63 - at) << 1 } else { (at - 64) << 1 | 1 }).to_u8()
+    }
+    out
+}
+
+/// `start` is a byte.
+fn Cabac.new(data: [u8], start: u64, qp: i32, kind: u64) -> Cabac fails { Error } {
+    let c = Cabac { data, at: At { next: start }, states: start_states(qp, kind) }
+    c.begin()?
+    c
+}
+
+/// Starts over at the next byte to load.
+fn Cabac.begin(mut c: Cabac) fails { Error } {
+    c.at = At { next: c.at.next }
+    c.at.load(c.data)
+    c.at.spare -= 9
+    if c.at.value >> c.at.spare >= 510 { fail invalid("invalid CABAC offset at init") }
+}
+
+/// The 32 bits from a byte on, with zeros past the end.
+@overflow(wrap)
+fn more_bits(data: [u8], from: u64) -> u64 {
+    if from + 4 <= data.len() { return data[from].to_u64() << 24 | data[from + 1].to_u64() << 16 | data[from + 2].to_u64() << 8 | data[from + 3].to_u64() }
+    let v: u64 = 0
+    for i in from..from + 4 { v = v << 8 | if i < data.len() { data[i].to_u64() } else { 0 } }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn At.load(mut a: At, data: [u8]) {
+    a.value = a.value << 32 | more_bits(data, a.next)
+    a.next = a.next + 4
+    a.spare = a.spare + 32
+}
+
+/// The byte after what was read.
+fn Cabac.byte(c: Cabac) -> u64 { (c.at.next * 8 - c.at.spare.to_u64() + 7) / 8 }
+
+fn Cabac.is_over(c: Cabac) -> bool { c.at.next > c.data.len() + 16 }
+
+@inline
+@overflow(wrap)
+priv fn At.scale(mut a: At, data: [u8]) {
+    let n = a.range.leading_zeros() - 23
+    a.range = a.range << n
+    if a.spare < n { a.load(data) }
+    a.spare = a.spare - n
+}
+
+/// A bit whose state is `at`.
+@inline
+@overflow(wrap)
+fn At.bit(mut a: At, mut states: [u8; 256], data: [u8], at: u64) -> bool {
+    let at = at & 255
+    let state = (states[at] & 127).to_u64()
+    let less = LESS_RANGE[(state >> 1) * 4 + (a.range >> 6 & 3).to_u64()].to_u32()
+    let more = a.range - less
+    let limit = more.to_u64() << a.spare
+    // Which one it is can't be foreseen, so nothing jumps on it.
+    let odd: u64 = if a.value >= limit { 1 } else { 0 }
+    a.value = a.value - (limit & (0 - odd))
+    a.range = if odd == 1 { less } else { more }
+    states[at] = NEXT[state * 2 + odd]
+    a.scale(data)
+    (state ^ odd) & 1 == 1
+}
+
+@inline
+fn Cabac.bit(mut c: Cabac, at: u64) -> bool { c.at.bit(mut c.states, c.data, at) }
+
+/// A bit that is as likely 0 as 1.
+@inline
+@overflow(wrap)
+fn At.even(mut a: At, data: [u8]) -> bool {
+    if a.spare == 0 { a.load(data) }
+    a.spare = a.spare - 1
+    let limit = a.range.to_u64() << a.spare
+    let one: u64 = if a.value >= limit { 1 } else { 0 }
+    a.value = a.value - (limit & (0 - one))
+    one == 1
+}
+
+@inline
+fn Cabac.even(mut c: Cabac) -> bool { c.at.even(c.data) }
+
+/// Up to 16 such bits at once: they are the digits of a division.
+@inline
+@overflow(wrap)
+priv fn At.few(mut a: At, data: [u8], n: u32) -> u32 {
+    if a.spare < n { a.load(data) }
+    let rest = a.spare - n
+    let v = (a.value >> rest) / a.range.to_u64()
+    a.value = a.value - (v * a.range.to_u64() << rest)
+    a.spare = rest
+    v.to_u32()
+}
+
+/// Up to 32 of them.
+@inline
+@overflow(wrap)
+fn At.many(mut a: At, data: [u8], n: u32) -> u32 {
+    if n <= 16 { return a.few(data, n) }
+    let high = a.few(data, 16)
+    high << (n - 16) | a.few(data, n - 16)
+}
+
+@inline
+fn Cabac.many(mut c: Cabac, n: u32) -> u32 { c.at.many(c.data, n) }
+
+/// Whether this is the end.
+@overflow(wrap)
+fn Cabac.ends(mut c: Cabac) -> bool {
+    c.at.range = c.at.range - 2
+    if c.at.value >= c.at.range.to_u64() << c.at.spare { return true }
+    c.at.scale(c.data)
+    false
+}

@@ -1,0 +1,285 @@
+/// Where blocks are in other pictures (ITU-T H.265, 7.3.8.6 and 8.5.3).
+///
+/// Ported from `crates/hevc/src/{mvpred,slicedec/prediction_unit}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// A part of a block, and the block: `bx`, `by` and `side`.
+@derive(Copy)
+struct Place { bx: i32, by: i32, side: i32, x: i32, y: i32, wide: i32, high: i32, part: u64, cut: Cut }
+
+/// Candidates that are put together of two others: the first list of one, the second of the other (table 8-7).
+const PAIRS: [(u64, u64); 12] = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1), (0, 3), (3, 0), (1, 3), (3, 1), (2, 3), (3, 2)]
+
+/// A move over `near` pictures for one over `far` (8.5.3.2.7).
+@overflow(wrap)
+fn Move.scaled(m: Move, far: i32, near: i32) -> Move {
+    let (far, near) = (std.num.clamp<i32>(far, -128, 127), std.num.clamp<i32>(near, -128, 127))
+    if far == 0 { return m }
+    let by = std.num.clamp<i32>((near * ((16384 + (far.abs() >> 1)) / far) + 32) >> 6, -4096, 4095)
+    Move { x: scaled(m.x, by), y: scaled(m.y, by) }
+}
+
+@overflow(wrap)
+priv fn scaled(v: i16, by: i32) -> i16 {
+    let p = by * v.to_i32()
+    let size = (p.abs() + 127) >> 8
+    std.num.clamp<i32>(if p < 0 { -size } else { size }, -32768, 32767).to_i16()
+}
+
+/// Whether the part can use what is known of (`nx`, `ny`) (6.4.2).
+@overflow(wrap)
+priv fn Work.has_moves(w: Work, l: Layout, p: Place, nx: i32, ny: i32) -> bool {
+    let same = p.bx <= nx && p.by <= ny && p.bx + p.side > nx && p.by + p.side > ny
+    let has = if same { !(p.wide * 2 == p.side && p.high * 2 == p.side && p.part == 1 && p.by + p.high <= ny && p.bx + p.wide > nx) } else { w.has(l, p.x, p.y, nx, ny) }
+    has && w.blocks[w.at(nx, ny)].is & IS_INSIDE == 0
+}
+
+/// A picture of a list. `read_part` only keeps moves from those that are there.
+@inline
+priv fn Work.ref(w: Work, s: Slice, l: u64, i: i8) -> Ref fails { Error } {
+    if i < 0 || i.to_u64() >= s.refs[l].len() { fail invalid("reference index out of range") }
+    s.refs[l][i.to_u64()]
+}
+
+/// The motion of candidate `which` (8.5.3.2.2).
+@overflow(wrap)
+priv fn Work.merge(mut w: Work, mut n: Near, j: Job, s: Slice, own: Place, which: u64) -> Motion fails { Error } {
+    let together = j.pps.together.to_i32()
+    // Small blocks share the candidates of the whole.
+    let p = if together > 2 && own.side == 8 { Place { bx: own.bx, by: own.by, side: 8, x: own.bx, y: own.by, wide: 8, high: 8, part: 0, cut: own.cut } } else { own }
+    let (all, count): ([Motion; 6], u64) = ([Motion {}; 6], 0)
+    // Left below, above right, further right, further below, and the corner.
+    let places = [(p.x - 1, p.y + p.high - 1), (p.x + p.wide - 1, p.y - 1), (p.x + p.wide, p.y - 1), (p.x - 1, p.y + p.high), (p.x - 1, p.y - 1)]
+    let found: [Option<Motion>; 5] = [.None; 5]
+    for i in 0..5u64 {
+        let (x, y) = places[i]
+        if p.x >> together == x >> together && p.y >> together == y >> together { continue }
+        if i == 0 && p.part == 1 && p.cut is .Columns | .ColumnsLeft | .ColumnsRight { continue }
+        if i == 1 && p.part == 1 && p.cut is .Rows | .RowsUp | .RowsDown { continue }
+        if i == 4 && count == 4 { continue }
+        if !w.has_moves(j.layout, p, x, y) { continue }
+        let m = w.motions[w.at(x, y)]
+        found[i] = .Some(m)
+        // Each is only compared with some of those before.
+        if (i == 1 || i == 3 || i == 4) && found[0] is .Some(o) && o == m { continue }
+        if (i == 2 || i == 4) && found[1] is .Some(o) && o == m { continue }
+        all[count] = m
+        count += 1
+    }
+    if which < count { return all[which].fit(own) }
+    // From the picture before.
+    let (old, has) = (Motion {}, false)
+    for l in 0..(if s.head.kind == .B { 2u64 } else { 1u64 }) {
+        if w.old_move(mut n, j, s, p, l, 0) is .Some(m) {
+            old.by[l] = m
+            old.ref[l] = 0
+            has = true
+        }
+    }
+    if has {
+        all[count] = old
+        count += 1
+    }
+    if which < count { return all[which].fit(own) }
+    let (first, two) = (count, s.head.kind == .B)
+    if two && first > 1 && first < s.head.candidates {
+        for i in 0..first * (first - 1) {
+            if count >= s.head.candidates { break }
+            let (a, b) = (all[PAIRS[i].0], all[PAIRS[i].1])
+            if a.ref[0] < 0 || b.ref[1] < 0 { continue }
+            if w.ref(s, 0, a.ref[0])?.order == w.ref(s, 1, b.ref[1])?.order && a.by[0] == b.by[1] { continue }
+            all[count] = Motion { by: [a.by[0], b.by[1]], ref: [a.ref[0], b.ref[1]] }
+            count += 1
+        }
+    }
+    if which < count { return all[which].fit(own) }
+    // No move at all, from one picture after another.
+    let most = if two { std.num.min<u32>(s.head.refs[0], s.head.refs[1]) } else { s.head.refs[0] }
+    let i = which - count
+    let ref: i8 = if i < most.to_u64() { i.to_i8() } else { 0 }
+    Motion { ref: [ref, if two { ref } else { -1 }] }.fit(own)
+}
+
+/// The smallest parts are only from one picture.
+priv fn Motion.fit(m: Motion, p: Place) -> Motion { if m.ref[0] >= 0 && m.ref[1] >= 0 && p.wide + p.high == 12 { Motion { by: [m.by[0], Move {}], ref: [m.ref[0], -1] } } else { m } }
+
+/// The move that the picture before had below right of the part or in its middle (8.5.3.2.8).
+@overflow(wrap)
+priv fn Work.old_move(w: Work, mut n: Near, j: Job, s: Slice, p: Place, l: u64, ref: u64) -> Option<Move> {
+    let .Some(o) = w.old else { return .None }
+    let (x, y, grid) = (p.x + p.wide, p.y + p.high, w.size.grid.to_i32())
+    if p.y >> grid == y >> grid && y.to_u64() < w.size.high && x.to_u64() < w.size.wide {
+        let m = w.old_at(mut n, j, s, o, x, y, l, ref)
+        if m is .Some(_) { return m }
+    }
+    w.old_at(mut n, j, s, o, p.x + p.wide / 2, p.y + p.high / 2, l, ref)
+}
+
+/// 8.5.3.2.9.
+@overflow(wrap)
+priv fn Work.old_at(w: Work, mut n: Near, j: Job, s: Slice, o: Ref, x: i32, y: i32, l: u64, ref: u64) -> Option<Move> {
+    let m = n.old(o.at, x.to_u64(), y.to_u64())
+    if m.lists & 3 == 0 { return .None }
+    let from: u64 = if m.lists & 1 == 0 { 1 } else if m.lists & 2 == 0 { 0 } else if w.all_before { l } else if s.head.old_first { 1 } else { 0 }
+    if ref >= s.refs[l].len() { return .None }
+    let now = s.refs[l][ref]
+    if now.long != (m.lists >> (2 + from.to_u8()) & 1 == 1) { return .None }
+    let (far, near) = (o.order - m.orders[from], j.order - now.order)
+    .Some(if now.long || far == near { m.by[from] } else { m.by[from].scaled(far, near) })
+}
+
+/// The move that a neighbour gives for a picture: as it is if it is from the same one, or else, if `any`, for its distance.
+@overflow(wrap)
+priv fn Work.near_move(mut w: Work, j: Job, s: Slice, x: i32, y: i32, l: u64, to: Ref, any: bool) -> Option<Move> fails { Error } {
+    let m = w.motions[w.at(x, y)]
+    for k in [l, 1 - l] {
+        if m.ref[k] < 0 { continue }
+        let r = w.ref(s, k, m.ref[k])?
+        if !any && r.order == to.order { return .Some(m.by[k]) }
+        if any && r.long == to.long { return .Some(if r.order != to.order && !r.long { m.by[k].scaled(j.order - r.order, j.order - to.order) } else { m.by[k] }) }
+    }
+    .None
+}
+
+/// The expected move, the first or the second (8.5.3.2.6).
+@overflow(wrap)
+priv fn Work.expect_move(mut w: Work, mut n: Near, j: Job, s: Slice, p: Place, l: u64, ref: i8, second: bool) -> Move fails { Error } {
+    let to = w.ref(s, l, ref)?
+    let left = [(p.x - 1, p.y + p.high), (p.x - 1, p.y + p.high - 1)]
+    let above = [(p.x + p.wide, p.y - 1), (p.x + p.wide - 1, p.y - 1), (p.x - 1, p.y - 1)]
+    let has_left = [w.has_moves(j.layout, p, left[0].0, left[0].1), w.has_moves(j.layout, p, left[1].0, left[1].1)]
+    let (a, b): (Option<Move>, Option<Move>) = (.None, .None)
+    for any in [false, true] { for i in 0..2u64 { if has_left[i] && a is .None { a = w.near_move(j, s, left[i].0, left[i].1, l, to, any)? } } }
+    let has_above: [bool; 3] = [false; 3]
+    for i in 0..3u64 { has_above[i] = w.has_moves(j.layout, p, above[i].0, above[i].1) }
+    for i in 0..3u64 { if has_above[i] && b is .None { b = w.near_move(j, s, above[i].0, above[i].1, l, to, false)? } }
+    if !has_left[0] && !has_left[1] {
+        if b is .Some(_) { a = b }
+        b = .None
+        for i in 0..3u64 { if has_above[i] && b is .None { b = w.near_move(j, s, above[i].0, above[i].1, l, to, true)? } }
+    }
+    let (list, count): ([Move; 3], u64) = ([Move {}; 3], 0)
+    if a is .Some(m) {
+        list[0] = m
+        count = 1
+    }
+    if b is .Some(m) && !(count == 1 && list[0] == m) {
+        list[count] = m
+        count += 1
+    }
+    let which: u64 = if second { 1 } else { 0 }
+    if which >= count && w.old_move(mut n, j, s, p, l, ref.to_u64()) is .Some(m) { list[count] = m }
+    list[which]
+}
+
+// ---------------------------------------------------------------- reading
+
+/// Reads where a part is from, and predicts it. Tells whether it is as a neighbour (7.3.8.6).
+@overflow(wrap)
+fn Work.read_part(mut w: Work, mut c: Cabac, mut n: Near, j: Job, s: Slice, mut room: Room, p: Place, skipped: bool) -> bool fails { Error } {
+    let merged = skipped || c.bit(MERGED)
+    let m = Motion {}
+    if merged {
+        let which: u64 = 0
+        if s.head.candidates > 1 && c.bit(MERGED_WITH) {
+            which = 1
+            while which < s.head.candidates - 1 && c.even() { which += 1 }
+        }
+        m = w.merge(mut n, j, s, p, which)?
+    } else {
+        let (first, second) = (true, false)
+        if s.head.kind == .B {
+            if p.wide + p.high != 12 && c.bit(LISTS + w.blocks[w.at(p.bx, p.by)].depth.to_u64()) { second = true } else if c.bit(LISTS + 4) {
+                first = false
+                second = true
+            }
+        }
+        let (more, which): ([(i32, i32); 2], [bool; 2]) = ([(0, 0); 2], [false; 2])
+        for l in 0..2u64 {
+            if !(if l == 0 { first } else { second }) { continue }
+            let ref: u32 = 0
+            while ref + 1 < s.head.refs[l] && (if ref < 2 { c.bit(WHICH + ref.to_u64()) } else { c.even() }) { ref += 1 }
+            m.ref[l] = ref.to_i8()
+            if !(l == 1 && first && s.head.second_as_expected) { more[l] = read_move(mut c)? }
+            which[l] = c.bit(EXPECTED_MOVE)
+        }
+        for l in 0..2u64 {
+            if m.ref[l] < 0 { continue }
+            let by = w.expect_move(mut n, j, s, p, l, m.ref[l], which[l])?
+            m.by[l] = Move { x: (by.x.to_i32() + more[l].0).to_i16(), y: (by.y.to_i32() + more[l].1).to_i16() }
+        }
+    }
+    for l in 0..2u64 { if m.ref[l] >= 0 && m.ref[l].to_u64() >= s.refs[l].len() { fail invalid("reference index out of range") } }
+    let at = w.at(p.x, p.y)
+    for i in 0..(p.high / 4).to_u64() { std.slice.fill(mut w.motions[at + i * w.fours..at + i * w.fours + (p.wide / 4).to_u64()], m) }
+    w.predict_part(mut n, s, mut room, p, m)
+    merged
+}
+
+/// How a move differs from the expected one (7.3.8.9).
+@overflow(wrap)
+priv fn read_move(mut c: Cabac) -> (i32, i32) fails { Error } {
+    let any = [c.bit(MOVE_ANY), c.bit(MOVE_ANY)]
+    let more: [bool; 2] = [false; 2]
+    for k in 0..2u64 { more[k] = any[k] && c.bit(MOVE_MORE) }
+    let out: [i32; 2] = [0; 2]
+    for k in 0..2u64 {
+        if !any[k] { continue }
+        let v: i32 = 1
+        if more[k] {
+            let bits: u32 = 1
+            v = 2
+            while c.even() {
+                v = v + (1u32 << bits).to_i32()
+                bits = bits + 1
+                if bits >= 31 { fail invalid("invalid abs_mvd_minus2") }
+            }
+            v = v + c.many(bits).to_i32()
+        }
+        out[k] = if c.even() { -v } else { v }
+    }
+    (out[0], out[1])
+}
+
+/// Predicts a part from one picture or two.
+@overflow(wrap)
+priv fn Work.predict_part(mut w: Work, mut n: Near, s: Slice, mut room: Room, p: Place, m: Motion) {
+    let two = m.ref[0] >= 0 && m.ref[1] >= 0
+    let one: u64 = if m.ref[0] >= 0 { 0 } else { 1 }
+    for plane in 0..3u64 {
+        let half: u32 = if plane == 0 { 0 } else { 1 }
+        let (step, bits) = (w.size.wide >> half, w.size.bits[half.to_u64()])
+        let (x, y) = (p.x >> half.to_i32(), p.y >> half.to_i32())
+        let (wide, high) = (p.wide.to_u64() >> half, p.high.to_u64() >> half)
+        let to = y.to_u64() * step + x.to_u64()
+        // Weights only count if they differ from none.
+        let blend: Option<Blend> = .None
+        if s.head.weights is .Some(all) {
+            let shift = all.shift[half.to_u64()]
+            let usual = Weight { by: (1u32 << shift).to_i32() }
+            let a = if m.ref[0] >= 0 { all.lists[0][m.ref[0].to_u64()][plane] } else { usual }
+            let b = if m.ref[1] >= 0 { all.lists[1][m.ref[1].to_u64()][plane] } else { usual }
+            if a != usual || b != usual {
+                let up = (bits - 8).to_i32()
+                let down = (shift + 14 - bits).to_i32()
+                let k = if one == 0 { a } else { b }
+                blend = .Some(if two { Blend { by: (a.by, b.by), add: ((a.add << up) + (b.add << up) + 1) << down, shift: down + 1 } } else { Blend { by: (k.by, 0), add: (1u32 << (down - 1).to_u32()).to_i32(), shift: down, after: k.add << up } })
+            }
+        }
+        if m.ref[one] < 0 {
+            // Damaged slices can ask for a part that is from nowhere. It gets what the last one left.
+            put_one(room.pred[0], mut w.planes[plane], to, step, wide, high, bits)
+            continue
+        }
+        let part: i16 = if plane == 0 { 3 } else { 7 }
+        let by = m.by[one]
+        if !two && blend is .None && by.x & part == 0 && by.y & part == 0 {
+            // The samples as they are.
+            let shift: i32 = if plane == 0 { 2 } else { 3 }
+            n.window(s.refs[one][m.ref[one].to_u64()].at, plane, x + (by.x.to_i32() >> shift), y + (by.y.to_i32() >> shift), wide, high, mut w.planes[plane], to, step, false)
+            continue
+        }
+        if two { for l in 0..2u64 { n.predict(mut room, l, s.refs[l][m.ref[l].to_u64()].at, plane, x, y, m.by[l], wide, high) } } else { n.predict(mut room, 0, s.refs[one][m.ref[one].to_u64()].at, plane, x, y, by, wide, high) }
+        if blend is .Some(b) { put_weighted(room.pred[0], room.pred[1], b, mut w.planes[plane], to, step, wide, high, bits) } else if two { put_two(room.pred[0], room.pred[1], mut w.planes[plane], to, step, wide, high, bits) } else { put_one(room.pred[0], mut w.planes[plane], to, step, wide, high, bits) }
+    }
+}

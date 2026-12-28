@@ -20,7 +20,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
-| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | `h264` done, without its draft mode, which nothing in Flicks uses |
+| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | `h264` and `hevc` done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
@@ -116,4 +116,20 @@ Bugs of the Rust decoder that the port still has:
 - After new settings with smaller picture numbers, the number of missing pictures is counted from a number that can't be any more. A debug build of Rust stops there.
 - A change of the order of pictures that is of a kind that can't be adds an empty place to the list for good.
 
-`compare/pictures.py` makes and damages the films.
+H.265 (HEVC), against the same decoder in Rust (28 and 29/12/2026):
+
+- 45 films made by ffmpeg, as they are and as MP4, give the same pictures and errors. For six of them, ffmpeg gives the same samples.
+- 18,000 made-up films with random settings and noise, 13,600 whose slices follow the grammar to the end (with tiles, lines that start on their own, slices that go on with others, and samples stored as they are) and 15,200 damaged ones give the same with one thread. None ends the program.
+- 2 and 8 threads give the same samples as one, also in damaged films.
+- 60 pictures of 1920x1080 decode in 0.98 s with one thread (Rust 0.89) and 0.34 s with 8 (Rust 0.25). With 10 bits: 1.05 s (Rust 0.98) and 0.38 s (Rust 0.29).
+- 50 made-up films and what Rust makes of them are in the tests. Of 520 random ways to break the decoder, 9 don't compile and 54 change nothing in any film tried. The tests notice the other 457, 24 of them thanks to films chosen for them or tests of their own.
+
+Not there, as in Rust: other colours than 4:2:0, more than 12 bits, and the tools of later editions.
+
+Different from Rust, only for films that can't be:
+
+- A number of tiles that is too large for 32 bits fails with `too many tiles`. Rust crashes.
+- Slices of one picture whose settings differ in size, bits or grid fail with `SPS changed within a picture`.
+- Where Rust stops inside of a picture and makes the rest grey (`internal error while decoding a picture`), such as for a list of no pictures, the slice fails with `reference index out of range` and what was decoded stays.
+
+`compare/pictures.py` makes and damages the films. Those that follow the grammar were made by a copy of the decoder, changed to write bits where it reads them; it isn't in this folder.

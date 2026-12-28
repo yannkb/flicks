@@ -1,0 +1,137 @@
+/// The pictures that are kept, because others are predicted from them or because they aren't shown yet (ITU-T H.265, 8.3
+/// and C.5.2).
+///
+/// Ported from `crates/hevc/src/dpb.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// What a player gets with a picture besides its samples.
+@derive(Copy)
+struct About {
+    pts: i64
+    key: bool
+    shown: (u32, u32, u32, u32)
+    vui: Vui
+}
+
+@derive(Copy, Eq)
+enum Mark { None, Short, Long }
+
+@derive(Copy)
+struct Kept {
+    /// Its place among the frames, and its id.
+    at: u64
+    id: u32
+    order: i32
+    mark: Mark = .Short
+    /// It wasn't shown yet, and how many came since.
+    waits: bool
+    since: u32 = 0
+    about: About
+}
+
+/// A picture that can be predicted from.
+@derive(Copy)
+struct Ref { at: u64, id: u32, order: i32, long: bool }
+
+/// A picture to show.
+@derive(Copy)
+struct Shown { at: u64, order: i32, about: About }
+
+struct Store {
+    all: Vec<Kept> = []
+    size: u64 = 0
+    /// How many can wait to be shown, and for how many others (0: no limit).
+    waiting: u64 = 0
+    patience: u32 = 0
+    /// In the order they are shown.
+    out: std.VecDeque<Shown> = std.VecDeque.new()
+}
+
+fn Store.clean(mut s: Store) { s.all.retain { k => k.waits || k.mark != .None } }
+
+/// Shows the first of those that wait. No if none does.
+fn Store.show(mut s: Store) -> bool {
+    let first: Option<u64> = .None
+    for i in 0..s.all.len() {
+        if !s.all[i].waits { continue }
+        if first is .Some(f) && s.all[i].order >= s.all[f].order { continue }
+        first = .Some(i)
+    }
+    let .Some(i) = first else { return false }
+    s.all[i].waits = false
+    s.out.push_back(Shown { at: s.all[i].at, order: s.all[i].order, about: s.all[i].about })
+    s.clean()
+    true
+}
+
+/// Shows all, and forgets them.
+fn Store.show_all(mut s: Store) {
+    while s.show() {}
+    s.all.clear()
+}
+
+fn Store.has_to_show(s: Store) -> bool { (s.all.count { k => k.waits }) > s.waiting || (s.patience != 0 && (s.all.any { k => k.waits && k.since >= s.patience })) }
+
+/// Makes room for a picture.
+fn Store.make_room(mut s: Store) {
+    s.clean()
+    while s.has_to_show() || s.all.len() >= std.num.max<u64>(s.size, 1) { if !s.show() { break } }
+}
+
+/// Keeps a picture, and shows those whose turn it is.
+fn Store.add(mut s: Store, k: Kept) {
+    for o in mut s.all { if o.waits { o.since = o.since.saturating_add(1) } }
+    s.all.push(k)
+    while s.has_to_show() { if !s.show() { break } }
+}
+
+/// The pictures that one is predicted from: those before it, those after it, and those kept for long. None if one didn't
+/// come. Marks the others (8.3.2).
+@overflow(wrap)
+fn Store.mark(mut s: Store, h: Head, order: i32, cycle: i32, restarts: bool) -> [Vec<Needed>; 3] {
+    let out: [Vec<Needed>; 3] = [[], [], []]
+    if restarts || h.unit.is_reset() { for k in mut s.all { k.mark = .None } }
+    if h.unit.is_reset() { return out }
+    let keep = std.Vec.filled(s.all.len(), Mark.None)
+    for l in h.long {
+        let to = l.order.to_i32()
+        if l.cycle is .Some(back) { to = to + order - back.to_i32() * cycle - (order & (cycle - 1)) }
+        let all = l.cycle is .Some(_)
+        let at = s.all.find_index { k => k.mark != .None && (if all { k.order } else { k.order & (cycle - 1) }) == to }
+        if l.used { out[2].push(Needed { at, order: to }) }
+        if at is .Some(i) { keep[i] = .Long }
+    }
+    for side in 0..2u64 {
+        for a in (if side == 0 { h.around.before } else { h.around.after }) {
+            let to = order + a.0
+            let at = s.all.find_index { k => k.mark == .Short && k.order == to }
+            if a.1 { out[side].push(Needed { at, order: to }) }
+            if at is .Some(i) && keep[i] == .None { keep[i] = .Short }
+        }
+    }
+    for i in 0..s.all.len() { if keep[i] != .Short { s.all[i].mark = keep[i] } }
+    out
+}
+
+/// A picture that is needed: its place among those kept, if it is there.
+@derive(Copy)
+struct Needed { at: Option<u64>, order: i32 }
+
+/// The lists of pictures for a slice (8.3.4).
+fn lists(h: Head, all: [Vec<Ref>; 3]) -> [Vec<Ref>; 2] fails { Error } {
+    let out: [Vec<Ref>; 2] = [[], []]
+    if h.kind == .I { return out }
+    if all[0].is_empty() && all[1].is_empty() && all[2].is_empty() { fail invalid("no reference pictures for an inter slice") }
+    for l in 0..(if h.kind == .B { 2u64 } else { 1u64 }) {
+        let start = all[l].clone()
+        start.append_copy(all[1 - l])
+        start.append_copy(all[2])
+        for i in 0..h.refs[l].to_u64() {
+            let k = if h.changes[l] is .Some(c) { c[i].to_u64() } else { i }
+            // After the last they start again.
+            if k >= std.num.max<u64>(start.len(), h.refs[l].to_u64()) { fail invalid("list_entry out of range") }
+            out[l].push(start[k % start.len()])
+        }
+    }
+    out
+}

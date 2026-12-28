@@ -1,0 +1,424 @@
+/// Decodes a film, picture by picture.
+///
+/// Ported from `crates/hevc/src/{decoder,lib}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// The samples of a plane: bytes if they have 8 bits.
+pub enum Plane { Small { samples: Vec<u8> }, Large { samples: Vec<u16> } }
+
+/// A picture. Lines have no gaps, and the colours have half as many samples each way, rounded up.
+pub struct Picture {
+    width: u64
+    height: u64
+    /// How many bits a sample of the brightness has.
+    bits: u32
+    y: Plane
+    u: Plane
+    v: Plane
+    /// The time that came with it.
+    pts: i64
+    order: i32
+    /// Films can start here.
+    key: bool
+    vui: Vui
+}
+
+/// A picture whose slices are still coming. `head` is that of the first, `last` of the last that didn't go on with another.
+struct Pending {
+    at: u64
+    id: u32
+    order: i32
+    shown: bool
+    /// The settings of its slices: those of the first, and any that came since.
+    sets: Vec<Sps>
+    pps: Pps
+    layout: Layout
+    head: Head
+    last: Head
+    refs: [Vec<Ref>; 3]
+    pts: i64
+    slices: Vec<Slice> = []
+}
+
+/// A picture to decode.
+struct Job {
+    at: u64
+    order: i32
+    size: Size
+    pps: Pps
+    sets: Vec<Sps>
+    layout: Layout
+    /// For each size of a block and each way it is predicted. Empty if all are the same.
+    scales: Vec<Vec<u8>>
+    slices: Vec<Slice>
+}
+
+pub struct Decoder {
+    /// How many bytes tell the length of a NAL unit, if they have no start codes.
+    prefix: Option<u64> = .None
+    sets: Vec<Option<Sps>>
+    pics: Vec<Option<Pps>>
+    serial: u64 = 0
+    /// The shape of the pictures now.
+    size: Option<Size> = .None
+    store: Store = Store {}
+    /// The place in the order of the last picture that the next ones count from.
+    last: i32 = 0
+    next_id: u32 = 1
+    /// Nothing came yet, or the film ended.
+    fresh: bool = true
+    ended: bool = false
+    /// Pictures shown before the last start need others that aren't there.
+    drops_leading: bool = false
+    /// A grey picture in place of those that didn't come.
+    grey: Option<u64> = .None
+    pending: Vec<Pending> = []
+    frames: Vec<Frame> = []
+    jobs: Vec<Job> = []
+    works: Vec<Work> = []
+    /// How many pictures are decoded at once.
+    batch: u64
+    threads: u64
+    error: Option<Error> = .None
+}
+
+/// Decodes on up to `threads` threads. With more than one, pictures come out later, and so do errors in them.
+pub fn Decoder.new(threads: u64) -> Decoder {
+    let threads = std.num.clamp<u64>(threads, 1, 64)
+    Decoder { sets: [Option<Sps>.None for _ in 0..16], pics: [Option<Pps>.None for _ in 0..64], threads, batch: if threads == 1 { 1 } else { threads * 2 } }
+}
+
+fn bits_error(why: container.BitError) -> Error { Error.Bits { why } }
+
+/// Reads the settings of a film in MP4 or Matroska (`hvcC`, ISO/IEC 14496-15). Without it, NAL units have start codes.
+pub fn Decoder.configure(mut d: Decoder, c: [u8]) needs { std.tasks.Tasks } fails { Error } {
+    if c.len() < 23 { fail invalid("hvcC too short") }
+    if c[0] != 1 { fail invalid("unsupported hvcC version ${c[0]}") }
+    d.prefix = .Some((c[21] & 3).to_u64() + 1)
+    let at: u64 = 23
+    for _ in 0..c[22] {
+        if at + 3 > c.len() { fail invalid("hvcC truncated") }
+        let count = c[at + 1].to_u64() << 8 | c[at + 2].to_u64()
+        at += 3
+        for _ in 0..count {
+            if at + 2 > c.len() { fail invalid("hvcC truncated") }
+            let size = c[at].to_u64() << 8 | c[at + 1].to_u64()
+            at += 2
+            if at + size > c.len() { fail invalid("hvcC truncated") }
+            d.read_unit(c[at..at + size], 0)?
+            at += size
+        }
+    }
+}
+
+/// Decodes the NAL units of a picture, or of several, and gives those that are ready, in the order they are shown.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], pts: i64) -> Vec<Picture> needs { std.tasks.Tasks } fails { Error } {
+    let units = if d.prefix is .Some(n) { try { container.length_prefixed_nals(data, n)? } catch { e => fail bits_error(e) } } else { container.annexb_nals(data) }
+    let wrong: Option<Error> = .None
+    for u in units {
+        wrong = try { d.read_unit(data[u.from..u.to], pts)?; Option<Error>.None } catch { e => .Some(e) }
+        if wrong is .Some(_) { break }
+    }
+    d.submit()
+    let late = d.take_error()
+    if wrong is .Some(e) { fail e.clone() }
+    if late is .Some(e) { fail e.clone() }
+    d.ready()
+}
+
+/// The pictures that are left at the end.
+pub fn Decoder.flush(mut d: Decoder) -> Vec<Picture> needs { std.tasks.Tasks } {
+    d.submit()
+    d.run()
+    d.store.show_all()
+    d.fresh = true
+    d.grey = .None
+    d.ready()
+}
+
+/// The first error in a picture since the last call, which `decode` gives as well. After `flush` there can be one.
+pub fn Decoder.take_error(mut d: Decoder) -> Option<Error> { std.mem.replace(mut d.error, .None) }
+
+fn Decoder.ready(mut d: Decoder) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    while d.store.out.front() is .Some(s) {
+        if d.frames[s.at].rows.is_empty() { break }
+        out.push(d.frames[s.at].picture(s))
+        d.store.out.pop_front()
+    }
+    out
+}
+
+/// What is shown of a picture.
+fn Frame.picture(f: Frame, s: Shown) -> Picture {
+    let (x, y) = (s.about.shown.0.to_u64(), s.about.shown.1.to_u64())
+    let (width, height) = (s.about.shown.2.to_u64(), s.about.shown.3.to_u64())
+    Picture {
+        width, height, bits: f.size.bits[0], pts: s.about.pts, order: s.order, key: s.about.key, vui: s.about.vui
+        y: f.cut(0, x, y, width, height), u: f.cut(1, x / 2, y / 2, (width + 1) / 2, (height + 1) / 2), v: f.cut(2, x / 2, y / 2, (width + 1) / 2, (height + 1) / 2)
+    }
+}
+
+fn Frame.cut(f: Frame, plane: u64, x: u64, y: u64, width: u64, height: u64) -> Plane {
+    let half: u32 = if plane == 0 { 0 } else { 1 }
+    let (shift, step) = (f.size.grid - half, f.size.wide >> half)
+    let lines = 1u64 << shift
+    if f.size.bits[0] > 8 {
+        let out = std.Vec.filled(width * height, 0u16)
+        for i in 0..height { widen(f.rows[(y + i) >> shift].planes[plane], (y + i) % lines * step + x, mut out, i * width, width) }
+        return .Large { samples: move out }
+    }
+    let out = std.Vec.filled(width * height, 0u8)
+    for i in 0..height { shorten(f.rows[(y + i) >> shift].planes[plane], (y + i) % lines * step + x, mut out, i * width, width) }
+    .Small { samples: move out }
+}
+
+fn widen(d: [i16], from: u64, mut out: [u16], to: u64, n: u64) {
+    let (i, bytes): (u64, [u8; 32]) = (0, [0; 32])
+    while i + 16 <= n {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(d, from + i), mut bytes, 0)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(bytes, 0), mut out, to + i)
+        i += 16
+    }
+    for k in i..n { out[to + k] = d[from + k].to_u16() }
+}
+
+/// Every other byte.
+const EVEN: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255]
+const EVEN_AFTER: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14]
+
+/// Colours with more than 8 bits keep the low ones.
+fn shorten(d: [i16], from: u64, mut out: [u8], to: u64, n: u64) {
+    let (i, bytes): (u64, [u8; 32]) = (0, [0; 32])
+    let (first, second) = (std.simd.u8x16.from_array(EVEN), std.simd.u8x16.from_array(EVEN_AFTER))
+    while i + 16 <= n {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(d, from + i), mut bytes, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), first) | std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), second), mut out, to + i)
+        i += 16
+    }
+    for k in i..n { out[to + k] = d[from + k].to_u8() }
+}
+
+// ---------------------------------------------------------------- NAL units
+
+fn Decoder.read_unit(mut d: Decoder, unit: [u8], pts: i64) needs { std.tasks.Tasks } fails { Error } {
+    if unit.len() < 2 { return }
+    let u = Unit.read(unit)?
+    if u.layer != 0 { return }
+    try { d.read_body(unit, u, pts)? } catch { container.BitError.Eof => fail bits_error(.Eof), container.BitError.InvalidExpGolomb => fail bits_error(.InvalidExpGolomb), container.BitError.InvalidNalLengthSize => fail bits_error(.InvalidNalLengthSize), _ => ? }
+}
+
+priv fn Decoder.read_body(mut d: Decoder, unit: [u8], u: Unit, pts: i64) needs { std.tasks.Tasks } fails { Error, container.BitError } {
+    if u.kind == 36 || u.kind == 37 {
+        d.submit()
+        d.ended = true
+        return
+    }
+    if !(u.kind <= 9 || (u.kind >= 16 && u.kind <= 21) || (u.kind >= 32 && u.kind <= 34)) { return }
+    let data = container.unescape_rbsp(unit[2..])
+    if u.kind == 32 { check_vps(data)? } else if u.kind == 33 {
+        let s = Sps.read(data)?
+        d.serial = d.serial.wrapping_add(1)
+        s.serial = d.serial
+        let id = s.id
+        d.sets[id] = .Some(move s)
+    } else if u.kind == 34 {
+        let p = Pps.read(data)?
+        d.serial = d.serial.wrapping_add(1)
+        p.serial = d.serial
+        let id = p.id
+        d.pics[id] = .Some(move p)
+    } else { d.read_slice(move data, u, pts)? }
+}
+
+priv fn Decoder.read_slice(mut d: Decoder, move data: Vec<u8>, u: Unit, pts: i64) needs { std.tasks.Tasks } fails { Error, container.BitError } {
+    let first = data.len() > 0 && data[0] & 0x80 != 0
+    if first { d.submit() }
+    if u.is_leading() && (d.drops_leading || d.fresh) { return }
+    let r = container.BitReader.new(data)
+    r.read_bit()?
+    let drop_others = u.is_start() && r.read_bit()?
+    let id = r.read_ue()?
+    if id >= 64 { fail invalid("slice_pic_parameter_set_id out of range") }
+    let .Some(found) = d.pics[id.to_u64()] else { fail Error.Missing { what: "PPS $id" } }
+    let .Some(set) = d.sets[found.sps] else { fail Error.Missing { what: "SPS ${found.sps}" } }
+    let last: Option<Head> = if d.pending.is_empty() { .None } else { .Some(d.pending[0].last.clone()) }
+    let head = Head.read(mut r, u, first, drop_others, found, set, last)?
+    set.check()?
+    found.check()?
+    if head.data >= data.len() { fail invalid("empty slice segment data") }
+    if first { d.start(head, set.clone(), found.clone(), pts)? } else {
+        if d.pending.is_empty() { fail invalid("slice segment without the first slice of its picture") }
+        if d.pending[0].pps.serial != found.serial { fail invalid("PPS changed within a picture") }
+        let last = d.pending[0].sets.len() - 1
+        if !d.pending[0].sets[last].is_like(set) { fail invalid("SPS changed within a picture") }
+        // Slices share their settings: there is no limit to how many slices a picture has.
+        if d.pending[0].sets[last].serial != set.serial { d.pending[0].sets.push(set.clone()) }
+    }
+    let refs = lists(head, d.pending[0].refs)?
+    if !head.dependent { d.pending[0].last = head.clone() }
+    d.pending[0].slices.push(Slice { head: move head, set: d.pending[0].sets.len() - 1, data: move data, refs: move refs })
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// A place for a picture that nothing needs any more.
+fn Decoder.place(mut d: Decoder, move f: Frame) -> u64 {
+    let used = std.Vec.filled(d.frames.len(), false)
+    for k in d.store.all { used[k.at] = true }
+    for i in 0..d.store.out.len() { if d.store.out.get(i) is .Some(s) { used[s.at] = true } }
+    for j in d.jobs {
+        used[j.at] = true
+        for s in j.slices { for l in s.refs { for r in l { used[r.at] = true } } }
+    }
+    if d.grey is .Some(g) { used[g] = true }
+    if (used.find_index { u => !u }) is .Some(i) {
+        d.frames[i] = move f
+        return i
+    }
+    d.frames.push(move f)
+    d.frames.len() - 1
+}
+
+/// The place of a picture in the order (8.3.1).
+@overflow(wrap)
+fn Decoder.order(d: Decoder, h: Head, cycle: i32, restarts: bool) -> i32 {
+    let low = h.order.to_i32()
+    if h.unit.is_start() && restarts { return low }
+    let before = d.last & (cycle - 1)
+    let high = d.last - before
+    if low < before && before - low >= cycle / 2 { return high + cycle + low }
+    if low > before && low - before > cycle / 2 { return high - cycle + low }
+    high + low
+}
+
+fn Decoder.start(mut d: Decoder, h: Head, s: Sps, p: Pps, pts: i64) needs { std.tasks.Tasks } fails { Error } {
+    let size = s.size()
+    if d.size is .Some(old) && old != size { d.store.show_all() }
+    if (if d.size is .Some(old) { old != size } else { true }) { d.grey = .None }
+    d.size = .Some(size)
+    d.store.size = s.kept.to_u64()
+    d.store.waiting = s.waiting.to_u64()
+    d.store.patience = s.patience
+    let restarts = h.unit.is_start() && (h.unit.is_reset() || h.unit.is_cut() || d.fresh || d.ended)
+    if h.unit.is_start() { d.drops_leading = restarts }
+    let cycle = (1u32 << s.order_bits).to_i32()
+    let order = d.order(h, cycle, restarts)
+    let needed = d.store.mark(h, order, cycle, restarts)
+    let refs: [Vec<Ref>; 3] = [[], [], []]
+    for k in 0..3u64 {
+        for x in needed[k] {
+            if x.at is .Some(i) {
+                refs[k].push(Ref { at: d.store.all[i].at, id: d.store.all[i].id, order: d.store.all[i].order, long: k == 2 })
+                continue
+            }
+            // Those that didn't come share their samples, but not their id.
+            if d.grey is .None { d.grey = .Some(d.place(Frame.grey(size))) }
+            if d.grey is .Some(at) { refs[k].push(Ref { at, id: d.next_id, order: x.order, long: k == 2 }) }
+            d.next_id = d.next_id.wrapping_add(1)
+        }
+    }
+    if restarts && !d.fresh { if h.drop_others && h.unit.is_reset() { d.store.all.clear() } else { d.store.show_all() } } else { d.store.make_room() }
+    let layout = Layout.new(s, p)?
+    let id = d.next_id
+    d.next_id = d.next_id.wrapping_add(1)
+    let at = d.place(Frame { size })
+    d.pending.push(Pending { at, id, order, shown: h.shown && !(h.unit.is_leading() && d.drops_leading), sets: [s.clone()], pps: p.clone(), layout: move layout, head: h.clone(), last: h.clone(), refs: move refs, pts })
+    d.fresh = false
+    d.ended = false
+}
+
+/// All slices of the picture came.
+fn Decoder.submit(mut d: Decoder) needs { std.tasks.Tasks } {
+    let p = try { d.pending.pop()? } catch { _ => return }
+    let Pending { at, id, order, shown, sets, pps, layout, head, pts, slices, .. } = move p
+    let scales: Vec<Vec<u8>> = []
+    if sets[0].scales is .Some(all) {
+        let own = pps.scales ?? all
+        for size in 0..4u64 { for m in 0..6u64 { scales.push(own.block(size, m)) } }
+    }
+    let show = (sets[0].shown(), sets[0].vui)
+    d.frames[at].job = d.jobs.len()
+    let size = d.frames[at].size
+    d.jobs.push(Job { at, order, size, pps: move pps, sets: move sets, layout: move layout, scales: move scales, slices: move slices })
+    // Pictures of different shapes don't share workers.
+    if d.jobs.len() >= d.batch || d.jobs[0].size != size { d.run() }
+    let u = head.unit
+    if u.level == 0 && !u.is_leading() && !u.is_leading_alone() && !u.is_loose() { d.last = order }
+    d.store.add(Kept { at, id, order, waits: shown, about: About { pts, key: u.is_start(), shown: show.0, vui: show.1 ?? Vui { sar: (0, 0) } } })
+}
+
+// ---------------------------------------------------------------- workers
+
+/// Decodes the pictures that wait.
+fn Decoder.run(mut d: Decoder) needs { std.tasks.Tasks } {
+    if d.jobs.is_empty() { return }
+    let live: Vec<Vec<Slot>> = Vec.new_linear()
+    for j in d.jobs {
+        let rows: Vec<Slot> = Vec.new_linear()
+        for _ in 0..j.size.rows() { rows.push_linear(Slot.new()) }
+        live.push_linear(move rows)
+    }
+    let workers = std.num.min<u64>(d.threads, d.jobs.len())
+    while d.works.len() < workers { d.works.push(Work.new(d.jobs[0].size)) }
+    if workers == 1 { for i in 0..d.jobs.len() { d.works[0].decode(d.jobs[i], i, d.frames, live) } } else {
+        let next = std.sync.Atomic.new(0u64)
+        work(mut d.works[0..workers], d.jobs, d.frames, live, next)
+    }
+    let i: u64 = 0
+    std.Vec.drain_with(move live) { move rows =>
+        let size = d.jobs[i].size
+        let done: Vec<Row> = []
+        std.Vec.drain_with(move rows) { move s => done.push(s.open(size, done.len())) }
+        d.frames[d.jobs[i].at].rows = move done
+        i += 1
+    }
+    d.jobs.clear()
+    // The error of the first picture that has one, whoever decoded it.
+    let first: Option<(u64, Error)> = .None
+    for w in mut d.works {
+        for e in std.mem.replace(mut w.errors, []) { if (if first is .Some(f) { e.0 < f.0 } else { true }) { first = .Some(e.clone()) } }
+    }
+    if d.error is .None && first is .Some(f) { d.error = .Some(f.1.clone()) }
+}
+
+/// Each worker takes the next picture. One only waits for pictures before it, which others took already.
+fn work(mut works: [Work], jobs: [Job], frames: [Frame], live: [Vec<Slot>], next: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut works, 1) { _, mut w =>
+        while true {
+            let i = next.fetch_add(1, .AcqRel)
+            if i >= jobs.len() { break }
+            w[0].decode(jobs[i], i, frames, live)
+        }
+    }
+}
+
+fn Work.decode(mut w: Work, j: Job, number: u64, frames: [Frame], live: [Vec<Slot>]) {
+    if w.size != j.size {
+        let errors = std.mem.replace(mut w.errors, [])
+        w = Work.new(j.size)
+        w.errors = move errors
+    }
+    w.restart()
+    let near = Near.new(frames, live, j.size)
+    let first: Option<Error> = .None
+    for s in j.slices {
+        let room = Room {}
+        let wrong: Option<Error> = try {
+            w.decode_slice(mut near, j, s, mut room, live[number])?
+            .None
+        } catch {
+            container.BitError.Eof => .Some(bits_error(.Eof))
+            container.BitError.InvalidExpGolomb => .Some(bits_error(.InvalidExpGolomb))
+            container.BitError.InvalidNalLengthSize => .Some(bits_error(.InvalidNalLengthSize))
+            Error.Bits { why } => .Some(bits_error(why))
+            Error.Invalid { message } => .Some(invalid(message))
+            Error.Unsupported { what } => .Some(unsupported(what))
+            Error.Missing { what } => .Some(Error.Missing { what: what.clone() })
+        }
+        if wrong is .Some(e) && first is .None { first = .Some(e.clone()) }
+    }
+    if first is .Some(e) { w.errors.push((number, e.clone())) }
+    w.finish_all(j, live[number])
+    near.close()
+}

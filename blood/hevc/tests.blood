@@ -1,0 +1,913 @@
+namespace hevc
+
+// ---------------------------------------------------------------- films whose settings are right and whose pictures are noise
+
+struct Maker {
+    seed: u64
+    bits: [u32; 2] = [8; 2]
+    /// Powers of two, as in `Sps`.
+    least: u32 = 3
+    grid: u32 = 4
+    least_shape: u32 = 2
+    most_shape: u32 = 4
+    size: (u32, u32)
+    order_bits: u32 = 4
+    sao: bool = false
+    pcm: bool = false
+    has_long: bool = false
+    long: Vec<(u32, bool)> = []
+    old_moves: bool = false
+    around: Vec<Around> = []
+    sets: Vec<Set> = []
+    /// Of the pictures so far.
+    count: u32 = 0
+    order: i32 = 0
+    kept: Vec<i32> = []
+    leads: bool = false
+}
+
+/// What the head of a slice needs to know of the settings of a picture.
+struct Set {
+    dependent: bool
+    hides: bool
+    extra: u32
+    table: bool
+    refs: [u32; 2]
+    qp: i32
+    chroma: bool
+    weighted: bool
+    weighted_b: bool
+    exact: bool
+    tiles: bool
+    waves: bool
+    across: bool
+    says_filter: bool
+    unfiltered: bool
+    changes: bool
+    extension: bool
+    /// The places of the blocks in the order they come, and their tiles in that order.
+    places: Vec<u32>
+    tile: Vec<u32>
+}
+
+/// A number below `n`.
+fn Maker.pick(mut m: Maker, n: u64) -> u64 {
+    m.seed = m.seed ^ m.seed << 13
+    m.seed = m.seed ^ m.seed >> 7
+    m.seed = m.seed ^ m.seed << 17
+    (m.seed >> 20) % n
+}
+
+/// True `n` times of 100.
+fn Maker.is(mut m: Maker, n: u64) -> bool { m.pick(100) < n }
+
+/// The same, written as well.
+fn Maker.bit(mut m: Maker, mut w: container.BitWriter, n: u64) -> bool {
+    let v = m.is(n)
+    w.write_bit(v)
+    v
+}
+
+fn Maker.between(mut m: Maker, from: i32, to: i32) -> i32 { from + m.pick((to - from + 1).to_u64()).to_i32() }
+
+fn Maker.of(mut m: Maker, all: [u32]) -> u32 { all[m.pick(all.len())] }
+
+fn unit(kind: u32, level: u32, d: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 1, (kind << 1).to_u8(), (level + 1).to_u8()]
+    out.append_copy(container.escape_rbsp(d))
+    out
+}
+
+fn write_profile(mut w: container.BitWriter, layers: u32) {
+    for _ in 0..3 { w.write_bits(0x0160_0000, 32) }
+    for i in 0..layers { w.write_bits(i + 1 & 3, 2) }
+    if layers > 0 { w.write_bits(0, 2 * (8 - layers)) }
+    for i in 0..layers {
+        if i + 1 & 2 != 0 { for _ in 0..11 { w.write_bits(0, 8) } }
+        if i + 1 & 1 != 0 { w.write_bits(0, 8) }
+    }
+}
+
+fn write_vps() -> Vec<u8> {
+    let w = container.BitWriter.new()
+    w.write_bits(0xC01, 16)
+    w.write_bits(0xFFFF, 16)
+    write_profile(mut w, 0)
+    w.write_bits(0xA, 8)
+    w.rbsp_trailing()
+    unit(32, 0, w.finish())
+}
+
+fn Maker.scales(mut m: Maker, mut w: container.BitWriter) {
+    for size in 0..4u64 {
+        for i in 0..(if size == 3 { 2u64 } else { 6u64 }) {
+            if !m.bit(mut w, 50) {
+                w.write_ue(m.pick(i + 1).to_u32())
+                continue
+            }
+            let last: i32 = 8
+            if size > 1 {
+                last = m.between(1, 60)
+                w.write_se(last - 8)
+            }
+            for _ in 0..(if size == 0 { 16u64 } else { 64u64 }) {
+                let v = if m.is(5) { m.between(0, 255) } else { std.num.clamp<i32>(last + m.between(-2, 3), 1, 255) }
+                w.write_se((v - last + 384) % 256 - 128)
+                last = v
+            }
+        }
+    }
+}
+
+/// Writes a set of pictures by their distance, after `at` others.
+fn write_around(mut w: container.BitWriter, at: u64, a: Around) {
+    if at > 0 { w.write_bit(false) }
+    w.write_ue(a.before.len().to_u32())
+    w.write_ue(a.after.len().to_u32())
+    for l in [a.before.clone(), a.after.clone()] {
+        let last: i32 = 0
+        for (by, used) in l {
+            w.write_ue((by.abs() - last - 1).to_u32())
+            w.write_bit(used)
+            last = by.abs()
+        }
+    }
+}
+
+fn Maker.some_around(mut m: Maker) -> Around {
+    let a = Around {}
+    for side in 0..2u64 {
+        let by: i32 = 0
+        for _ in 0..(if side == 0 { m.of([0, 1, 1, 2, 3]) } else { m.of([0, 0, 1, 2]) }) {
+            by += m.between(1, 3)
+            if side == 0 { a.before.push((-by, m.is(80))) } else { a.after.push((by, m.is(80))) }
+        }
+    }
+    a
+}
+
+/// The last set, seen from another picture.
+fn Maker.far_around(mut m: Maker, mut w: container.BitWriter) -> Around {
+    let old = m.around[m.around.len() - 1].clone()
+    let far = [-3i32, -2, -1, 1, 2][m.pick(5)]
+    w.write_bit(true)
+    w.write_bit(far < 0)
+    w.write_ue((far.abs() - 1).to_u32())
+    let all = old.before.clone()
+    all.append_copy(old.after)
+    all.push((0, false))
+    let a = Around {}
+    for (by, _) in all {
+        let used = m.bit(mut w, 70)
+        let stays = if used { true } else { m.bit(mut w, 50) }
+        if !stays { continue }
+        if by + far < 0 { a.before.push((by + far, used)) } else if by + far > 0 { a.after.push((by + far, used)) }
+    }
+    a.before.sort_by { a, b => b.0.cmp(a.0) }
+    a.after.sort_by { a, b => a.0.cmp(b.0) }
+    a
+}
+
+fn Maker.vui(mut m: Maker, mut w: container.BitWriter, layers: u32) {
+    w.write_bit(true)
+    let shape = m.of([1, 2, 16, 255, 77])
+    w.write_bits(shape, 8)
+    if shape == 255 { w.write_bits(m.pick(1 << 32).to_u32(), 32) }
+    w.write_bits(0b11, 2)
+    w.write_bits(0b1101, 4)
+    m.bit(mut w, 50)
+    w.write_bit(true)
+    for _ in 0..3 { w.write_bits(m.pick(12).to_u32(), 8) }
+    for n in [2u64, 0, 4] { if n == 0 { w.write_bits(0, 3) } else if m.bit(mut w, 50) { for _ in 0..n { w.write_ue(m.pick(9).to_u32()) } } }
+    if m.bit(mut w, 60) {
+        w.write_bits(m.pick(99).to_u32(), 32)
+        w.write_bits(m.pick(99).to_u32(), 32)
+        w.write_bit(true)
+        w.write_ue(3)
+        if m.bit(mut w, 70) {
+            let both = [m.bit(mut w, 60), m.bit(mut w, 60)]
+            let parts = (both[0] || both[1]) && m.bit(mut w, 50)
+            if both[0] || both[1] { w.write_bits(0, if parts { 46 } else { 23 }) }
+            for _ in 0..layers + 1 {
+                let fixed = m.bit(mut w, 40) || m.bit(mut w, 50)
+                let (quick, count) = (false, 0u32)
+                if fixed { w.write_ue(5) } else { quick = m.bit(mut w, 50) }
+                if !quick {
+                    count = m.pick(3).to_u32()
+                    w.write_ue(count)
+                }
+                for has in both {
+                    if !has { continue }
+                    for _ in 0..count + 1 {
+                        for _ in 0..(if parts { 4u64 } else { 2u64 }) { w.write_ue(m.pick(99).to_u32()) }
+                        w.write_bit(true)
+                    }
+                }
+            }
+        }
+    }
+    if m.bit(mut w, 50) {
+        w.write_bits(5, 3)
+        for _ in 0..5 { w.write_ue(m.pick(17).to_u32()) }
+    }
+}
+
+fn Maker.new(seed: u64, size: (u32, u32)) -> (Maker, Vec<u8>) {
+    let m = Maker { seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) % 0x7FFF_FFFF_FFFF + 1, size }
+    for _ in 0..4 { m.pick(2) }
+    m.bits = [[8u32, 8], [8, 8], [8, 8], [10, 10], [12, 12], [9, 9], [8, 10], [10, 8]][m.pick(8)]
+    m.least = m.of([3, 3, 3, 4, 5])
+    m.grid = std.num.max<u32>(4, m.least)
+    m.grid += m.pick((7 - m.grid).to_u64()).to_u32()
+    m.least_shape = 2 + m.pick((m.least - 2).to_u64()).to_u32()
+    let largest = std.num.min<u32>(m.grid, 5)
+    m.most_shape = m.least_shape + m.pick((largest - m.least_shape + 1).to_u64()).to_u32()
+    let n = 1u32 << m.least
+    if size.0 == 0 { m.size = (n * (1 + m.pick((128 / n).to_u64()).to_u32()), n * (1 + m.pick((96 / n).to_u64()).to_u32())) }
+    m.order_bits = m.of([4, 5, 8, 16])
+    m.sao = m.is(70)
+    m.pcm = m.is(40)
+    m.has_long = m.is(40)
+    for _ in 0..m.of([0, 0, 1, 3]) { m.long.push((m.pick(1u64 << m.order_bits).to_u32(), m.is(70))) }
+    m.old_moves = m.is(70)
+    let w = container.BitWriter.new()
+    let layers = m.of([0, 0, 0, 1, 2, 6])
+    w.write_bits(layers << 1 | 1, 8)
+    write_profile(mut w, layers)
+    w.write_ue(0)
+    w.write_ue(1)
+    w.write_ue(m.size.0)
+    w.write_ue(m.size.1)
+    if m.bit(mut w, 30) { for _ in 0..4 { w.write_ue(m.pick(2).to_u32()) } }
+    for b in m.bits { w.write_ue(b - 8) }
+    w.write_ue(m.order_bits - 4)
+    for _ in 0..(if m.bit(mut w, 50) { layers + 1 } else { 1 }) {
+        w.write_ue(m.of([0, 1, 2, 4, 5, 6, 15]))
+        w.write_ue(m.of([0, 0, 1, 2, 4]))
+        w.write_ue(m.of([0, 0, 1, 3]))
+    }
+    w.write_ue(m.least - 3)
+    w.write_ue(m.grid - m.least)
+    w.write_ue(m.least_shape - 2)
+    w.write_ue(m.most_shape - m.least_shape)
+    for _ in 0..2 { w.write_ue(m.pick((m.grid - m.least_shape + 1).to_u64()).to_u32()) }
+    if m.bit(mut w, 40) { if m.bit(mut w, 50) { m.scales(mut w) } }
+    m.bit(mut w, 60)
+    w.write_bit(m.sao)
+    w.write_bit(m.pcm)
+    if m.pcm {
+        for b in m.bits { w.write_bits(m.pick(b.to_u64()).to_u32(), 4) }
+        let least = 3 + m.pick((largest - 2).to_u64()).to_u32()
+        w.write_ue(least - 3)
+        w.write_ue(m.pick((largest - least + 1).to_u64()).to_u32())
+        m.bit(mut w, 50)
+    }
+    let count = m.of([0, 1, 3, 6]).to_u64()
+    w.write_ue(count.to_u32())
+    for i in 0..count {
+        let a = if i > 0 && m.is(50) { m.far_around(mut w) } else {
+            let a = m.some_around()
+            write_around(mut w, i, a)
+            a
+        }
+        m.around.push(move a)
+    }
+    w.write_bit(m.has_long)
+    if m.has_long {
+        w.write_ue(m.long.len().to_u32())
+        for (order, used) in m.long {
+            w.write_bits(order, m.order_bits)
+            w.write_bit(used)
+        }
+    }
+    w.write_bit(m.old_moves)
+    m.bit(mut w, 50)
+    if m.bit(mut w, 40) { m.vui(mut w, layers) }
+    w.write_bit(false)
+    w.rbsp_trailing()
+    let out = write_vps()
+    out.append_copy(unit(33, 0, w.finish()))
+    for i in 0..1 + m.pick(3) { out.append_copy(m.set(i.to_u32())) }
+    (move m, move out)
+}
+
+/// How many blocks of the grid there are each way.
+fn Maker.blocks(m: Maker) -> (u32, u32) { ((m.size.0 + (1u32 << m.grid) - 1) >> m.grid, (m.size.1 + (1u32 << m.grid) - 1) >> m.grid) }
+
+/// Where the parts of `n` start, and `n`.
+fn Maker.cuts(mut m: Maker, n: u32, even: bool) -> Vec<u32> {
+    let parts = 1 + m.pick(std.num.min<u32>(n, 4).to_u64()).to_u32()
+    if even { return [i * n / parts for i in 0..parts + 1] }
+    let out: Vec<u32> = [0]
+    for i in 1..parts {
+        let last = out[out.len() - 1]
+        out.push(last + 1 + m.pick((n - last - (parts - i)).to_u64()).to_u32())
+    }
+    out.push(n)
+    out
+}
+
+fn Maker.set(mut m: Maker, id: u32) -> Vec<u8> {
+    let (wide, high) = m.blocks()
+    let (w, some) = (container.BitWriter.new(), [m.is(30), m.is(40), m.is(20)])
+    w.write_ue(id)
+    w.write_ue(0)
+    let (dependent, hides, extra) = (m.bit(mut w, 50), m.bit(mut w, 20), m.of([0, 0, 0, 2]))
+    w.write_bits(extra, 3)
+    m.bit(mut w, 50)
+    let table = m.bit(mut w, 40)
+    let refs = [m.of([1, 2, 3, 5]), m.of([1, 2, 3])]
+    for r in refs { w.write_ue(r - 1) }
+    let qp = m.between(-26, 25)
+    w.write_se(qp)
+    m.bit(mut w, 30)
+    m.bit(mut w, 50)
+    if m.bit(mut w, 60) { w.write_ue(m.pick((m.grid - m.least + 1).to_u64()).to_u32()) }
+    for _ in 0..2 { w.write_se(m.between(-12, 12)) }
+    let (chroma, weighted, weighted_b, exact) = (m.bit(mut w, 40), m.bit(mut w, 40), m.bit(mut w, 40), m.bit(mut w, 30))
+    let (tiles, waves) = (some[1], some[0])
+    w.write_bit(tiles)
+    w.write_bit(waves)
+    let (columns, rows): (Vec<u32>, Vec<u32>) = ([0, wide], [0, high])
+    if tiles {
+        let even = m.is(40)
+        columns = m.cuts(wide, even)
+        rows = m.cuts(high, even)
+        w.write_ue(columns.len().to_u32() - 2)
+        w.write_ue(rows.len().to_u32() - 2)
+        w.write_bit(even)
+        if !even { for l in [columns.clone(), rows.clone()] { for i in 1..l.len() - 1 { w.write_ue(l[i] - l[i - 1] - 1) } } }
+        m.bit(mut w, 50)
+    }
+    let across = m.bit(mut w, 60)
+    let (says_filter, unfiltered) = (false, false)
+    if m.bit(mut w, 60) {
+        says_filter = m.bit(mut w, 60)
+        unfiltered = m.bit(mut w, 20)
+        if !unfiltered { for _ in 0..2 { w.write_se(m.between(-6, 6)) } }
+    }
+    if m.bit(mut w, 30) { m.scales(mut w) }
+    let changes = m.bit(mut w, 40)
+    w.write_ue(m.pick((m.grid - 1).to_u64()).to_u32())
+    let extension = m.bit(mut w, 10)
+    w.write_bit(false)
+    w.rbsp_trailing()
+    let (places, tile): (Vec<u32>, Vec<u32>) = ([], [])
+    for j in 1..rows.len() { for i in 1..columns.len() { for y in rows[j - 1]..rows[j] { for x in columns[i - 1]..columns[i] {
+        places.push(y * wide + x)
+        tile.push((j * 8 + i).to_u32())
+    } } } }
+    m.sets.push(Set { dependent, hides, extra, table, refs, qp, chroma, weighted, weighted_b, exact, tiles, waves, across, says_filter, unfiltered, changes, extension, places: move places, tile: move tile })
+    unit(34, 0, w.finish())
+}
+
+/// What all slices of a picture say.
+struct Say { set: u64, kind: u32, level: u32, drops: bool, shown: bool, old: bool, refs: Vec<bool>, used: u32 }
+
+/// Writes where the picture is in the order, and which are kept.
+fn Maker.refs(mut m: Maker, mut w: container.BitWriter, order: i32) -> u32 {
+    w.write_bits(order.to_u32() & ((1u32 << m.order_bits) - 1), m.order_bits)
+    let count = m.around.len()
+    let (a, long): (Around, Vec<i32>) = (Around {}, [])
+    if count > 0 && m.is(30) {
+        let i = m.pick(count)
+        w.write_bit(true)
+        w.write_bits(i.to_u32(), bits_below(count.to_u32()))
+        a = m.around[i].clone()
+    } else {
+        w.write_bit(false)
+        let near: Vec<i32> = []
+        for k in m.kept.clone() { if k != order && m.is(80) { near.push(k) } }
+        let missing = order - m.between(1, 8)
+        if m.is(10) && !near.contains(missing) { near.push(missing) }
+        near.sort()
+        while near.len() > 6 { near.remove(0) ?? 0 }
+        if m.has_long && near.len() > 0 && m.is(50) { long.push(near.remove(m.pick(near.len())) ?? 0) }
+        for k in near { if k > order { a.after.push((k - order, m.is(85))) } else { a.before.push((k - order, m.is(85))) } }
+        a.before.reverse()
+        write_around(mut w, count, a)
+    }
+    let used: u32 = 0
+    for l in [a.before.clone(), a.after.clone()] { for k in l { if k.1 { used += 1 } } }
+    if m.has_long {
+        let given = if m.long.is_empty() { 0 } else { std.num.min<u64>(m.pick(3), m.long.len()) }
+        if !m.long.is_empty() { w.write_ue(given.to_u32()) }
+        w.write_ue(long.len().to_u32())
+        for _ in 0..given {
+            let i = m.pick(m.long.len())
+            w.write_bits(i.to_u32(), bits_below(m.long.len().to_u32()))
+            w.write_bit(false)
+            if m.long[i].1 { used += 1 }
+        }
+        for k in long {
+            let cycle = 1i32 << m.order_bits.to_i32()
+            w.write_bits(k.to_u32() & (cycle - 1).to_u32(), m.order_bits)
+            w.write_bit(true)
+            used += 1
+            let back = (order >> m.order_bits.to_i32()) - (k >> m.order_bits.to_i32())
+            let far = back > 0 && m.is(70)
+            w.write_bit(far)
+            if far { w.write_ue(back.to_u32()) }
+        }
+    }
+    let kept: Vec<i32> = []
+    for l in [a.before.clone(), a.after.clone()] { for k in l { kept.push(order + k.0) } }
+    kept.append_copy(long)
+    m.kept = move kept
+    used
+}
+
+/// A slice that starts with block `turn` in the order they come. With `simple`, all up to that one are as their
+/// neighbours. Then it ends, or goes on with noise if another tile or line starts there.
+fn Maker.slice(mut m: Maker, say: Say, kind: Kind, turn: u64, dependent: bool, simple: Option<u64>) -> Vec<u8> {
+    let (w, s) = (container.BitWriter.new(), m.sets[say.set].clone())
+    let two = kind == .B
+    w.write_bit(turn == 0)
+    if say.kind >= 16 { w.write_bit(say.drops) }
+    w.write_ue(say.set.to_u32())
+    if turn > 0 {
+        if s.dependent { w.write_bit(dependent) }
+        w.write_bits(s.places[turn], bits_below(s.places.len().to_u32()))
+    }
+    let (qp, sao, candidates, other) = (26 + s.qp, [false, false], 5u32, false)
+    if !dependent {
+        w.write_bits(0, s.extra)
+        w.write_ue(match kind { .B => 0, .P => 1, .I => 2 })
+        if s.hides { w.write_bit(say.shown) }
+        let whole = say.kind is 19 | 20
+        if !whole {
+            for b in say.refs { w.write_bit(b) }
+            if m.old_moves { w.write_bit(say.old) }
+        }
+        if m.sao { sao = [m.bit(mut w, 80), m.bit(mut w, 80)] }
+        if kind != .I {
+            let refs = s.refs
+            if m.bit(mut w, 40) {
+                refs = [m.of([1, 2, 3, 4, 5]), m.of([1, 2, 3, 4])]
+                w.write_ue(refs[0] - 1)
+                if two { w.write_ue(refs[1] - 1) }
+            }
+            let lists: u64 = if two { 2 } else { 1 }
+            if s.changes && say.used > 1 { for l in 0..lists { if m.bit(mut w, 50) { for _ in 0..refs[l] { w.write_bits(m.pick(say.used.to_u64()).to_u32(), bits_below(say.used)) } } } }
+            if two { m.bit(mut w, 30) }
+            if s.table { other = m.bit(mut w, 50) }
+            if m.old_moves && say.old && !whole {
+                let l: u64 = if two { if m.bit(mut w, 50) { 0 } else { 1 } } else { 0 }
+                if refs[l] > 1 { w.write_ue(m.pick(refs[l].to_u64()).to_u32()) }
+            }
+            if if two { s.weighted_b } else { s.weighted } { m.weights(mut w, refs, lists) }
+            candidates = 1 + m.pick(5).to_u32()
+            w.write_ue(5 - candidates)
+        }
+        qp = if m.is(40) { m.between(-6 * (m.bits[0].to_i32() - 8), 51) } else { m.between(20, 44) }
+        w.write_se(qp - 26 - s.qp)
+        if s.chroma { for _ in 0..2 { w.write_se(m.between(-12, 12)) } }
+        let unfiltered = s.unfiltered
+        if s.says_filter && m.bit(mut w, 60) {
+            unfiltered = m.bit(mut w, 20)
+            if !unfiltered { for _ in 0..2 { w.write_se(m.between(-6, 6)) } }
+        }
+        if s.across && (sao[0] || sao[1] || !unfiltered) { m.bit(mut w, 50) }
+    }
+    if s.tiles || s.waves {
+        let n = m.of([0, 0, 1])
+        w.write_ue(n)
+        if n > 0 {
+            w.write_ue(7)
+            w.write_bits(0, 8)
+        }
+    }
+    if s.extension {
+        w.write_ue(2)
+        w.write_bits(0, 16)
+    }
+    w.rbsp_trailing()
+    let noise = true
+    if simple is .Some(stop) {
+        let own: u64 = if two == other { 1 } else { 2 }
+        let e = Coder { states: start_states(qp, own) }
+        let (wide, _) = m.blocks()
+        for i in turn..stop {
+            let at = s.places[i]
+            let start = i > turn && (s.tile[i] != s.tile[i - 1] || (s.waves && (at % wide == 0 || s.tile[i] != s.tile[i - 1])))
+            if start { e.states = start_states(qp, own) }
+            m.plain_block(mut e, s, sao, candidates, turn, i)
+            let next = i + 1 < s.places.len() && (s.tile[i + 1] != s.tile[i] || (s.waves && s.places[i + 1] % wide == 0))
+            if i + 1 < stop || (next && m.is(70)) {
+                e.ends(false)
+                if next { e.ends(true) }
+            } else {
+                e.ends(true)
+                noise = false
+            }
+        }
+        w.write_bytes(e.w.finish())
+    }
+    if noise {
+        let few = m.is(30)
+        for _ in 0..[30u64, 200, 900][m.pick(3)] { w.write_bits(m.pick(256).to_u32() & (if few && m.is(50) { 15 } else { 255 }), 8) }
+    }
+    unit(say.kind, say.level, w.finish())
+}
+
+fn Maker.weights(mut m: Maker, mut w: container.BitWriter, refs: [u32; 2], lists: u64) {
+    let shifts = [m.between(0, 7), m.between(0, 7)]
+    w.write_ue(shifts[0].to_u32())
+    w.write_se(shifts[1] - shifts[0])
+    for l in 0..lists {
+        let has: [[bool; 5]; 2] = [[false; 5]; 2]
+        for c in 0..2u64 { for i in 0..refs[l].to_u64() { has[c][i] = m.bit(mut w, 60) } }
+        for i in 0..refs[l].to_u64() {
+            for c in 0..2u64 {
+                if !has[c][i] { continue }
+                for _ in 0..1 + c {
+                    w.write_se(if m.is(20) { m.between(-128, 127) } else { m.between(-3, 3) })
+                    w.write_se(if m.is(20) { m.between(-128, 127) } else { m.between(-6, 6) })
+                }
+            }
+        }
+    }
+}
+
+/// Writes bits by how likely they are (9.3.5).
+struct Coder { w: container.BitWriter = container.BitWriter.new(), low: u32 = 0, range: u32 = 510, held: u32 = 0, first: bool = true, states: [u8; 256] }
+
+fn Coder.put(mut e: Coder, b: bool) {
+    if e.first { e.first = false } else { e.w.write_bit(b) }
+    for _ in 0..e.held { e.w.write_bit(!b) }
+    e.held = 0
+}
+
+fn Coder.scale(mut e: Coder) {
+    while e.range < 256 {
+        if e.low < 256 { e.put(false) } else if e.low >= 512 {
+            e.low -= 512
+            e.put(true)
+        } else {
+            e.low -= 256
+            e.held += 1
+        }
+        e.range = e.range << 1
+        e.low = e.low << 1
+    }
+}
+
+fn Coder.bit(mut e: Coder, at: u64, v: bool) {
+    let state = e.states[at].to_u64()
+    let less = LESS_RANGE[(state >> 1) * 4 + (e.range >> 6 & 3).to_u64()].to_u32()
+    let odd = v != (state & 1 == 1)
+    e.range -= less
+    if odd {
+        e.low += e.range
+        e.range = less
+    }
+    e.states[at] = NEXT[state * 2 + (if odd { 1 } else { 0 })]
+    e.scale()
+}
+
+fn Coder.even(mut e: Coder, v: bool) {
+    e.low = e.low << 1
+    if v { e.low += e.range }
+    if e.low >= 1024 {
+        e.low -= 1024
+        e.put(true)
+    } else if e.low < 512 { e.put(false) } else {
+        e.low -= 512
+        e.held += 1
+    }
+}
+
+/// After the end, it starts over at the next byte.
+fn Coder.ends(mut e: Coder, v: bool) {
+    e.range -= 2
+    if !v {
+        e.scale()
+        return
+    }
+    e.low += e.range
+    e.range = 2
+    e.scale()
+    e.put(e.low >> 9 & 1 == 1)
+    e.w.write_bit(e.low >> 8 & 1 == 1)
+    e.w.write_bit(true)
+    e.w.align_zero()
+    e.low = 0
+    e.range = 510
+    e.first = true
+}
+
+/// A block of the grid without numbers of its own, for slices predicted from other pictures. `first` is where the slice started.
+fn Maker.plain_block(m: Maker, mut e: Coder, s: Set, sao: [bool; 2], candidates: u32, first: u64, turn: u64) {
+    let (wide, _) = m.blocks()
+    let at = s.places[turn]
+    // Whether the blocks on the left and above are in the same slice and tile.
+    let near: [bool; 2] = [false; 2]
+    for i in first..turn { if s.tile[i] == s.tile[turn] { for k in 0..2u64 { if at % wide >= (if k == 0 { 1 } else { 0 }) && s.places[i] + (if k == 0 { 1 } else { wide }) == at { near[k] = true } } } }
+    if sao[0] || sao[1] {
+        for k in near { if k { e.bit(SAO_SAME, false) } }
+        for k in sao { if k { e.bit(SAO_KIND, false) } }
+    }
+    m.plain_part(mut e, s, candidates, near, at % wide << m.grid, at / wide << m.grid, m.grid)
+}
+
+fn Maker.plain_part(m: Maker, mut e: Coder, s: Set, candidates: u32, near: [bool; 2], x: u32, y: u32, size: u32) {
+    if x >= m.size.0 || y >= m.size.1 { return }
+    let side = 1u32 << size
+    if x + side > m.size.0 || y + side > m.size.1 {
+        for i in 0..4u32 { m.plain_part(mut e, s, candidates, near, x + i % 2 * (side / 2), y + i / 2 * (side / 2), size - 1) }
+        return
+    }
+    let mask = (1u32 << m.grid) - 1
+    let has = [x & mask != 0 || near[0], y & mask != 0 || near[1]]
+    // Those that are cut more often because of the edge of the picture are never on the left or above.
+    if size > m.least { e.bit(CUT_BLOCK, false) }
+    if s.exact { e.bit(EXACT, false) }
+    e.bit(SKIPPED + (if has[0] { 1 } else { 0 }) + (if has[1] { 1 } else { 0 }), true)
+    if candidates > 1 { e.bit(MERGED_WITH, false) }
+}
+
+fn Maker.picture(mut m: Maker) -> Vec<u8> {
+    let (kind, level): (u32, u32) = if m.count == 0 || m.is(8) { (m.of([19, 20, 21, 16, 17, 18]), 0) } else if m.leads && m.is(50) { (m.of([6, 7, 8, 9]), 0) } else { (m.of([1, 1, 1, 0, 2, 3, 4, 5]), m.of([0, 0, 0, 1])) }
+    let leads = kind >= 6 && kind <= 9
+    let order: i32 = 0
+    if kind is 19 | 20 { m.kept.clear() } else {
+        order = std.num.max<i32>(0, m.order + (if leads { m.between(-3, -1) } else { [1i32, 1, 2, 4, -1, -2, 3][m.pick(7)] }))
+        while m.kept.contains(order) { order += 1 }
+    }
+    let say = Say { set: m.pick(m.sets.len()), kind, level, drops: m.is(30), shown: m.is(80), old: m.is(80), refs: [], used: 0 }
+    if !(kind is 19 | 20) {
+        let w = container.BitWriter.new()
+        say.used = m.refs(mut w, order)
+        let count = w.bit_len()
+        let d = w.finish()
+        for i in 0..count { say.refs.push(d[i / 8] >> (7 - i % 8).to_u8() & 1 == 1) }
+    }
+    m.leads = kind >= 16
+    if !leads { m.order = order }
+    m.kept.push(order)
+    let kinds = if kind >= 16 || say.used == 0 { 0 } else { 1 + m.pick(4) }
+    let s = m.sets[say.set].clone()
+    let (out, turn): (Vec<u8>, u64) = ([], 0)
+    let (wide, _) = m.blocks()
+    let last = Kind.I
+    while turn < s.places.len() {
+        let starts = [i for i in turn + 1..s.places.len() if s.tile[i] != s.tile[i - 1] || (s.waves && s.places[i] % wide == 0)]
+        let dependent = turn > 0 && s.dependent && m.is(60)
+        let own = match kinds { 1 => Kind.P, 2 => Kind.B, 3 => [Kind.P, Kind.B, Kind.I][m.pick(3)], _ => Kind.I }
+        if !dependent { last = own }
+        let to = if !starts.is_empty() && m.is(60) { starts[m.pick(starts.len())] } else { turn + 1 + m.pick(s.places.len()) }
+        let simple = !dependent && last != .I && m.is(30)
+        out.append_copy(m.slice(say, last, turn, dependent, if simple { .Some(std.num.min<u64>(to, s.places.len())) } else { .None }))
+        turn = to
+    }
+    if m.is(5) { out.append_copy(unit(m.of([36, 37, 39]), 0, [0x80])) }
+    m.count += 1
+    out
+}
+
+/// A film, picture by picture. Some change their settings on the way, and half of those their size.
+fn film(seed: u64) -> Vec<Vec<u8>> {
+    let (m, sets) = Maker.new(seed, (0, 0))
+    let (all, now): (Vec<(Maker, Vec<u8>)>, u64) = ([], 0)
+    let size = m.size
+    let more = m.is(30)
+    all.push((move m, move sets))
+    if more { all.push(Maker.new(seed + 1_000_000, if seed % 2 == 0 && size.0 % 32 == 0 && size.1 % 32 == 0 { size } else { (0, 0) })) }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..12u64 {
+        let u: Vec<u8> = []
+        if i == 0 || (more && all[0].0.is(30)) {
+            now = i % all.len()
+            u = all[now].1.clone()
+        }
+        u.append_copy(all[now].0.picture())
+        out.push(move u)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- what comes out
+
+fn hash(p: Plane) -> u32 {
+    let s: u32 = 7
+    match p {
+        .Small { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+        .Large { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+    }
+    s
+}
+
+fn digit(x: bool) -> str { if x { "1" } else { "0" } }
+
+/// As `crates/hevc/examples/hevc.rs` prints it.
+fn Picture.line(p: Picture) -> str {
+    let v = p.vui
+    let head = "${p.width} ${p.height} ${p.bits} ${p.pts} ${p.order} ${digit(p.key)} ${digit(v.full_range)} ${v.primaries} ${v.transfer} ${v.matrix} ${v.sar.0} ${v.sar.1}"
+    "$head ${hash(p.y)} ${hash(p.u)} ${hash(p.v)}\n"
+}
+
+/// All that a decoder says of a film, line by line: its pictures, and what went wrong.
+fn lines(all: Vec<Vec<u8>>, threads: u64) -> (Vec<str>, Vec<str>) needs { std.tasks.Tasks } {
+    let d = Decoder.new(threads)
+    let (out, wrong): (Vec<str>, Vec<str>) = ([], [])
+    let n: i64 = 0
+    for u in all {
+        n += 1000
+        match try d.decode(u, n) {
+            .Ok(x) => for p in x { out.push(p.line()) }
+            .Err(e) => wrong.push("${e.message()}\n")
+        }
+    }
+    let last = d.flush()
+    if d.take_error() is .Some(e) { wrong.push("${e.message()}\n") }
+    for p in last { out.push(p.line()) }
+    (move out, move wrong)
+}
+
+fn text(all: (Vec<str>, Vec<str>)) -> u32 {
+    let s: u32 = 7
+    for l in [all.0.clone(), all.1.clone()] { for x in l { for b in std.bytes.of_str(x) { s = s.wrapping_mul(31).wrapping_add(b.to_u32()) } } }
+    s
+}
+
+/// The films with noise in the tests. The last ones were chosen from 3,000 for what only they have.
+const SEEDS: [u64; 50] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 75, 164, 171, 240, 268, 519, 1658, 2012, 2299, 2586
+]
+
+/// What Rust makes of each, as the hash of its lines: first the pictures, then what went wrong.
+const KNOWN: [u32; 50] = [
+    48608759, 1757518939, 744912852, 3592107308, 1054794209, 766917370, 4136729052, 786481048, 1772635506, 1387119047,
+    526380279, 3211606179, 1148869132, 1712180415, 3086600425, 4018143525, 4036079725, 4223717631, 1607151103,
+    515857124, 288157173, 3726716526, 492986380, 3770457052, 758795889, 4171946888, 3312361427, 143680618, 2715066595,
+    2627710538, 2681186304, 2392657514, 2603300564, 2032497887, 3150922958, 777445861, 2503500024, 4250501081,
+    353242830, 2743561647, 410823882, 3716916119, 1325231506, 2792330639, 2482226319, 2310469994, 568325105, 1122576345,
+    272734541, 2727545268
+]
+
+test "films with noise are as in Rust" {
+    provide { std.tasks.PoolTasks } {
+        let wrong: Vec<u64> = []
+        for i in 0..SEEDS.len() { if text(lines(film(SEEDS[i]), 1)) != KNOWN[i] { wrong.push(SEEDS[i]) } }
+        assert wrong.is_empty()
+    }
+}
+
+test "several threads make the same pictures" {
+    provide { std.tasks.PoolTasks } {
+        for i in 0..8u64 {
+            let one = lines(film(i), 1).0
+            for threads in [2u64, 3, 8] { assert lines(film(i), threads).0 == one }
+        }
+    }
+}
+
+/// A film as MP4 has it: the settings apart, and the length of each NAL unit before it.
+fn as_mp4(all: Vec<Vec<u8>>, size: u64) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let c: Vec<u8> = [1]
+    for _ in 0..20 { c.push(0) }
+    c.append_copy([(size - 1).to_u8(), 0])
+    let out: Vec<Vec<u8>> = []
+    for i in 0..all.len() {
+        let now: Vec<u8> = []
+        for s in container.annexb_nals(all[i]) {
+            let d = all[i][s.from..s.to]
+            if i == 0 && d[0] >> 1 is 32 | 33 | 34 {
+                c.append_copy([d[0] >> 1, 0, 1, (d.len() >> 8).to_u8(), (d.len() & 255).to_u8()])
+                c.append_copy(d.to_vec())
+                c[22] = c[22] + 1
+                continue
+            }
+            for k in 0..size { now.push((d.len() >> (8 * (size - 1 - k)).to_u32() & 255).to_u8()) }
+            now.append_copy(d.to_vec())
+        }
+        out.push(move now)
+    }
+    (move c, move out)
+}
+
+test "a film from MP4 is the same" {
+    provide { std.tasks.PoolTasks } {
+        for size in [2u64, 4] {
+            let (c, units) = as_mp4(film(3), size)
+            let d = Decoder.new(1)
+            d.configure(c)?
+            let out: Vec<str> = []
+            for i in 0..units.len() { for p in (try { d.decode(units[i], (i + 1).to_i64() * 1000)? } catch { _ => [] }) { out.push(p.line()) } }
+            for p in d.flush() { out.push(p.line()) }
+            assert !out.is_empty() && out == lines(film(3), 1).0
+            // Every shorter one is wrong.
+            for n in 0..c.len() {
+                let d = Decoder.new(1)
+                assert (try d.configure(c[0..n])) is .Err(_)
+            }
+            c[0] = 2
+            let other = Decoder.new(1)
+            match try other.configure(c) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message() == "invalid bitstream: unsupported hvcC version 2"
+            }
+        }
+    }
+}
+
+/// Settings of a sequence, where `change` replaces some of them.
+fn settings(change: [(u64, u32)]) -> Vec<u8> {
+    // Layers, id, colours, size, cut or not with its four sides, bits, bits of the order, kept, waiting, late, the sizes of
+    // blocks and of transforms, how often they are cut, scales, uneven, additions, PCM, sets, long, old moves, strong.
+    let v: [u32; 28] = [0, 0, 1, 64, 64, 1, 1, 2, 3, 4, 0, 0, 4, 4, 0, 0, 0, 3, 0, 3, 1, 1, 0, 0, 0, 0, 0, 0]
+    for (i, x) in change { v[i] = x }
+    let w = container.BitWriter.new()
+    w.write_bits(v[0] << 1 | 1, 8)
+    write_profile(mut w, v[0])
+    for i in 1..22u64 {
+        if i == 5 { w.write_bit(v[i] == 1) } else if v[5] == 1 || i < 6 || i > 9 { w.write_ue(v[i]) }
+        if i == 12 { w.write_bit(false) }
+    }
+    for i in 22..26u64 { w.write_bit(v[i] == 1) }
+    w.write_ue(v[26])
+    w.write_bits(v[27], 5)
+    w.rbsp_trailing()
+    w.finish()
+}
+
+test "settings that can't be, and those that aren't decoded" {
+    let s = Sps.read(settings([]))?
+    s.check()?
+    assert s.shown() == (2, 6, 58, 50)
+    // With as many colours as brightness, the sides count once.
+    assert Sps.read(settings([(2, 0), (6, 20), (7, 20)]))?.shown() == (20, 3, 24, 57)
+    for (at, value, message) in [
+        (0u64, 7u32, "sps_max_sub_layers_minus1 out of range"), (1, 16, "sps_seq_parameter_set_id out of range"), (2, 4, "chroma_format_idc out of range")
+        (3, 0, "picture size 0x64 out of range"), (4, 16896, "picture size 64x16896 out of range"), (3, 60, "picture size not a multiple of MinCbSizeY")
+        (7, 31, "conformance window exceeds picture size"), (9, 29, "conformance window exceeds picture size"), (10, 9, "bit depth out of range")
+        (11, 9, "bit depth out of range"), (12, 13, "log2_max_pic_order_cnt_lsb_minus4 out of range"), (13, 16, "sps_max_dec_pic_buffering out of range")
+        (14, 17, "sps_max_dec_pic_buffering out of range"), (17, 0, "CTB size out of range"), (17, 4, "CTB size out of range")
+        (18, 1, "transform block sizes out of range"), (19, 4, "transform block sizes out of range"), (20, 5, "transform hierarchy depth out of range")
+        (21, 5, "transform hierarchy depth out of range"), (26, 65, "num_short_term_ref_pic_sets out of range")
+    ] {
+        match try Sps.read(settings([(at, value)])) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "invalid bitstream: $message"
+        }
+    }
+    for (at, value, what) in [(2u64, 0u32, "chroma_format_idc 0 (only 4:2:0)"), (2, 2, "chroma_format_idc 2 (only 4:2:0)"), (10, 5, "bit depth 13/8"), (11, 6, "bit depth 8/14")] {
+        match try Sps.read(settings([(at, value)]))?.check() {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message() == "unsupported: $what"
+        }
+    }
+    match try Sps.read(settings([(3, 16384), (4, 8192)])) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message() == "invalid bitstream: picture size 16384x8192 exceeds the decoded-frame budget"
+    }
+}
+
+test "what isn't there or isn't decoded" {
+    provide { std.tasks.PoolTasks } {
+        let sets = unit(33, 0, settings([]))
+        for (d, message) in [
+            ([0u8, 0, 1, 0x26, 1, 0xAF], "missing parameter set: PPS 0"), ([0, 0, 1, 0x80, 1, 0], "invalid bitstream: forbidden_zero_bit set")
+            ([0, 0, 1, 0x26, 0, 0xAF], "invalid bitstream: nuh_temporal_id_plus1 is 0"), ([0, 0, 1, 0x42, 1, 1], "bitstream error: unexpected end of bitstream")
+            ([0, 0, 1, 0x40, 1, 1], "bitstream error: unexpected end of bitstream")
+        ] {
+            let d1 = Decoder.new(1)
+            match try d1.decode(d, 0) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message() == message
+            }
+        }
+        // Nothing, units that say nothing about pictures, and those of another layer.
+        let d = Decoder.new(2)
+        assert d.decode([], 0)?.is_empty()
+        assert d.decode([0, 0, 1, 0x46, 1, 0x50, 0, 0, 1, 0x4E, 1, 1, 0, 0, 1, 0x48, 1, 0, 0, 1, 0x26, 9, 0xAF], 0)?.is_empty()
+        assert d.decode(sets, 0)?.is_empty()
+        assert d.flush().is_empty() && d.take_error() is .None
+    }
+}
+
+test "random input never ends the program" {
+    provide { std.tasks.PoolTasks } {
+        let m = Maker { seed: 4242, size: (0, 0) }
+        for round in 0..60u64 {
+            let d = Decoder.new(1 + round % 2)
+            for u in film(100 + round) {
+                let u = u.clone()
+                for _ in 0..m.pick(4) {
+                    let at = m.pick(std.num.min<u64>(u.len(), [12u64, 60, 5000][m.pick(3)]))
+                    u[at] = u[at] ^ (1u8 << m.pick(8).to_u8())
+                }
+                if m.is(10) { u.truncate(m.pick(u.len())) }
+                try { d.decode(u, 0)? } catch { _ => [] }
+            }
+            d.flush()
+        }
+    }
+}
+
+test "where a slice can't start" {
+    // The first 9 bits are 509, then 510 (9.3.2.5).
+    assert (try Cabac.new([0xFE, 0x80, 0, 0], 0, 26, 0)) is .Ok(_)
+    assert (try Cabac.new([0xFF, 0, 0, 0], 0, 26, 0)) is .Err(_)
+}

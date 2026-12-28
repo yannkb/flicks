@@ -1,0 +1,143 @@
+/// Predicts a block from the samples around it in the same picture (ITU-T H.265, 8.4.4.2).
+///
+/// Ported from `crates/hevc/src/intra.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// The samples around a block of `n` x `n`: first the corner, then `2 * n` of them down and to the right. 7 more can be
+/// read.
+struct Edge { left: [i32; 136] = [0; 136], top: [i32; 136] = [0; 136] }
+
+/// Puts others where samples are missing (8.4.4.2.2). The corner counts as one on the left.
+fn Edge.fill(mut a: Edge, has_left: [bool; 129], has_top: [bool; 129], n: u64, bits: u32) {
+    let all = 2 * n
+    // The first there is, from the lowest on the left to the last on the top.
+    let first: Option<i32> = .None
+    for k in 0..all + 1 { if has_left[all - k] { first = .Some(a.left[all - k]); break } }
+    if first is .None { for k in 1..all + 1 { if has_top[k] { first = .Some(a.top[k]); break } } }
+    let last = first ?? (1u32 << (bits - 1)).to_i32()
+    for k in 0..all + 1 { if has_left[all - k] { last = a.left[all - k] } else { a.left[all - k] = last } }
+    a.top[0] = last
+    for k in 1..all + 1 { if has_top[k] { last = a.top[k] } else { a.top[k] = last } }
+}
+
+/// Makes the samples around a block of the brightness smoother (8.4.4.2.3).
+fn Edge.smooth(mut a: Edge, way: u64, n: u64, strong: bool, bits: u32) {
+    if way == 1 || n == 4 { return }
+    let slant = std.num.min<i32>((way.to_i32() - 26).abs(), (way.to_i32() - 10).abs())
+    if slant <= (match n { 8 => 7, 16 => 1, _ => 0 }) { return }
+    let all = 2 * n
+    let corner = a.left[0]
+    if strong && n == 32 {
+        let (low, right, flat) = (a.left[64], a.top[64], (1u32 << (bits - 5)).to_i32())
+        if (corner + right - 2 * a.top[32]).abs() < flat && (corner + low - 2 * a.left[32]).abs() < flat {
+            for i in 1..64u64 {
+                let k = i.to_i32()
+                a.left[i] = ((64 - k) * corner + k * low + 32) >> 6
+                a.top[i] = ((64 - k) * corner + k * right + 32) >> 6
+            }
+            return
+        }
+    }
+    let middle = (a.left[1] + 2 * corner + a.top[1] + 2) >> 2
+    let (left, top) = (corner, corner)
+    for i in 1..all {
+        let (l, t) = (a.left[i], a.top[i])
+        a.left[i] = (left + 2 * l + a.left[i + 1] + 2) >> 2
+        a.top[i] = (top + 2 * t + a.top[i + 1] + 2) >> 2
+        left = l
+        top = t
+    }
+    a.left[0] = middle
+    a.top[0] = middle
+}
+
+/// Writes 4, 8, 16 or 32 lines of a prediction, whose own lines have 32.
+fn put_block(v: [i32], mut out: [i16], to: u64, step: u64, n: u64) {
+    for y in 0..n {
+        let x: u64 = 0
+        while x < n {
+            let one = std.simd.i32x8.load_slice(v, y * 32 + x)
+            put(narrow(one, if n > 8 { std.simd.i32x8.load_slice(v, y * 32 + x + 8) } else { one }), mut out, to + y * step + x, n - x)
+            x += 16
+        }
+    }
+}
+
+/// Predicts a block in the way `way`: 0 a plane, 1 the mean, from 2 on a direction. `smooths` for the brightness, where the
+/// first line and column can be nearer to the samples beside them.
+@overflow(wrap)
+fn Edge.predict(a: Edge, way: u64, n: u64, smooths: bool, bits: u32, mut out: [i16], to: u64, step: u64) {
+    let size = n.to_i32()
+    let shift = 32 - n.to_u32().leading_zeros()
+    let v: [i32; 1024] = [0; 1024]
+    let smooths = smooths && n < 32
+    if way == 0 {
+        let (right, low) = (a.top[n + 1], a.left[n + 1])
+        let steps = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+        for y in 0..n {
+            let k = y.to_i32()
+            let (left, up) = (std.simd.i32x8.splat(a.left[1 + y]), std.simd.i32x8.splat(size - 1 - k))
+            let rest = std.simd.i32x8.splat((k + 1) * low + size + right + (size - 1) * a.left[1 + y])
+            let x: u64 = 0
+            while x < n {
+                let i = std.simd.i32x8.splat(x.to_i32()) + steps
+                let sum = i * (std.simd.i32x8.splat(right) - left) + up * std.simd.i32x8.load_slice(a.top, 1 + x) + rest
+                std.simd.i32x8.store_slice(sum >> std.simd.i32x8.splat(shift.to_i32()), mut v, y * 32 + x)
+                x = x + 8
+            }
+        }
+        put_block(v, mut out, to, step, n)
+        return
+    }
+    if way == 1 {
+        let sum = size
+        for i in 1..n + 1 { sum = sum + a.left[i] + a.top[i] }
+        let mean = sum >> shift.to_i32()
+        std.slice.fill(mut v, mean)
+        put_block(v, mut out, to, step, n)
+        if !smooths { return }
+        out[to] = ((a.left[1] + 2 * mean + a.top[1] + 2) >> 2).to_i16()
+        for i in 1..n {
+            out[to + i] = ((a.top[1 + i] + 3 * mean + 2) >> 2).to_i16()
+            out[to + i * step] = ((a.left[1 + i] + 3 * mean + 2) >> 2).to_i16()
+        }
+        return
+    }
+    let slope = SLOPE[way]
+    let down = way >= 18
+    // The samples the direction starts from, from `n` on, and before them some of the other side.
+    let line: [i32; 144] = [0; 144]
+    for i in 0..(if slope < 0 { n + 1 } else { 2 * n + 1 }) { line[n + i] = if down { a.top[i] } else { a.left[i] } }
+    let far = size * slope >> 5
+    if slope < 0 && far < -1 {
+        let back = SLOPE_BACK[way - 11]
+        for i in far..0 {
+            let k = ((i * back + 128) >> 8).to_u64()
+            line[(size + i).to_u64()] = if down { a.left[k] } else { a.top[k] }
+        }
+    }
+    let round = std.simd.i32x8.splat(16)
+    let five = std.simd.i32x8.splat(5)
+    for j in 0..n {
+        let at = (j.to_i32() + 1) * slope
+        let from = (size + (at >> 5) + 1).to_u64()
+        let part = at & 31
+        let (one, two) = (std.simd.i32x8.splat(32 - part), std.simd.i32x8.splat(part))
+        let x: u64 = 0
+        while x < n {
+            let p = std.simd.i32x8.load_slice(line, from + x)
+            std.simd.i32x8.store_slice(if part == 0 { p } else { (p * one + std.simd.i32x8.load_slice(line, from + x + 1) * two + round) >> five }, mut v, j * 32 + x)
+            x = x + 8
+        }
+    }
+    if !down {
+        let t: [i32; 1024] = [0; 1024]
+        for y in 0..n { for x in 0..n { t[x * 32 + y] = v[y * 32 + x] } }
+        v = t
+    }
+    put_block(v, mut out, to, step, n)
+    if !smooths { return }
+    let most = (1u32 << bits).to_i32() - 1
+    if way == 26 { for i in 0..n { out[to + i * step] = std.num.clamp<i32>(a.top[1] + ((a.left[1 + i] - a.left[0]) >> 1), 0, most).to_i16() } }
+    if way == 10 { for i in 0..n { out[to + i] = std.num.clamp<i32>(a.left[1] + ((a.top[1 + i] - a.top[0]) >> 1), 0, most).to_i16() } }
+}

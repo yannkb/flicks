@@ -1,0 +1,375 @@
+/// Smooths the edges of blocks, adds what is stored for the samples, and gives away the rows that are done (ITU-T H.265,
+/// 8.7.2 and 8.7.3).
+///
+/// Row `r` is smoothed once the one after it is decoded, which needs its samples before that. Its samples get their
+/// addition once the row after it is smoothed.
+///
+/// Ported from `crates/hevc/src/filter.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+/// Counts a block of the grid, and gives away what is done.
+fn Work.finish(mut w: Work, at: u64, j: Job, slots: [Slot]) {
+    w.done[at / w.wide] += 1
+    if w.done[at / w.wide] < w.wide { return }
+    while w.decoded < w.high && w.done[w.decoded] >= w.wide { w.decoded += 1 }
+    w.give(j, slots)
+}
+
+/// The picture is over: what wasn't decoded stays as it is.
+fn Work.finish_all(mut w: Work, j: Job, slots: [Slot]) {
+    w.decoded = w.high
+    w.give(j, slots)
+}
+
+priv fn Work.give(mut w: Work, j: Job, slots: [Slot]) {
+    while w.smoothed < w.high && w.decoded >= std.num.min<u64>(w.smoothed + 2, w.high) {
+        if w.smooths {
+            w.smooth(j, w.smoothed, false)
+            w.smooth(j, w.smoothed, true)
+        }
+        w.smoothed += 1
+    }
+    while w.given < w.high && w.smoothed >= std.num.min<u64>(w.given + 2, w.high) {
+        slots[w.given].put(w.row(j, w.given))
+        w.given += 1
+    }
+}
+
+// ---------------------------------------------------------------- edges
+
+/// Whether the edge before block `q`, in block `qc` of the grid, is smoothed: not between slices or tiles that say so.
+@inline
+priv fn Work.smooths_edge(w: Work, j: Job, pc: u64, qc: u64) -> bool {
+    if w.slice_of[qc] == NOBODY || w.slice_of[pc] == NOBODY { return false }
+    let t = w.slice_of[qc].to_u64()
+    if w.slices[t].unfiltered { return false }
+    if pc == qc { return true }
+    if w.start_of[pc] != w.start_of[qc] && !w.slices[t].across { return false }
+    (if j.pps.tiles is .Some(t) { t.across } else { true }) || j.layout.tiles[pc] == j.layout.tiles[qc]
+}
+
+@inline
+@overflow(wrap)
+fn Move.is_far(a: Move, b: Move) -> bool { (a.x.to_i32() - b.x.to_i32()).abs() >= 4 || (a.y.to_i32() - b.y.to_i32()).abs() >= 4 }
+
+/// The picture that list `l` of a motion is from. Without one it is another than any.
+priv fn Work.source(w: Work, slice: u32, m: Motion, l: u64) -> u32 {
+    if m.ref[l] < 0 { return NOBODY - 1 }
+    let i = m.ref[l].to_u64()
+    let t = slice.to_u64()
+    if i < w.slices[t].refs[l].len() { w.slices[t].refs[l][i].id } else { NOBODY - 1 }
+}
+
+/// Whether two motions differ enough for an edge between them (8.7.2.4).
+priv fn Work.differs(w: Work, ps: u32, p: Motion, qs: u32, q: Motion) -> bool {
+    if ps == qs && p == q { return false }
+    let (two, other_two) = (p.ref[0] >= 0 && p.ref[1] >= 0, q.ref[0] >= 0 && q.ref[1] >= 0)
+    let (none, other_none) = (p.ref[0] < 0 && p.ref[1] < 0, q.ref[0] < 0 && q.ref[1] < 0)
+    if two != other_two || none != other_none { return true }
+    if !two && !none {
+        let (a, b): (u64, u64) = (if p.ref[0] >= 0 { 0 } else { 1 }, if q.ref[0] >= 0 { 0 } else { 1 })
+        return w.source(ps, p, a) != w.source(qs, q, b) || p.by[a].is_far(q.by[b])
+    }
+    let (p0, p1, q0, q1) = (w.source(ps, p, 0), w.source(ps, p, 1), w.source(qs, q, 0), w.source(qs, q, 1))
+    if !(p0 == q0 && p1 == q1) && !(p0 == q1 && p1 == q0) { return true }
+    let (same, crossed) = (p.by[0].is_far(q.by[0]) || p.by[1].is_far(q.by[1]), p.by[0].is_far(q.by[1]) || p.by[1].is_far(q.by[0]))
+    if p0 == p1 { same && crossed } else if p0 == q0 { same } else { crossed }
+}
+
+/// Smooths the edges on the left of blocks in row `r`, or with `above` those above them.
+@overflow(wrap)
+priv fn Work.smooth(mut w: Work, j: Job, r: u64, above: bool) {
+    let grid = w.size.grid
+    let (first, lines) = ((r << grid) / 4, w.size.lines(r) / 4)
+    let (shape, any) = if above { (SHAPE_ABOVE, SHAPE_ABOVE | PART_ABOVE) } else { (SHAPE_LEFT, SHAPE_LEFT | PART_LEFT) }
+    let back = if above { w.fours } else { 1 }
+    let bits = w.size.bits
+    let (step, half_step) = (w.size.wide, w.size.wide / 2)
+    let most: [i32; 2] = [(1u32 << bits[0]).to_i32() - 1, (1u32 << bits[1]).to_i32() - 1]
+    for by in first..first + lines {
+        if above && (by % 2 == 1 || by == 0) { continue }
+        let bx: u64 = if above { 0 } else { 2 }
+        while bx < w.fours {
+            let (x, q) = (bx, by * w.fours + bx)
+            bx = bx + (if above { 1 } else { 2 })
+            let b = w.blocks[q]
+            if b.edges & any == 0 || b.is & IS_THERE == 0 { continue }
+            let p = q - back
+            let a = w.blocks[p]
+            let qc = (by * 4 >> grid) * w.wide + (x * 4 >> grid)
+            let pc = if above { ((by - 1) * 4 >> grid) * w.wide + (x * 4 >> grid) } else { (by * 4 >> grid) * w.wide + ((x - 1) * 4 >> grid) }
+            if !w.smooths_edge(j, pc, qc) { continue }
+            let strength: i32 = if (a.is | b.is) & IS_INSIDE != 0 { 2 } else if b.edges & shape != 0 && (a.is | b.is) & IS_FILLED != 0 { 1 } else if w.differs(w.slice_of[pc], w.motions[p], w.slice_of[qc], w.motions[q]) { 1 } else { 0 }
+            if strength == 0 { continue }
+            let t = w.slice_of[qc].to_u64()
+            let (more_tc, more_beta) = (w.slices[t].tc, w.slices[t].beta)
+            let qp = (a.qp.to_i32() + b.qp.to_i32() + 1) >> 1
+            let tc = TC[std.num.clamp<i32>(qp + 2 * (strength - 1) + more_tc, 0, 53).to_u64()] << (bits[0] - 8).to_i32()
+            let beta = BETA[std.num.clamp<i32>(qp + more_beta, 0, 51).to_u64()] << (bits[0] - 8).to_i32()
+            let (keep_p, keep_q) = (a.is & IS_EXACT != 0, b.is & IS_EXACT != 0)
+            let at = by * 4 * step + x * 4
+            if beta > 0 { if above { smooth_luma(mut w.planes[0], at, step, 1, tc, beta, keep_p, keep_q, most[0]) } else { smooth_luma(mut w.planes[0], at, 1, step, tc, beta, keep_p, keep_q, most[0]) } }
+            // The colours only have edges every 8 samples of their own, where a side is predicted from the same picture.
+            if strength != 2 || (if above { by % 4 != 0 || x % 2 != 0 } else { x % 4 != 0 || by % 2 != 0 }) { continue }
+            let at = by * 2 * half_step + x * 2
+            for c in 0..2u64 {
+                let k = chroma_step(qp + j.pps.chroma_qp[c]) + 2 + more_tc
+                let tc = TC[std.num.clamp<i32>(k, 0, 53).to_u64()] << (bits[1] - 8).to_i32()
+                if above { smooth_chroma(mut w.planes[1 + c], at, half_step, 1, tc, keep_p, keep_q, most[1]) } else { smooth_chroma(mut w.planes[1 + c], at, 1, half_step, tc, keep_p, keep_q, most[1]) }
+            }
+        }
+    }
+}
+
+/// Smooths 4 lines across an edge (8.7.2.5.3 and 8.7.2.5.7). `at` is the first sample after it, `over` the way across it.
+@overflow(wrap)
+fn smooth_luma(mut d: [i16], at: u64, over: u64, along: u64, tc: i32, beta: i32, keep_p: bool, keep_q: bool, most: i32) {
+    let v: [[i32; 4]; 8] = [[0; 4]; 8]
+    for i in 0..8u64 { for k in 0..4u64 { v[i][k] = d[at + k * along + i * over - 4 * over].to_i32() } }
+    // How bent the lines are, on each side of the first and the last.
+    let bend: [[i32; 2]; 2] = [[0; 2]; 2]
+    for k in 0..2u64 {
+        bend[0][k] = (v[1][k * 3] - 2 * v[2][k * 3] + v[3][k * 3]).abs()
+        bend[1][k] = (v[6][k * 3] - 2 * v[5][k * 3] + v[4][k * 3]).abs()
+    }
+    if bend[0][0] + bend[0][1] + bend[1][0] + bend[1][1] >= beta { return }
+    let strong = true
+    for k in 0..2u64 {
+        let l = k * 3
+        strong = strong && 2 * (bend[0][k] + bend[1][k]) < beta >> 2 && (v[0][l] - v[3][l]).abs() + (v[4][l] - v[7][l]).abs() < beta >> 3 && (v[3][l] - v[4][l]).abs() < (5 * tc + 1) >> 1
+    }
+    let (flat_p, flat_q) = (bend[0][0] + bend[0][1] < (beta + (beta >> 1)) >> 3, bend[1][0] + bend[1][1] < (beta + (beta >> 1)) >> 3)
+    for k in 0..4u64 {
+        let (p3, p2, p1, p0) = (v[0][k], v[1][k], v[2][k], v[3][k])
+        let (q0, q1, q2, q3) = (v[4][k], v[5][k], v[6][k], v[7][k])
+        let to = at + k * along
+        if strong {
+            let t = 2 * tc
+            if !keep_p {
+                d[to - over] = std.num.clamp<i32>((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0 - t, p0 + t).to_i16()
+                d[to - 2 * over] = std.num.clamp<i32>((p2 + p1 + p0 + q0 + 2) >> 2, p1 - t, p1 + t).to_i16()
+                d[to - 3 * over] = std.num.clamp<i32>((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2 - t, p2 + t).to_i16()
+            }
+            if !keep_q {
+                d[to] = std.num.clamp<i32>((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0 - t, q0 + t).to_i16()
+                d[to + over] = std.num.clamp<i32>((p0 + q0 + q1 + q2 + 2) >> 2, q1 - t, q1 + t).to_i16()
+                d[to + 2 * over] = std.num.clamp<i32>((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2 - t, q2 + t).to_i16()
+            }
+            continue
+        }
+        let by = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
+        if by.abs() >= tc * 10 { continue }
+        by = std.num.clamp<i32>(by, -tc, tc)
+        let half = tc >> 1
+        if !keep_p {
+            d[to - over] = std.num.clamp<i32>(p0 + by, 0, most).to_i16()
+            if flat_p { d[to - 2 * over] = std.num.clamp<i32>(p1 + std.num.clamp<i32>((((p2 + p0 + 1) >> 1) - p1 + by) >> 1, -half, half), 0, most).to_i16() }
+        }
+        if !keep_q {
+            d[to] = std.num.clamp<i32>(q0 - by, 0, most).to_i16()
+            if flat_q { d[to + over] = std.num.clamp<i32>(q1 + std.num.clamp<i32>((((q2 + q0 + 1) >> 1) - q1 - by) >> 1, -half, half), 0, most).to_i16() }
+        }
+    }
+}
+
+/// The same for 4 lines of a colour, of which only the samples beside the edge change (8.7.2.5.8).
+@overflow(wrap)
+fn smooth_chroma(mut d: [i16], at: u64, over: u64, along: u64, tc: i32, keep_p: bool, keep_q: bool, most: i32) {
+    for k in 0..4u64 {
+        let to = at + k * along
+        let (p1, p0, q0, q1) = (d[to - 2 * over].to_i32(), d[to - over].to_i32(), d[to].to_i32(), d[to + over].to_i32())
+        let by = std.num.clamp<i32>((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, -tc, tc)
+        if !keep_p { d[to - over] = std.num.clamp<i32>(p0 + by, 0, most).to_i16() }
+        if !keep_q { d[to] = std.num.clamp<i32>(q0 - by, 0, most).to_i16() }
+    }
+}
+
+// ---------------------------------------------------------------- additions (8.7.3)
+
+/// A block of the grid in a plane: its place there and in lines of the picture, and what is added. `clean` if all of its
+/// samples can change.
+@derive(Copy)
+struct Area { at: u64, plane: u64, x: u64, end: u64, y: u64, last: u64, clean: bool }
+
+/// Row `r` as it is shown, and its moves.
+priv fn Work.row(w: Work, j: Job, r: u64) -> Row {
+    let from = r << w.size.grid
+    let n = w.size.lines(r)
+    let step = w.size.wide
+    let out = Row { planes: [w.planes[0][from * step..(from + n) * step + 16].to_vec()], old: w.keep_moves(from, n) }
+    for c in 1..3u64 { out.planes.push(w.planes[c][from * step / 4..(from + n) * step / 4 + 16].to_vec()) }
+    for x in 0..w.wide {
+        let at = r * w.wide + x
+        if w.slice_of[at] == NOBODY { continue }
+        let t = w.slice_of[at].to_u64()
+        for c in 0..3u64 {
+            let half: u32 = if c == 0 { 0 } else { 1 }
+            if !w.slices[t].sao[half.to_u64()] || w.sao[at].kind[c] == 0 { continue }
+            let side = 1u64 << (w.size.grid - half)
+            let a = Area { at, plane: c, x: x * side, end: std.num.min<u64>((x + 1) * side, step >> half), y: from >> half, last: (from + n) >> half, clean: w.is_clean(at) }
+            if w.sao[at].kind[c] == 1 { w.add_bands(a, mut out.planes[c]) } else { w.add_edges(j, a, mut out.planes[c]) }
+        }
+    }
+    out
+}
+
+/// The moves of each 16x16 samples, for pictures after this one (8.5.3.2.9).
+priv fn Work.keep_moves(w: Work, from: u64, lines: u64) -> Vec<Old> {
+    let out: Vec<Old> = []
+    for y in 0..(lines + 15) / 16 {
+        for x in 0..(w.size.wide + 15) / 16 {
+            let b = (from / 4 + y * 4) * w.fours + x * 4
+            let o = Old {}
+            let t = w.slice_of[((from + y * 16) >> w.size.grid) * w.wide + (x * 16 >> w.size.grid)]
+            if w.blocks[b].is & (IS_THERE | IS_INSIDE) == IS_THERE && t != NOBODY {
+                let m = w.motions[b]
+                o.by = m.by
+                for l in 0..2u64 {
+                    if m.ref[l] < 0 || m.ref[l].to_u64() >= w.slices[t.to_u64()].refs[l].len() { continue }
+                    let ref = w.slices[t.to_u64()].refs[l][m.ref[l].to_u64()]
+                    o.orders[l] = ref.order
+                    o.lists |= (if ref.long { 5u8 } else { 1u8 }) << l.to_u8()
+                }
+            }
+            out.push(o)
+        }
+    }
+    out
+}
+
+/// Whether block `at` of the grid has no samples that stay as they are.
+priv fn Work.is_clean(w: Work, at: u64) -> bool {
+    let side = (1u64 << w.size.grid) / 4
+    let (x, y) = (at % w.wide * side, at / w.wide * side)
+    for by in y..std.num.min<u64>(y + side, (w.size.high + 3) / 4) { for b in w.blocks[by * w.fours + x..by * w.fours + std.num.min<u64>(x + side, w.fours)] { if b.is & IS_EXACT != 0 { return false } } }
+    true
+}
+
+@inline
+priv fn Work.is_exact(w: Work, plane: u64, x: u64, y: u64) -> bool {
+    let shift: u32 = if plane == 0 { 2 } else { 1 }
+    w.blocks[(y >> shift) * w.fours + (x >> shift)].is & IS_EXACT != 0
+}
+
+/// Adds by how bright a sample is.
+@overflow(wrap)
+priv fn Work.add_bands(w: Work, a: Area, mut out: [i16]) {
+    let (c, step) = (a.plane, w.size.wide >> (if a.plane == 0 { 0u32 } else { 1u32 }))
+    let bits = w.size.bits[if c == 0 { 0 } else { 1 }]
+    let (most, shift) = ((1u32 << bits).to_i16() - 1, (bits - 5).to_i16())
+    let band = w.sao[a.at].band[c].to_i16()
+    let more = w.sao[a.at].more[c]
+    let (first, mask) = (std.simd.i16x16.splat(band), std.simd.i16x16.splat(31))
+    let zero = std.simd.i16x16.splat(0)
+    for y in a.y..a.last {
+        let (from, to) = (y * step, (y - a.y) * step)
+        let x = a.x
+        while a.clean && x < a.end {
+            let v = std.simd.i16x16.load_slice(w.planes[c], from + x)
+            let k = ((v >> std.simd.i16x16.splat(shift)) - first) & mask
+            let add = zero
+            for i in 0..4u64 { add = add + std.simd.i16x16.select(k == std.simd.i16x16.splat(i.to_i16()), std.simd.i16x16.splat(more[i]), zero) }
+            put(clip(v + add, std.simd.i16x16.splat(most)), mut out, to + x, a.end - x)
+            x = x + 16
+        }
+        while x < a.end {
+            let v = w.planes[c][from + x]
+            let k = (v >> shift) - band & 31
+            if k < 4 && !w.is_exact(c, x, y) { out[to + x] = std.num.clamp<i16>(v + more[k.to_u64()], 0, most) }
+            x = x + 1
+        }
+    }
+}
+
+/// Adds by whether a sample is brighter or darker than two of its neighbours.
+@overflow(wrap)
+priv fn Work.add_edges(w: Work, j: Job, a: Area, mut out: [i16]) {
+    let (c, half): (u64, u32) = (a.plane, if a.plane == 0 { 0 } else { 1 })
+    let (step, high) = (w.size.wide >> half, w.size.high >> half)
+    let most = std.simd.i16x16.splat((1u32 << w.size.bits[half.to_u64()]).to_i16() - 1)
+    let more = w.sao[a.at].more[c]
+    // The neighbours: beside, above and below, or on one of the two slants.
+    let way = w.sao[a.at].way[c]
+    let (dx, dy): (i32, i32) = match way { 0 => (1, 0), 1 => (0, 1), 2 => (1, 1), _ => (-1, 1) }
+    let (mx, my): (u64, u64) = (if dx == 0 { 0 } else { 1 }, dy.to_u64())
+    let zero = std.simd.i16x16.splat(0)
+    let one = std.simd.i16x16.splat(1)
+    let sees = w.sees(j, a.at)
+    for y in a.y..a.last {
+        let (from, to) = (y * step, (y - a.y) * step)
+        // Which row of blocks each neighbour is in: 0, 1 or 2.
+        let (above, below): (u64, u64) = (if my == 1 && y == a.y { 0 } else { 1 }, if my == 1 && y + 1 == a.last { 2 } else { 1 })
+        let (x, stop) = (a.x, a.end)
+        if a.clean && (above == 1 || sees[1]) && (below == 1 || sees[7]) {
+            // Only the first and the last sample can have a neighbour that doesn't count.
+            let (left, right) = if dx == 1 { (above, below) } else { (below, above) }
+            if mx == 1 && !sees[left * 3] {
+                w.add_edge(j, a, more, x, y, dx, dy, high, mut out)
+                x = x + 1
+            }
+            if mx == 1 && !sees[right * 3 + 2] {
+                stop = stop - 1
+                w.add_edge(j, a, more, stop, y, dx, dy, high, mut out)
+            }
+            while x < stop {
+                let v = std.simd.i16x16.load_slice(w.planes[c], from + x)
+                let p = std.simd.i16x16.load_slice(w.planes[c], (from + x - my * step).to_i64().wrapping_sub(dx.to_i64()).to_u64())
+                let q = std.simd.i16x16.load_slice(w.planes[c], (from + x + my * step).to_i64().wrapping_add(dx.to_i64()).to_u64())
+                let sum = std.simd.i16x16.select(v > p, one, zero) - std.simd.i16x16.select(v < p, one, zero) + std.simd.i16x16.select(v > q, one, zero) - std.simd.i16x16.select(v < q, one, zero)
+                let add = zero
+                for i in 0..4u64 { add = add + std.simd.i16x16.select(sum == std.simd.i16x16.splat([-2i16, -1, 1, 2][i]), std.simd.i16x16.splat(more[i]), zero) }
+                put(clip(v + add, most), mut out, to + x, stop - x)
+                x = x + 16
+            }
+            continue
+        }
+        while x < stop {
+            w.add_edge(j, a, more, x, y, dx, dy, high, mut out)
+            x = x + 1
+        }
+    }
+}
+
+/// Which of the 9 blocks around block `at` of the grid it can use samples of, line by line.
+priv fn Work.sees(w: Work, j: Job, at: u64) -> [bool; 9] {
+    let out: [bool; 9] = [false; 9]
+    let (x, y) = (at % w.wide + 1, at / w.wide + 1)
+    for i in 0..9u64 {
+        let (nx, ny) = (x + i % 3, y + i / 3)
+        if nx >= 2 && ny >= 2 && nx < w.wide + 2 && ny < w.high + 2 { out[i] = w.can_see(j, at, (ny - 2) * w.wide + nx - 2) }
+    }
+    out
+}
+
+/// The same for one sample, whose neighbours can be in another block or missing.
+@overflow(wrap)
+priv fn Work.add_edge(w: Work, j: Job, a: Area, more: [i16; 4], x: u64, y: u64, dx: i32, dy: i32, high: u64, mut out: [i16]) {
+    let (c, half): (u64, u32) = (a.plane, if a.plane == 0 { 0 } else { 1 })
+    let step = w.size.wide >> half
+    if !a.clean && w.is_exact(c, x, y) { return }
+    let v = w.planes[c][y * step + x].to_i32()
+    let sum: i32 = 0
+    for k in [-1i32, 1] {
+        let (nx, ny) = (x.to_i32() + k * dx, y.to_i32() + k * dy)
+        if nx < 0 || ny < 0 || nx.to_u64() >= step || ny.to_u64() >= high { return }
+        let (nx, ny) = (nx.to_u64(), ny.to_u64())
+        if (nx < a.x || nx >= a.end || ny < a.y || ny >= a.last) && !w.can_see(j, a.at, (ny >> (w.size.grid - half)) * w.wide + (nx >> (w.size.grid - half))) { return }
+        let o = w.planes[c][ny * step + nx].to_i32()
+        sum = sum + (if v > o { 1 } else if v < o { -1 } else { 0 })
+    }
+    if sum == 0 { return }
+    let add = more[match sum { -2 => 0u64, -1 => 1u64, 1 => 2u64, _ => 3u64 }].to_i32()
+    out[(y - a.y) * step + x] = std.num.clamp<i32>(v + add, 0, (1u32 << w.size.bits[half.to_u64()]).to_i32() - 1).to_i16()
+}
+
+/// Whether block `at` of the grid can use samples of block `o`: the later one of two slices says so, and the picture for
+/// tiles.
+priv fn Work.can_see(w: Work, j: Job, at: u64, o: u64) -> bool {
+    if o == at { return true }
+    if w.slice_of[o] == NOBODY { return false }
+    if w.start_of[o] != w.start_of[at] {
+        let later = if j.layout.turns[o] < j.layout.turns[at] { at } else { o }
+        if !w.slices[w.slice_of[later].to_u64()].across { return false }
+    }
+    (if j.pps.tiles is .Some(t) { t.across } else { true }) || j.layout.tiles[o] == j.layout.tiles[at]
+}

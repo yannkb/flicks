@@ -1,0 +1,632 @@
+/// The settings that come before the pictures: of a sequence and of a picture (ITU-T H.265, 7.3.2 to 7.3.4 and 7.3.7).
+///
+/// Ported from `crates/hevc/src/{params,error}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace hevc
+
+@derive(Eq)
+pub enum Error {
+    /// The bits ended early, or a number in them can't be.
+    Bits { why: container.BitError }
+    /// A value that can't be there.
+    Invalid { message: str }
+    /// Right, but not decoded here.
+    Unsupported { what: str }
+    /// Settings that a picture needs and that didn't come.
+    Missing { what: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Bits { why } => "bitstream error: ${why.message()}"
+        .Invalid { message } => "invalid bitstream: $message"
+        .Unsupported { what } => "unsupported: $what"
+        .Missing { what } => "missing parameter set: $what"
+    }
+}
+
+fn invalid(message: str) -> Error { Error.Invalid { message: message.clone() } }
+
+fn unsupported(what: str) -> Error { Error.Unsupported { what: what.clone() } }
+
+/// The most samples a picture can have. 8K fits, and damaged sizes can't take all the memory.
+const MOST_SAMPLES: u64 = 1 << 26
+
+/// How many bits a number below `n` takes.
+fn bits_below(n: u32) -> u32 { if n <= 1 { 0 } else { 32 - (n - 1).leading_zeros() } }
+
+/// The profile and the level, which nothing here needs (7.3.3).
+fn skip_profile(mut r: container.BitReader, layers: u32) fails { container.BitError } {
+    r.skip(88)?
+    r.skip(8)?
+    let has: [(bool, bool); 8] = [(false, false); 8]
+    for i in 0..layers.to_u64() { has[i] = (r.read_bit()?, r.read_bit()?) }
+    if layers > 0 { for _ in layers..8 { r.skip(2)? } }
+    for h in has {
+        if h.0 { r.skip(88)? }
+        if h.1 { r.skip(8)? }
+    }
+}
+
+/// Settings of the whole film. Nothing here needs them, but they have to be readable.
+fn check_vps(d: [u8]) fails { container.BitError } {
+    let r = container.BitReader.new(d)
+    r.skip(12)?
+    let layers = r.read_bits(3)?
+    r.skip(17)?
+    skip_profile(mut r, layers)?
+}
+
+// ---------------------------------------------------------------- scales
+
+/// How much each frequency counts, in the order of the scan.
+@derive(Copy)
+struct Scales {
+    /// For blocks of 4, 8, 16 and 32: brightness and two colours from the same picture, then from others.
+    lists: [[[u8; 64]; 6]; 4]
+    /// For the lowest frequency of blocks of 16 and 32.
+    low: [[u8; 6]; 2] = [[16; 6]; 2]
+}
+
+fn Scales.usual() -> Scales {
+    let s = Scales { lists: [[[16; 64]; 6]; 4] }
+    for size in 1..4u64 { for m in 0..6u64 { s.lists[size][m] = if m < 3 { SCALE_INSIDE } else { SCALE_OTHER } } }
+    s
+}
+
+fn Scales.read(mut r: container.BitReader) -> Scales fails { Error, container.BitError } {
+    let usual = Scales.usual()
+    let s = usual
+    for size in 0..4u64 {
+        let step: u64 = if size == 3 { 3 } else { 1 }
+        for k in 0..6 / step {
+            let m = k * step
+            if !r.read_bit()? {
+                let back = r.read_ue()?.to_u64() * step
+                if back > m { fail invalid("scaling_list_pred_matrix_id_delta out of range") }
+                s.lists[size][m] = if back == 0 { usual.lists[size][m] } else { s.lists[size][m - back] }
+                if size > 1 { s.low[size - 2][m] = if back == 0 { 16 } else { s.low[size - 2][m - back] } }
+                continue
+            }
+            let next = 8i32
+            if size > 1 {
+                let low = r.read_se()?
+                if low < -7 || low > 247 { fail invalid("scaling_list_dc_coef_minus8 out of range") }
+                next = low + 8
+                s.low[size - 2][m] = next.to_u8()
+            }
+            for i in 0..(if size == 0 { 16u64 } else { 64u64 }) {
+                let more = r.read_se()?
+                if more < -128 || more > 127 { fail invalid("scaling_list_delta_coef out of range") }
+                next = (next + more + 256) % 256
+                s.lists[size][m][i] = next.to_u8()
+            }
+        }
+    }
+    s
+}
+
+/// The scales of a block of `4 << size`, line by line (7.4.5).
+fn Scales.block(s: Scales, size: u64, m: u64) -> Vec<u8> {
+    let n = 4u64 << size
+    let out = std.Vec.filled(n * n, 0u8)
+    let side: u64 = if size == 0 { 4 } else { 8 }
+    let rep = n / side
+    let order = scan(side, 0)
+    for i in 0..side * side {
+        let (x, y) = (order[i] % side * rep, order[i] / side * rep)
+        for j in 0..rep { for k in 0..rep { out[(y + j) * n + x + k] = s.lists[size][m][i] } }
+    }
+    if size >= 2 { out[0] = s.low[size - 2][m] }
+    out
+}
+
+/// The places of a block of `n` x `n` in the order they are stored: diagonal, by lines or by columns (6.5.3 to 6.5.5).
+fn scan(n: u64, kind: u64) -> [u64; 64] {
+    let out: [u64; 64] = [0; 64]
+    if kind != 0 {
+        for i in 0..n * n { out[i] = if kind == 1 { i } else { i % n * n + i / n } }
+        return out
+    }
+    let at: u64 = 0
+    for sum in 0..2 * n - 1 {
+        for x in 0..sum + 1 {
+            let y = sum - x
+            if x >= n || y >= n { continue }
+            out[at] = y * n + x
+            at += 1
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- which pictures are kept
+
+/// Pictures that this one or later ones are predicted from, by their distance (7.4.8), and whether this one is.
+struct Around {
+    /// Shown before it, from the nearest on, then those shown after it.
+    before: Vec<(i32, bool)> = []
+    after: Vec<(i32, bool)> = []
+}
+
+fn Around.len(n: Around) -> u64 { n.before.len() + n.after.len() }
+
+/// Reads set `at` of `count`. With `at` = `count` it is in the head of a slice.
+fn Around.read(mut r: container.BitReader, at: u64, sets: [Around], count: u64) -> Around fails { Error, container.BitError } {
+    let out = Around {}
+    if at == 0 || !r.read_bit()? {
+        let (before, after) = (r.read_ue()?, r.read_ue()?)
+        if before > 16 || after > 16 || before + after > 16 { fail invalid("too many pictures in RPS") }
+        let order = 0i32
+        for _ in 0..before {
+            let d = r.read_ue_plus(1)?
+            if d > 1 << 15 { fail invalid("delta_poc_s0_minus1 out of range") }
+            order -= d.to_i32()
+            out.before.push((order, r.read_bit()?))
+        }
+        order = 0
+        for _ in 0..after {
+            let d = r.read_ue_plus(1)?
+            if d > 1 << 15 { fail invalid("delta_poc_s1_minus1 out of range") }
+            order += d.to_i32()
+            out.after.push((order, r.read_bit()?))
+        }
+        return out
+    }
+    // As another set, seen from a picture `far` away.
+    let back: u64 = if at == count { r.read_ue()?.to_u64() + 1 } else { 1 }
+    if back > at { fail invalid("delta_idx_minus1 out of range") }
+    let old = sets[at - back]
+    let earlier = r.read_bit()?
+    let by = r.read_ue_plus(1)?
+    if by > 1 << 15 { fail invalid("abs_delta_rps_minus1 out of range") }
+    let far = if earlier { -by.to_i32() } else { by.to_i32() }
+    let n = old.len()
+    let flags: Vec<(bool, bool)> = []
+    for _ in 0..n + 1 {
+        let used = r.read_bit()?
+        flags.push((used, used || r.read_bit()?))
+    }
+    let first = old.before.len()
+    for k in 0..old.after.len() {
+        let j = old.after.len() - 1 - k
+        let d = old.after[j].0 + far
+        if d < 0 && flags[first + j].1 { out.before.push((d, flags[first + j].0)) }
+    }
+    if far < 0 && flags[n].1 { out.before.push((far, flags[n].0)) }
+    for j in 0..first {
+        let d = old.before[j].0 + far
+        if d < 0 && flags[j].1 { out.before.push((d, flags[j].0)) }
+    }
+    for k in 0..first {
+        let j = first - 1 - k
+        let d = old.before[j].0 + far
+        if d > 0 && flags[j].1 { out.after.push((d, flags[j].0)) }
+    }
+    if far > 0 && flags[n].1 { out.after.push((far, flags[n].0)) }
+    for j in 0..old.after.len() {
+        let d = old.after[j].0 + far
+        if d > 0 && flags[first + j].1 { out.after.push((d, flags[first + j].0)) }
+    }
+    if out.len() > 16 { fail invalid("too many pictures in RPS") }
+    out
+}
+
+// ---------------------------------------------------------------- a sequence
+
+/// What a player should know about the pictures (annex E). The numbers of colours are those of ITU-T H.273.
+@derive(Copy, Eq, Show)
+pub struct Vui {
+    /// Width and height of a sample, 0 if not given.
+    sar: (u16, u16)
+    full_range: bool = false
+    primaries: u8 = 2
+    transfer: u8 = 2
+    matrix: u8 = 2
+}
+
+/// Shapes of a sample (table E-1).
+const SHAPES: [(u16, u16); 17] = [
+    (0, 0), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11), (80, 33), (18, 11), (15, 11),
+    (64, 33), (160, 99), (4, 3), (3, 2), (2, 1)
+]
+
+/// Timing for a network, which nothing here needs (E.2.2).
+fn skip_hrd(mut r: container.BitReader, layers: u32) fails { Error, container.BitError } {
+    let (first, second) = (r.read_bit()?, r.read_bit()?)
+    let parts = false
+    if first || second {
+        parts = r.read_bit()?
+        if parts { r.skip(19)? }
+        r.skip(8)?
+        if parts { r.skip(4)? }
+        r.skip(15)?
+    }
+    for _ in 0..layers + 1 {
+        let fixed = r.read_bit()? || r.read_bit()?
+        let (quick, count) = (false, 1u32)
+        if fixed { r.read_ue()? } else { quick = r.read_bit()? }
+        if !quick {
+            count = r.read_ue_plus(1)?
+            if count > 32 { fail invalid("cpb_cnt_minus1 out of range") }
+        }
+        for has in [first, second] {
+            if !has { continue }
+            for _ in 0..count {
+                for _ in 0..(if parts { 4u64 } else { 2u64 }) { r.read_ue()? }
+                r.skip(1)?
+            }
+        }
+    }
+}
+
+fn Vui.read(mut r: container.BitReader, layers: u32) -> Vui fails { Error, container.BitError } {
+    let v = Vui { sar: (0, 0) }
+    if r.read_bit()? {
+        let shape = r.read_bits(8)?.to_u64()
+        if shape == 255 { v.sar = (r.read_bits(16)?.to_u16(), r.read_bits(16)?.to_u16()) } else if shape < SHAPES.len() { v.sar = SHAPES[shape] }
+    }
+    if r.read_bit()? { r.skip(1)? }
+    if r.read_bit()? {
+        r.skip(3)?
+        v.full_range = r.read_bit()?
+        if r.read_bit()? {
+            v.primaries = r.read_bits(8)?.to_u8()
+            v.transfer = r.read_bits(8)?.to_u8()
+            v.matrix = r.read_bits(8)?.to_u8()
+        }
+    }
+    if r.read_bit()? { for _ in 0..2 { r.read_ue()? } }
+    r.skip(3)?
+    if r.read_bit()? { for _ in 0..4 { r.read_ue()? } }
+    if r.read_bit()? {
+        r.skip(64)?
+        if r.read_bit()? { r.read_ue()? }
+        if r.read_bit()? { skip_hrd(mut r, layers)? }
+    }
+    if r.read_bit()? {
+        r.skip(3)?
+        for _ in 0..5 { r.read_ue()? }
+    }
+    v
+}
+
+/// Samples stored as they are, in blocks from `1 << least` to `1 << most`.
+@derive(Copy)
+struct Pcm { luma_bits: u32, chroma_bits: u32, least: u32, most: u32, unfiltered: bool }
+
+/// The settings of a sequence. Sizes of blocks are powers of two.
+pub struct Sps {
+    id: u64
+    chroma: u32
+    apart: bool
+    width: u32
+    height: u32
+    /// What to leave out left, right, above and below, in samples of the colours.
+    crop: (u32, u32, u32, u32)
+    luma_bits: u32
+    chroma_bits: u32
+    /// How many bits of its place in the order a picture has.
+    order_bits: u32
+    /// How many pictures are kept, how many can wait to be shown, and for how long (0: no limit).
+    kept: u32
+    waiting: u32
+    patience: u32
+    /// The smallest block of a kind and the largest, which is that of the grid.
+    least_block: u32
+    grid: u32
+    least_shape: u32
+    most_shape: u32
+    /// How often blocks from other pictures and from the same can be cut for the transform.
+    cuts_other: u32
+    cuts_inside: u32
+    priv scales: Option<Scales>
+    /// Blocks can be cut into a quarter and three.
+    uneven: bool
+    sao: bool
+    priv pcm: Option<Pcm>
+    priv sets: Vec<Around>
+    has_long: bool
+    /// The place of pictures that are kept for long, and whether they are used.
+    long: Vec<(u32, bool)>
+    /// Moves are predicted from those of another picture.
+    old_moves: bool
+    strong: bool
+    vui: Option<Vui>
+    /// Tools of later editions are used.
+    range: bool
+    more: u8
+    /// Differs for each that came, even with the same content.
+    priv serial: u64 = 0
+}
+
+/// Reads the settings of a sequence, without the first two bytes of the NAL unit and with `unescape_rbsp` done.
+pub fn Sps.read(d: [u8]) -> Sps fails { Error } { try { read_sps(d)? } catch { container.BitError.Eof => fail Error.Bits { why: .Eof }, container.BitError.InvalidExpGolomb => fail Error.Bits { why: .InvalidExpGolomb }, container.BitError.InvalidNalLengthSize => fail Error.Bits { why: .InvalidNalLengthSize }, _ => ? } }
+
+priv fn read_sps(d: [u8]) -> Sps fails { Error, container.BitError } {
+    let r = container.BitReader.new(d)
+    r.skip(4)?
+    let layers = r.read_bits(3)?
+    if layers > 6 { fail invalid("sps_max_sub_layers_minus1 out of range") }
+    r.skip(1)?
+    skip_profile(mut r, layers)?
+    let id = r.read_ue()?
+    if id >= 16 { fail invalid("sps_seq_parameter_set_id out of range") }
+    let chroma = r.read_ue()?
+    if chroma > 3 { fail invalid("chroma_format_idc out of range") }
+    let apart = chroma == 3 && r.read_bit()?
+    let (width, height) = (r.read_ue()?, r.read_ue()?)
+    if width == 0 || height == 0 || width > 16888 || height > 16888 { fail invalid("picture size ${width}x$height out of range") }
+    if width.to_u64() * height.to_u64() > MOST_SAMPLES { fail invalid("picture size ${width}x$height exceeds the decoded-frame budget") }
+    let crop: (u32, u32, u32, u32) = (0, 0, 0, 0)
+    if r.read_bit()? { crop = (r.read_ue()?, r.read_ue()?, r.read_ue()?, r.read_ue()?) }
+    let x: u32 = if chroma is 1 | 2 { 2 } else { 1 }
+    let y: u32 = if chroma == 1 { 2 } else { 1 }
+    if crop.0.saturating_add(crop.1).saturating_mul(x) >= width || crop.2.saturating_add(crop.3).saturating_mul(y) >= height { fail invalid("conformance window exceeds picture size") }
+    let (luma_bits, chroma_bits) = (r.read_ue_plus(8)?, r.read_ue_plus(8)?)
+    if luma_bits > 16 || chroma_bits > 16 { fail invalid("bit depth out of range") }
+    let order_bits = r.read_ue_plus(4)?
+    if order_bits > 16 { fail invalid("log2_max_pic_order_cnt_lsb_minus4 out of range") }
+    let (kept, waiting, late) = (1u32, 0u32, 0u32)
+    // The last ones count.
+    for _ in 0..(if r.read_bit()? { layers + 1 } else { 1 }) {
+        kept = r.read_ue_plus(1)?
+        waiting = r.read_ue()?
+        late = r.read_ue()?
+    }
+    if kept > 16 || waiting > 16 { fail invalid("sps_max_dec_pic_buffering out of range") }
+    let least_block = r.read_ue_plus(3)?
+    let grid = r.read_ue_plus(least_block)?
+    let least_shape = r.read_ue_plus(2)?
+    let most_shape = r.read_ue_plus(least_shape)?
+    if grid < 4 || grid > 6 { fail invalid("CTB size out of range") }
+    let largest = std.num.min<u32>(grid, 5)
+    if least_shape >= least_block || most_shape > largest { fail invalid("transform block sizes out of range") }
+    if width % (1u32 << least_block) != 0 || height % (1u32 << least_block) != 0 { fail invalid("picture size not a multiple of MinCbSizeY") }
+    let (cuts_other, cuts_inside) = (r.read_ue()?, r.read_ue()?)
+    if cuts_other > grid - least_shape || cuts_inside > grid - least_shape { fail invalid("transform hierarchy depth out of range") }
+    let scales: Option<Scales> = .None
+    if r.read_bit()? { scales = .Some(if r.read_bit()? { Scales.read(mut r)? } else { Scales.usual() }) }
+    let (uneven, sao) = (r.read_bit()?, r.read_bit()?)
+    let pcm: Option<Pcm> = .None
+    if r.read_bit()? {
+        let (one, two) = (r.read_bits(4)? + 1, r.read_bits(4)? + 1)
+        let least = r.read_ue_plus(3)?
+        let most = r.read_ue_plus(least)?
+        let unfiltered = r.read_bit()?
+        if one > luma_bits || two > chroma_bits { fail invalid("PCM bit depth out of range") }
+        if most > largest { fail invalid("PCM size out of range") }
+        pcm = .Some(Pcm { luma_bits: one, chroma_bits: two, least, most, unfiltered })
+    }
+    let count = r.read_ue()?.to_u64()
+    if count > 64 { fail invalid("num_short_term_ref_pic_sets out of range") }
+    let sets: Vec<Around> = []
+    for i in 0..count {
+        let one = Around.read(mut r, i, sets, count)?
+        sets.push(move one)
+    }
+    let has_long = r.read_bit()?
+    let long: Vec<(u32, bool)> = []
+    if has_long {
+        let n = r.read_ue()?
+        if n > 32 { fail invalid("num_long_term_ref_pics_sps out of range") }
+        for _ in 0..n { long.push((r.read_bits(order_bits)?, r.read_bit()?)) }
+    }
+    let (old_moves, strong) = (r.read_bit()?, r.read_bit()?)
+    let vui: Option<Vui> = if r.read_bit()? { .Some(Vui.read(mut r, layers)?) } else { .None }
+    let (range, more) = (false, 0u8)
+    if r.read_bit()? {
+        more = r.read_bits(8)?.to_u8()
+        if more & 0x80 != 0 { range = r.read_bits(9)? != 0 }
+    }
+    Sps {
+        id: id.to_u64(), chroma, apart, width, height, crop, luma_bits, chroma_bits, order_bits, kept, waiting
+        patience: if late == 0 { 0 } else { waiting.wrapping_add(late).wrapping_sub(1) }, least_block, grid, least_shape, most_shape, cuts_other, cuts_inside
+        scales, uneven, sao, pcm, sets: move sets, has_long, long: move long, old_moves, strong, vui, range, more
+    }
+}
+
+/// Blocks of the grid in a line, and lines of them.
+fn Sps.wide(s: Sps) -> u32 { (s.width + (1u32 << s.grid) - 1) >> s.grid }
+
+fn Sps.high(s: Sps) -> u32 { (s.height + (1u32 << s.grid) - 1) >> s.grid }
+
+/// What is shown: x, y, width and height.
+pub fn Sps.shown(s: Sps) -> (u32, u32, u32, u32) {
+    // Samples of the brightness for one of the colours.
+    let (x, y): (u32, u32) = (if s.chroma is 1 | 2 { 2 } else { 1 }, if s.chroma == 1 { 2 } else { 1 })
+    (s.crop.0 * x, s.crop.2 * y, s.width - (s.crop.0 + s.crop.1) * x, s.height - (s.crop.2 + s.crop.3) * y)
+}
+
+/// Whether pictures of both have the same shape.
+fn Sps.is_like(s: Sps, o: Sps) -> bool { s.width == o.width && s.height == o.height && s.luma_bits == o.luma_bits && s.chroma_bits == o.chroma_bits && s.grid == o.grid }
+
+fn Sps.check(s: Sps) fails { Error } {
+    if s.chroma != 1 { fail unsupported("chroma_format_idc ${s.chroma} (only 4:2:0)") }
+    if s.luma_bits > 12 || s.chroma_bits > 12 { fail unsupported("bit depth ${s.luma_bits}/${s.chroma_bits}") }
+    if s.range { fail unsupported("SPS range extension tools") }
+    if s.more & 0x7f != 0 { fail unsupported("SPS multilayer / 3D / SCC extensions") }
+}
+
+// ---------------------------------------------------------------- a picture
+
+/// How a picture is cut into tiles, which don't need each other.
+struct Tiles {
+    columns: u32
+    rows: u32
+    /// All but the last, unless they are all as large as each other.
+    widths: Vec<u32> = []
+    heights: Vec<u32> = []
+    even: bool
+    /// Edges between them are smoothed.
+    across: bool
+}
+
+/// The settings of a picture.
+struct Pps {
+    id: u64
+    sps: u64
+    /// Slices can go on with the state of the one before.
+    dependent: bool
+    /// Pictures can say that they aren't shown.
+    hides: bool
+    extra_bits: u32
+    /// The sign of one number of each block is hidden in the sum of the others.
+    hides_signs: bool
+    says_table: bool
+    /// How many pictures of each list count if a slice doesn't say.
+    refs: [u32; 2]
+    qp: i32
+    /// What is predicted from the same picture doesn't use what comes from others.
+    strict: bool
+    skips_shape: bool
+    /// How often a block of the grid is cut for its own step, if it has one.
+    qp_cuts: Option<u32>
+    chroma_qp: [i32; 2]
+    slice_chroma_qp: bool
+    weighted: bool
+    weighted_b: bool
+    /// Blocks can be stored without loss.
+    exact: bool
+    tiles: Option<Tiles>
+    /// Lines of the grid start with the state after the second block of the line above.
+    waves: bool
+    across: bool
+    says_filter: bool
+    unfiltered: bool
+    beta: i32
+    tc: i32
+    scales: Option<Scales>
+    changes_lists: bool
+    /// Blocks in a square of this size don't need each other's moves.
+    together: u32
+    extension: bool
+    range: bool
+    more: u8
+    /// Differs for each that came, even with the same content.
+    serial: u64 = 0
+}
+
+@overflow(wrap)
+fn Pps.read(d: [u8]) -> Pps fails { Error, container.BitError } {
+    let r = container.BitReader.new(d)
+    let id = r.read_ue()?
+    if id >= 64 { fail invalid("pps_pic_parameter_set_id out of range") }
+    let sps = r.read_ue()?
+    if sps >= 16 { fail invalid("pps_seq_parameter_set_id out of range") }
+    let (dependent, hides) = (r.read_bit()?, r.read_bit()?)
+    let extra_bits = r.read_bits(3)?
+    let (hides_signs, says_table) = (r.read_bit()?, r.read_bit()?)
+    let refs = [r.read_ue()? + 1, r.read_ue()? + 1]
+    if refs[0] > 15 || refs[1] > 15 { fail invalid("num_ref_idx_default_active out of range") }
+    let qp = 26 + r.read_se()?
+    let (strict, skips_shape) = (r.read_bit()?, r.read_bit()?)
+    let qp_cuts: Option<u32> = if r.read_bit()? { .Some(r.read_ue()?) } else { .None }
+    if (qp_cuts ?? 0) > 3 { fail invalid("diff_cu_qp_delta_depth out of range") }
+    let chroma_qp = [r.read_se()?, r.read_se()?]
+    for q in chroma_qp { if q < -12 || q > 12 { fail invalid("chroma QP offset out of range") } }
+    let slice_chroma_qp = r.read_bit()?
+    let (weighted, weighted_b) = (r.read_bit()?, r.read_bit()?)
+    let exact = r.read_bit()?
+    let (has_tiles, waves) = (r.read_bit()?, r.read_bit()?)
+    let tiles: Option<Tiles> = .None
+    if has_tiles {
+        let (columns, rows) = (r.read_ue()? + 1, r.read_ue()? + 1)
+        if columns > 64 || rows > 64 || columns == 0 || rows == 0 { fail invalid("too many tiles") }
+        let even = r.read_bit()?
+        let (widths, heights): (Vec<u32>, Vec<u32>) = ([], [])
+        if !even {
+            for _ in 0..columns - 1 { widths.push(r.read_ue()?.saturating_add(1)) }
+            for _ in 0..rows - 1 { heights.push(r.read_ue()?.saturating_add(1)) }
+        }
+        tiles = .Some(Tiles { columns, rows, widths: move widths, heights: move heights, even, across: r.read_bit()? })
+    }
+    let across = r.read_bit()?
+    let (says_filter, unfiltered, beta, tc) = (false, false, 0i32, 0i32)
+    if r.read_bit()? {
+        says_filter = r.read_bit()?
+        unfiltered = r.read_bit()?
+        if !unfiltered {
+            beta = r.read_se()?
+            tc = r.read_se()?
+            if beta < -6 || beta > 6 || tc < -6 || tc > 6 { fail invalid("deblocking offsets out of range") }
+        }
+    }
+    let scales: Option<Scales> = if r.read_bit()? { .Some(Scales.read(mut r)?) } else { .None }
+    let changes_lists = r.read_bit()?
+    let together = r.read_ue()? + 2
+    if together > 6 { fail invalid("log2_parallel_merge_level out of range") }
+    let extension = r.read_bit()?
+    let (range, more) = (false, 0u8)
+    if r.read_bit()? {
+        more = r.read_bits(8)?.to_u8()
+        if more & 0x80 != 0 {
+            if skips_shape { range = r.read_ue()? != 0 }
+            if r.read_bit()? { range = true }
+            if r.read_bit()? { range = true }
+        }
+    }
+    Pps {
+        id: id.to_u64(), sps: sps.to_u64(), dependent, hides, extra_bits, hides_signs, says_table, refs, qp, strict, skips_shape, qp_cuts, chroma_qp
+        slice_chroma_qp, weighted, weighted_b, exact, tiles: move tiles, waves, across, says_filter, unfiltered, beta, tc, scales, changes_lists, together
+        extension, range, more
+    }
+}
+
+fn Pps.check(p: Pps) fails { Error } {
+    if p.range { fail unsupported("PPS range extension tools") }
+    if p.more & 0x7f != 0 { fail unsupported("PPS multilayer / 3D / SCC extensions") }
+}
+
+/// In which order the blocks of the grid come (6.5.1).
+struct Layout {
+    /// From their place in the picture to their turn, and back.
+    turns: Vec<u32>
+    places: Vec<u32>
+    /// The tile of each place.
+    tiles: Vec<u32>
+}
+
+/// The first block of each tile, and the end of the last.
+fn cut(all: u32, count: u32, even: bool, sizes: [u32]) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = [0]
+    if even {
+        for i in 1..count + 1 { out.push(i * all / count) }
+        return out
+    }
+    let at: u64 = 0
+    for s in sizes {
+        at += s.to_u64()
+        if at >= all.to_u64() { fail invalid("tile sizes exceed the picture") }
+        out.push(at.to_u32())
+    }
+    out.push(all)
+    out
+}
+
+fn Layout.new(s: Sps, p: Pps) -> Layout fails { Error } {
+    let (w, h) = (s.wide(), s.high())
+    let (columns, rows): (Vec<u32>, Vec<u32>) = ([0, w], [0, h])
+    if p.tiles is .Some(t) {
+        if t.columns > w || t.rows > h { fail invalid("more tiles than CTBs") }
+        columns = cut(w, t.columns, t.even, t.widths)?
+        rows = cut(h, t.rows, t.even, t.heights)?
+    }
+    let n = (w * h).to_u64()
+    let l = Layout { turns: std.Vec.filled(n, 0u32), places: std.Vec.filled(n, 0u32), tiles: std.Vec.filled(n, 0u32) }
+    let (turn, tile) = (0u32, 0u32)
+    for j in 1..rows.len() {
+        for i in 1..columns.len() {
+            for y in rows[j - 1]..rows[j] {
+                for x in columns[i - 1]..columns[i] {
+                    let at = y * w + x
+                    l.turns[at.to_u64()] = turn
+                    l.places[turn.to_u64()] = at
+                    l.tiles[at.to_u64()] = tile
+                    turn += 1
+                }
+            }
+            tile += 1
+        }
+    }
+    l
+}
