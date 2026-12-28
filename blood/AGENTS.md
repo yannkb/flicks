@@ -6,11 +6,11 @@ Read `README.md` first: the rules of the port, the order of the crates and what 
 
 1. **Never stops on a bad file.** 0 crashes on damaged and random input: run both halves of `compare/` on what `compare/*.py` makes.
 2. **Same result as Rust.** 0 differences on the same input, but for those listed in `README.md`: `cmp` of the two outputs.
-3. **Tests notice what breaks.** At least 95% (guess) of the breaks made on purpose that change the output fail `blood test`. Now: 40 of 42 for AC-3, all but two of more than 130 for Opus.
-4. **As fast as Rust.** At most 1.25 times its time (guess) for 10 minutes of sound, and never more than 3 times for anything: `time` of both halves. Now 0.6 to 1.1 for sound.
+3. **Tests notice what breaks.** At least 95% (guess) of the breaks made on purpose that change the output fail `blood test`. Now: 40 of 42 for AC-3, all but two of more than 130 for Opus, 207 of 211 for H.264.
+4. **As fast as Rust.** At most 1.25 times its time (guess) for 10 minutes of sound, and never more than 3 times for anything: `time` of both halves. Now 0.6 to 1.1 for sound, 1.2 for H.264 with one thread and 1.4 with 8.
 5. **All of Flicks.** 24 crates in 9 steps. Now: 3 steps.
 
-When they conflict, the lower number wins (guess, until the owner says otherwise).
+When they conflict, the lower number wins (confirmed by the owner on 28/12/2026).
 
 ## Principles
 
@@ -18,4 +18,5 @@ When they conflict, the lower number wins (guess, until the owner says otherwise
 - A bug that Rust has as well stays until the Rust half is gone, and is listed in `README.md`. Decided against: fixing on the way, which would make the outputs differ.
 - Only what Flicks uses is ported. Decided against: encoders, other rates and settings that nothing calls.
 - Known values in tests come from the Rust decoder, never from the port.
+- Made-up films change their settings on the way. Films that didn't hid a crash in H.264.
 - The user interface uses `pkg/ui` of Blood. Decided against: waiting for a port of Rune.
