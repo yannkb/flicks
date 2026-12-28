@@ -1,0 +1,389 @@
+/// Transport streams (H.222.0, 2.4.3): packets of one size, the tables that say what is in them, and PES packets that
+/// go over several of them.
+///
+/// Ported from `crates/mpegts/src/ts.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace container.mpeg
+
+/// How many packets are read at once.
+const BLOCK: u64 = 4096
+const NO_STREAM: u16 = 0xFFFF
+
+@derive(Copy)
+struct Packet {
+    /// Something new starts in it.
+    starts: bool
+    pid: u16
+    count: u8
+    carries: bool
+    /// Says itself that its count doesn't follow.
+    jumps: bool = false
+    clock: Option<i64> = .None
+    /// Where what it carries starts. It ends at 188.
+    at: u64 = 4
+}
+
+@derive(Copy, Eq)
+enum Bad {
+    /// It doesn't start as a packet does, so packets no longer line up.
+    Sync
+    /// They do, but this one says more than fits.
+    Field
+}
+
+fn Packet.read(d: [u8]) -> Packet fails { Bad } {
+    if d.len() < 188 || d[0] != 0x47 { fail Bad.Sync }
+    let p = Packet { starts: d[1] & 0x40 != 0, pid: (d[1] & 0x1F).to_u16() << 8 | d[2].to_u16(), count: d[3] & 15, carries: d[3] & 0x10 != 0 }
+    if d[3] & 0x20 != 0 {
+        let n = d[4].to_u64()
+        if n > 183 { fail Bad.Field }
+        p.at = 5 + n
+        if n > 0 {
+            p.jumps = d[5] & 0x80 != 0
+            if d[5] & 0x10 != 0 && n >= 7 {
+                let base = d[6].to_i64() << 25 | d[7].to_i64() << 17 | d[8].to_i64() << 9 | d[9].to_i64() << 1 | d[10].to_i64() >> 7
+                p.clock = .Some(base * 300 + ((d[10].to_i64() & 1) << 8 | d[11].to_i64()))
+            }
+        }
+    }
+    if !p.carries { p.at = 188 }
+    p
+}
+
+/// Puts the head of a PES packet together, which can be in several packets.
+struct Assembler {
+    held: Vec<u8> = []
+    waiting: bool = false
+    /// What started wasn't a PES packet: nothing counts until the next one.
+    dropping: bool = false
+}
+
+/// The head that is whole with this packet, and where in `d` the stream goes on, which is at its end if it doesn't.
+fn Assembler.next(mut a: Assembler, starts: bool, d: [u8]) -> (Option<PesHead>, u64) {
+    if starts {
+        // Without anything in it, it doesn't end what is going on.
+        if d.is_empty() { return (.None, 0) }
+        a.held.clear()
+        a.waiting = true
+        a.dropping = false
+    } else if a.dropping { return (.None, d.len()) } else if !a.waiting { return (.None, 0) }
+    let before = a.held.len()
+    a.held.push_bytes(d)
+    if PesHead.read(a.held) is .Some(h) {
+        a.waiting = false
+        return (.Some(h), std.num.min<u64>(h.length.saturating_sub(before), d.len()))
+    }
+    if a.held.len() > 1024 || a.held.len() >= 6 && (a.held[0] != 0 || a.held[1] != 0 || a.held[2] != 1) {
+        a.waiting = false
+        a.dropping = true
+        a.held.clear()
+    }
+    (.None, d.len())
+}
+
+/// What each byte does to a sum with the polynomial 0x04C1_1DB7, from the highest bit on.
+const SUMS: [u32; 256] = [0x0, 0x4C1_1DB7, 0x982_3B6E, 0xD43_26D9, 0x1304_76DC, 0x17C5_6B6B, 0x1A86_4DB2, 0x1E47_5005, 0x2608_EDB8, 0x22C9_F00F, 0x2F8A_D6D6, 0x2B4B_CB61, 0x350C_9B64, 0x31CD_86D3, 0x3C8E_A00A, 0x384F_BDBD, 0x4C11_DB70, 0x48D0_C6C7, 0x4593_E01E, 0x4152_FDA9, 0x5F15_ADAC, 0x5BD4_B01B, 0x5697_96C2, 0x5256_8B75, 0x6A19_36C8, 0x6ED8_2B7F, 0x639B_0DA6, 0x675A_1011, 0x791D_4014, 0x7DDC_5DA3, 0x709F_7B7A, 0x745E_66CD, 0x9823_B6E0, 0x9CE2_AB57, 0x91A1_8D8E, 0x9560_9039, 0x8B27_C03C, 0x8FE6_DD8B, 0x82A5_FB52, 0x8664_E6E5, 0xBE2B_5B58, 0xBAEA_46EF, 0xB7A9_6036, 0xB368_7D81, 0xAD2F_2D84, 0xA9EE_3033, 0xA4AD_16EA, 0xA06C_0B5D, 0xD432_6D90, 0xD0F3_7027, 0xDDB0_56FE, 0xD971_4B49, 0xC736_1B4C, 0xC3F7_06FB, 0xCEB4_2022, 0xCA75_3D95, 0xF23A_8028, 0xF6FB_9D9F, 0xFBB8_BB46, 0xFF79_A6F1, 0xE13E_F6F4, 0xE5FF_EB43, 0xE8BC_CD9A, 0xEC7D_D02D, 0x3486_7077, 0x3047_6DC0, 0x3D04_4B19, 0x39C5_56AE, 0x2782_06AB, 0x2343_1B1C, 0x2E00_3DC5, 0x2AC1_2072, 0x128E_9DCF, 0x164F_8078, 0x1B0C_A6A1, 0x1FCD_BB16, 0x18A_EB13, 0x54B_F6A4, 0x808_D07D, 0xCC9_CDCA, 0x7897_AB07, 0x7C56_B6B0, 0x7115_9069, 0x75D4_8DDE, 0x6B93_DDDB, 0x6F52_C06C, 0x6211_E6B5, 0x66D0_FB02, 0x5E9F_46BF, 0x5A5E_5B08, 0x571D_7DD1, 0x53DC_6066, 0x4D9B_3063, 0x495A_2DD4, 0x4419_0B0D, 0x40D8_16BA, 0xACA5_C697, 0xA864_DB20, 0xA527_FDF9, 0xA1E6_E04E, 0xBFA1_B04B, 0xBB60_ADFC, 0xB623_8B25, 0xB2E2_9692, 0x8AAD_2B2F, 0x8E6C_3698, 0x832F_1041, 0x87EE_0DF6, 0x99A9_5DF3, 0x9D68_4044, 0x902B_669D, 0x94EA_7B2A, 0xE0B4_1DE7, 0xE475_0050, 0xE936_2689, 0xEDF7_3B3E, 0xF3B0_6B3B, 0xF771_768C, 0xFA32_5055, 0xFEF3_4DE2, 0xC6BC_F05F, 0xC27D_EDE8, 0xCF3E_CB31, 0xCBFF_D686, 0xD5B8_8683, 0xD179_9B34, 0xDC3A_BDED, 0xD8FB_A05A, 0x690C_E0EE, 0x6DCD_FD59, 0x608E_DB80, 0x644F_C637, 0x7A08_9632, 0x7EC9_8B85, 0x738A_AD5C, 0x774B_B0EB, 0x4F04_0D56, 0x4BC5_10E1, 0x4686_3638, 0x4247_2B8F, 0x5C00_7B8A, 0x58C1_663D, 0x5582_40E4, 0x5143_5D53, 0x251D_3B9E, 0x21DC_2629, 0x2C9F_00F0, 0x285E_1D47, 0x3619_4D42, 0x32D8_50F5, 0x3F9B_762C, 0x3B5A_6B9B, 0x315_D626, 0x7D4_CB91, 0xA97_ED48, 0xE56_F0FF, 0x1011_A0FA, 0x14D0_BD4D, 0x1993_9B94, 0x1D52_8623, 0xF12F_560E, 0xF5EE_4BB9, 0xF8AD_6D60, 0xFC6C_70D7, 0xE22B_20D2, 0xE6EA_3D65, 0xEBA9_1BBC, 0xEF68_060B, 0xD727_BBB6, 0xD3E6_A601, 0xDEA5_80D8, 0xDA64_9D6F, 0xC423_CD6A, 0xC0E2_D0DD, 0xCDA1_F604, 0xC960_EBB3, 0xBD3E_8D7E, 0xB9FF_90C9, 0xB4BC_B610, 0xB07D_ABA7, 0xAE3A_FBA2, 0xAAFB_E615, 0xA7B8_C0CC, 0xA379_DD7B, 0x9B36_60C6, 0x9FF7_7D71, 0x92B4_5BA8, 0x9675_461F, 0x8832_161A, 0x8CF3_0BAD, 0x81B0_2D74, 0x8571_30C3, 0x5D8A_9099, 0x594B_8D2E, 0x5408_ABF7, 0x50C9_B640, 0x4E8E_E645, 0x4A4F_FBF2, 0x470C_DD2B, 0x43CD_C09C, 0x7B82_7D21, 0x7F43_6096, 0x7200_464F, 0x76C1_5BF8, 0x6886_0BFD, 0x6C47_164A, 0x6104_3093, 0x65C5_2D24, 0x119B_4BE9, 0x155A_565E, 0x1819_7087, 0x1CD8_6D30, 0x29F_3D35, 0x65E_2082, 0xB1D_065B, 0xFDC_1BEC, 0x3793_A651, 0x3352_BBE6, 0x3E11_9D3F, 0x3AD0_8088, 0x2497_D08D, 0x2056_CD3A, 0x2D15_EBE3, 0x29D4_F654, 0xC5A9_2679, 0xC168_3BCE, 0xCC2B_1D17, 0xC8EA_00A0, 0xD6AD_50A5, 0xD26C_4D12, 0xDF2F_6BCB, 0xDBEE_767C, 0xE3A1_CBC1, 0xE760_D676, 0xEA23_F0AF, 0xEEE2_ED18, 0xF0A5_BD1D, 0xF464_A0AA, 0xF927_8673, 0xFDE6_9BC4, 0x89B8_FD09, 0x8D79_E0BE, 0x803A_C667, 0x84FB_DBD0, 0x9ABC_8BD5, 0x9E7D_9662, 0x933E_B0BB, 0x97FF_AD0C, 0xAFB0_10B1, 0xAB71_0D06, 0xA632_2BDF, 0xA2F3_3668, 0xBCB4_666D, 0xB875_7BDA, 0xB536_5D03, 0xB1F7_40B4]
+
+/// The sum at the end of a table makes the sum of all of it 0 (annex A).
+fn section_sum(d: [u8]) -> u32 {
+    let sum: u32 = 0xFFFF_FFFF
+    for b in d { sum = sum << 8 ^ SUMS[(sum >> 24 ^ b.to_u32()).to_u64()] }
+    sum
+}
+
+/// Puts the sections of a table together, which can be in several packets.
+struct Sections { held: Vec<u8> = [] }
+
+fn Sections.next(mut s: Sections, starts: bool, d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if starts {
+        if d.is_empty() { return out }
+        // The first byte says how much of the section before is left.
+        let rest = 1 + d[0].to_u64()
+        if !s.held.is_empty() {
+            if rest <= d.len() { s.held.push_bytes(d[1..rest]) }
+            s.cut(mut out)
+        }
+        s.held.clear()
+        if rest <= d.len() { s.held.push_bytes(d[rest..]) }
+    } else if !s.held.is_empty() { s.held.push_bytes(d) }
+    s.cut(mut out)
+    out
+}
+
+fn Sections.cut(mut s: Sections, mut out: Vec<Vec<u8>>) {
+    while s.held.len() >= 3 {
+        if s.held[0] == 0xFF {
+            s.held.clear()
+            return
+        }
+        let n = 3 + ((s.held[1].to_u64() & 15) << 8 | s.held[2].to_u64())
+        if s.held.len() < n {
+            if n > 4096 { s.held.clear() }
+            return
+        }
+        out.push(s.held[..n].to_vec())
+        s.held.drop_front(n)
+    }
+}
+
+/// The codec for the type a table gives, and what else it says. `disc` is a Blu-ray or AVCHD, which has its own types.
+fn codec_of(kind: u8, about: [u8], disc: bool) -> Codec {
+    if disc { match kind {
+        0x80 => return .PcmBluray
+        0x82 | 0x85 | 0x86 | 0xA2 => return .Dts
+        0x83 => return .TrueHd
+        0x84 | 0xA1 => return .Eac3
+        0x90 => return .Subtitle { name: "PGS subtitles" }
+        0x92 => return .Subtitle { name: "Text subtitles" }
+        _ => {}
+    } }
+    match kind {
+        0x01 => .Mpeg1
+        0x02 | 0x80 => .Mpeg2
+        0x03 | 0x04 => .MpegAudio
+        0x0F => .AacAdts
+        0x11 => .AacLatm
+        0x1B => .H264
+        0x24 => .Hevc
+        0x81 => .Ac3
+        0x87 => .Eac3
+        0x06 => private_codec(about)
+        _ => .Unknown { kind }
+    }
+}
+
+/// The codec of a stream that is only named by what is said about it.
+fn private_codec(about: [u8]) -> Codec {
+    let (ac3, eac3, dts, dvb, teletext) = (false, false, false, false, false)
+    // The last name counts.
+    let named: [u8; 4] = [0, 0, 0, 0]
+    let i: u64 = 0
+    while i + 2 <= about.len() {
+        let (tag, n) = (about[i], about[i + 1].to_u64())
+        i += 2
+        match tag { 0x6A => { ac3 = true }, 0x7A => { eac3 = true }, 0x7B => { dts = true }, 0x59 => { dvb = true }, 0x56 => { teletext = true }, _ => {} }
+        if tag == 5 && n >= 4 && i + n <= about.len() { named = [about[i], about[i + 1], about[i + 2], about[i + 3]] }
+        i += n
+    }
+    if ac3 || named == ['A', 'C', '-', '3'] { .Ac3 } else if eac3 || named == ['E', 'A', 'C', '3'] { .Eac3 } else if dts || named[0] == 'D' && named[1] == 'T' && named[2] == 'S' { .Dts } else if dvb { .Subtitle { name: "DVB subtitles" } } else if teletext { .Subtitle { name: "Teletext" } } else { .Unknown { kind: 6 } }
+}
+
+fn language_of(about: [u8]) -> Option<str> {
+    let i: u64 = 0
+    while i + 2 <= about.len() {
+        let n = about[i + 1].to_u64()
+        if about[i] == 0x0A && n >= 3 {
+            if i + 5 > about.len() { return .None }
+            let name = trim(std.text.from_utf8_lossy(about[i + 2..i + 5]))
+            return if name.is_empty() { .None } else { .Some(name) }
+        }
+        i += 2 + n
+    }
+    .None
+}
+
+/// Without the blanks of any language at both ends. `std.text.trim` leaves some.
+fn trim(s: str) -> str {
+    let blanks = "\t\n\u{B}\u{C}\r \u{85}\u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}"
+    std.text.trim_matches(s, blanks)
+}
+
+fn holds(d: [u8], what: [u8]) -> bool { std.bytes.find(d, 0, d.len(), what) < d.len() }
+
+/// A stream while the file is read.
+struct Reading { stream: Stream, splitter: Splitter, assembler: Assembler = Assembler {}, count: Option<u8> = .None }
+
+struct Program {
+    streams: Vec<Reading> = []
+    /// Where the stream of a pid is in them.
+    by_pid: Vec<u16>
+}
+
+/// Adds the streams that a table names and that aren't known.
+fn Program.add(mut p: Program, table: [u8], packet: u64) {
+    let end = table.len() - 4
+    let i = 12 + ((table[10].to_u64() & 15) << 8 | table[11].to_u64())
+    let about = if i <= table.len() { table[12..i] } else { table[0..0] }
+    let disc = packet == 192 || holds(about, b"HDMV")
+    while i + 5 <= end {
+        let (kind, pid) = (table[i], (table[i + 1] & 0x1F).to_u16() << 8 | table[i + 2].to_u16())
+        let n = (table[i + 3].to_u64() & 15) << 8 | table[i + 4].to_u64()
+        i += 5
+        let own = table[i..std.num.min<u64>(i + n, end)]
+        i += n
+        if p.by_pid[pid.to_u64()] != NO_STREAM { continue }
+        let codec = codec_of(kind, own, disc)
+        if codec == (.Unknown { kind: 6 }) && holds(about, b"AC-3") { codec = .Ac3 }
+        p.by_pid[pid.to_u64()] = p.streams.len().to_u16()
+        let splitter = Splitter.new(codec)
+        p.streams.push(Reading { stream: Stream { id: .Transport { pid }, kind, codec: move codec, language: language_of(own) }, splitter: move splitter })
+    }
+}
+
+/// Where packets line up again from `from` on, by the start of five of them. False if it isn't sure yet, and more has to
+/// be read from there. At the end of the file (`last`) those that are left are enough.
+fn realign(d: [u8], from: u64, packet: u64, sync: u64, last: bool) -> (u64, bool) {
+    let i = from
+    while i + packet <= d.len() {
+        if d[i + sync] == 0x47 {
+            let k: u64 = 1
+            while k < 5 && i + sync + k * packet < d.len() && d[i + sync + k * packet] == 0x47 { k += 1 }
+            if k == 5 { return (i, true) }
+            if i + sync + k * packet >= d.len() { return (i, last) }
+        }
+        i += 1
+    }
+    (i, false)
+}
+
+fn scan_transport(packet: u64, sync: u64) -> File needs { container.Source } fails { container.Error } {
+    let size = container.Source.size()
+    let .Some(at) = first_sync(container.Source.read_at(0, std.num.min<u64>(size, packet * 8))?, packet, sync) else { fail container.Error.NotMpeg }
+    let file = File { layout: .Transport { packet, sync } }
+    let program = Program { by_pid: std.Vec.filled(8192, NO_STREAM) }
+    let (programs, streams) = (Sections {}, Sections {})
+    let table: Option<u16> = .None
+    let version: Option<u8> = .None
+    let times = Clock {}
+    let (clock_base, clock_last) = (0i64, Option<i64>.None)
+    let (lost, bad_fields, miscounted, bad_sums) = (0u64, 0u64, 0u64, 0u64)
+    while at < size && size - at >= packet {
+        let d = container.Source.read_at(at, std.num.min<u64>(size - at, BLOCK * packet))?
+        let last = d.len() == size - at
+        // Where the next packet is in `d`.
+        let next: u64 = 0
+        while next + packet <= d.len() {
+            let here = next
+            let raw = d[here + sync..here + packet]
+            let p = match try Packet.read(raw) {
+                .Ok(p) => p
+                .Err(.Field) => {
+                    bad_fields += 1
+                    next += packet
+                    continue
+                }
+                .Err(.Sync) => {
+                    lost += 1
+                    let (place, sure) = realign(d, next + 1, packet, sync, last)
+                    next = place
+                    if !sure { break }
+                    continue
+                }
+            }
+            next += packet
+            if p.clock is .Some(raw_time) {
+                let t = raw_time.saturating_add(clock_base)
+                if clock_last is .Some(before) && t < before - 300 * WRAP / 2 {
+                    clock_base = clock_base.saturating_add(300 * WRAP)
+                    t = t.saturating_add(300 * WRAP)
+                }
+                clock_last = .Some(t)
+                widen(mut file.clock, t)
+            }
+            let carried = raw[p.at..188]
+            if p.pid == 0 {
+                for x in programs.next(p.starts, carried) {
+                    if x.len() < 12 || x[0] != 0 { continue }
+                    if section_sum(x) != 0 {
+                        bad_sums += 1
+                        continue
+                    }
+                    let i: u64 = 8
+                    while table.is_none() && i + 8 <= x.len() {
+                        let number = x[i].to_u16() << 8 | x[i + 1].to_u16()
+                        if number != 0 {
+                            table = .Some((x[i + 2] & 0x1F).to_u16() << 8 | x[i + 3].to_u16())
+                            file.program = .Some(number)
+                        }
+                        i += 4
+                    }
+                }
+                continue
+            }
+            if table == .Some(p.pid) {
+                for x in streams.next(p.starts, carried) {
+                    if x.len() < 16 || x[0] != 2 { continue }
+                    if section_sum(x) != 0 {
+                        bad_sums += 1
+                        continue
+                    }
+                    let v = x[5] >> 1 & 0x1F
+                    if version == .Some(v) { continue }
+                    version = .Some(v)
+                    program.add(x, packet)
+                }
+                continue
+            }
+            let index = program.by_pid[p.pid.to_u64()]
+            if index == NO_STREAM { continue }
+            let i = index.to_u64()
+            if p.carries {
+                if program.streams[i].count is .Some(before) && !p.jumps && p.count != (before + 1 & 15) && p.count != before { miscounted += 1 }
+                program.streams[i].count = .Some(p.count)
+            }
+            let (head, from) = program.streams[i].assembler.next(p.starts, carried)
+            if head is .Some(h) {
+                program.streams[i].stream.packets += 1
+                let pts: Option<i64> = if h.pts is .Some(t) { .Some(times.next(t)) } else { .None }
+                let dts: Option<i64> = if h.dts is .Some(t) { .Some(times.next(t)) } else { .None }
+                program.streams[i].splitter.packet(pts, dts)
+            }
+            program.streams[i].splitter.feed(at + here, carried[from..])
+        }
+        at += std.num.max<u64>(next, 1)
+    }
+    if lost > 0 { file.warnings.push("lost packet sync $lost time(s)") }
+    if bad_fields > 0 { file.warnings.push("$bad_fields packet(s) with an invalid adaptation field") }
+    if miscounted > 0 { file.warnings.push("$miscounted continuity counter error(s)") }
+    if bad_sums > 0 { file.warnings.push("$bad_sums PSI section(s) with bad CRC") }
+    if table.is_none() { file.warnings.push("no program association table") }
+    for r in move program.streams { file.add(move r) }
+    file
+}
+
+/// Ends a stream and puts it with the others.
+fn File.add(mut f: File, move r: Reading) {
+    let Reading { stream, splitter, .. } = move r
+    splitter.finish()
+    stream.skipped = splitter.skipped
+    if splitter.truncated && stream.id is .Transport { pid } { f.warnings.push("PID $pid: more than $MOST_UNITS access units, the rest are not indexed") }
+    let Splitter { units, .. } = move splitter
+    stream.units = move units
+    f.streams.push(move stream)
+}
+
+/// Adds the part of `d` that belongs to the unit, after `skip` bytes. Says whether the unit is whole.
+fn take_part(mut out: Vec<u8>, mut skip: u64, need: u64, d: [u8]) -> bool {
+    let from = std.num.min<u64>(skip, d.len())
+    skip -= from
+    out.push_bytes(d[from..from + std.num.min<u64>(d.len() - from, need - out.len())])
+    out.len() >= need
+}
+
+fn read_transport(packet: u64, sync: u64, s: Stream, u: Unit, mut out: Vec<u8>) needs { container.Source } fails { container.Error } {
+    let .Transport { pid } = s.id else { fail container.Error.Invalid { message: "not a TS stream" } }
+    let (size, need) = (container.Source.size(), u.size.to_u64())
+    let (skip, at) = (u.offset.to_u64(), u.packet)
+    let assembler = Assembler {}
+    let first = true
+    while out.len() < need {
+        let whole = std.num.min<u64>(size.saturating_sub(at) / packet, 512)
+        if whole == 0 { return }
+        let d = container.Source.read_at(at, whole * packet)?
+        for k in 0..whole {
+            let raw = d[k * packet + sync..(k + 1) * packet]
+            let p = match try Packet.read(raw) {
+                .Ok(p) => p
+                .Err(.Sync) => return
+                .Err(.Field) => continue
+            }
+            if p.pid != pid { continue }
+            let carried = raw[p.at..188]
+            // A unit can start in any packet; only the first of a PES packet has a head.
+            let from: u64 = if first && !p.starts { 0 } else { assembler.next(p.starts, carried).1 }
+            first = false
+            if take_part(mut out, mut skip, need, carried[from..]) { return }
+        }
+        at += whole * packet
+    }
+}

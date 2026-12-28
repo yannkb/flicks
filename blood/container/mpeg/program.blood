@@ -1,0 +1,170 @@
+/// Program streams (H.222.0, 2.5; ISO/IEC 11172-1, 2.4.3): packs, the map of the streams, PES packets, and the streams
+/// that DVDs put together in stream 0xBD.
+///
+/// Ported from `crates/mpegts/src/ps.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace container.mpeg
+
+/// How much is read at once.
+const READ: u64 = 1_048_576
+
+/// The part of the file that was read last.
+struct Window { data: Vec<u8> = [], start: u64 = 0, size: u64 }
+
+/// Up to `count` bytes from `at` on; fewer at the end of the file.
+fn Window.peek(mut w: Window, at: u64, count: u64) -> [u8] needs { container.Source } fails { container.Error } {
+    if at >= w.size { return w.data[0..0] }
+    let end = at + std.num.min<u64>(count, w.size - at)
+    if at < w.start || end - w.start > w.data.len() {
+        w.data = container.Source.read_at(at, std.num.min<u64>(w.size - at, std.num.max<u64>(count, READ)))?
+        w.start = at
+    }
+    w.data[at - w.start..end - w.start]
+}
+
+/// How many bytes are before the stream itself, by the number it has in stream 0xBD.
+fn sub_head(sub: u8) -> u64 { if sub >= 0x80 && sub <= 0x8F { 4 } else if sub >= 0xA0 && sub <= 0xAF { 7 } else { 1 } }
+
+/// `kind` is what the map says, or 0.
+fn program_codec(id: u8, sub: Option<u8>, kind: u8, old: bool) -> Codec {
+    let mapped = codec_of(kind, [], false)
+    if !(mapped is .Unknown { .. }) { return mapped }
+    if id >= 0xE0 && id <= 0xEF { return if old { .Mpeg1 } else { .Mpeg2 } }
+    if id >= 0xC0 && id <= 0xDF { return .MpegAudio }
+    if id == 0xBD && sub is .Some(n) {
+        if n >= 0x80 && n <= 0x87 { return .Ac3 }
+        if n >= 0x88 && n <= 0x8F { return .Dts }
+        if n >= 0xA0 && n <= 0xAF { return .PcmDvd }
+        if n >= 0x20 && n <= 0x3F { return .Subtitle { name: "DVD sub-pictures" } }
+    }
+    .Unknown { kind: id }
+}
+
+/// What a DVD says about its sound, after the number of the stream.
+fn read_pcm(d: [u8]) -> Option<Pcm> {
+    if d.len() < 6 || d[5] >> 6 == 3 { return .None }
+    let rates: [u32; 4] = [48000, 96000, 44100, 32000]
+    .Some(Pcm { rate: rates[(d[5] >> 4 & 3).to_u64()], channels: (d[5] & 7).to_u32() + 1, bits: 16 + 4 * (d[5] >> 6).to_u32() })
+}
+
+/// How long the part that starts with `d` is, or `.None` if none does.
+fn part_length(d: [u8]) -> Option<u64> {
+    if d.len() < 6 || d[0] != 0 || d[1] != 0 || d[2] != 1 || d[3] < 0xB9 { return .None }
+    if d[3] == 0xB9 { return .Some(4) }
+    if d[3] == 0xBA {
+        if d[4] >> 6 == 1 { return if d.len() > 13 { .Some(14 + (d[13] & 7).to_u64()) } else { .None } }
+        return if d[4] >> 4 == 2 && d.len() >= 12 { .Some(12) } else { .None }
+    }
+    .Some(6 + (d[4].to_u64() << 8 | d[5].to_u64()))
+}
+
+/// The clock at the start of a pack, in 1/27000000 s.
+fn pack_clock(d: [u8]) -> i64 {
+    if d[4] >> 6 != 1 { return read_time(d, 4) * 300 }
+    let base = (d[4].to_i64() >> 3 & 7) << 30 | (d[4].to_i64() & 3) << 28 | d[5].to_i64() << 20 | d[6].to_i64() >> 3 << 15 | (d[6].to_i64() & 3) << 13 | d[7].to_i64() << 5 | d[8].to_i64() >> 3
+    base * 300 + ((d[8].to_i64() & 3) << 7 | d[9].to_i64() >> 1)
+}
+
+/// Reads which stream has which type.
+fn read_map(d: [u8], mut kinds: Vec<u8>) {
+    if d.len() < 12 { return }
+    let i = 10 + (d[8].to_u64() << 8 | d[9].to_u64())
+    if i + 2 > d.len() { return }
+    let end = std.num.min<u64>(i + 2 + (d[i].to_u64() << 8 | d[i + 1].to_u64()), d.len())
+    i += 2
+    while i + 4 <= end {
+        kinds[d[i + 1].to_u64()] = d[i]
+        i += 4 + (d[i + 2].to_u64() << 8 | d[i + 3].to_u64())
+    }
+}
+
+/// Where the next pack or PES packet starts, from `from` on.
+fn next_part(mut w: Window, from: u64) -> Option<u64> needs { container.Source } fails { container.Error } {
+    let at = from
+    while true {
+        let d = w.peek(at, 65536)?
+        if d.len() < 4 { break }
+        let i: u64 = 0
+        while find_start(d[..d.len() - 1], i) is .Some(k) {
+            if d[k + 3] == 0xBA || d[k + 3] >= 0xBD && d[k + 3] <= 0xEF { return .Some(at + k) }
+            i = k + 1
+        }
+        at += d.len() - 3
+    }
+    .None
+}
+
+fn scan_program(old: bool) -> File needs { container.Source } fails { container.Error } {
+    let size = container.Source.size()
+    let w = Window { size }
+    let file = File { layout: .Program { old } }
+    let streams: Vec<Reading> = []
+    // Where a stream is in them: by its id, and from 256 on by the number it has in stream 0xBD.
+    let places: Vec<u16> = std.Vec.filled(512, NO_STREAM)
+    let kinds: Vec<u8> = std.Vec.filled(256, 0u8)
+    let times = Clock {}
+    let lost: u64 = 0
+    let at: u64 = 0
+    while at < size && size - at >= 4 {
+        let head = w.peek(at, 32)?
+        let .Some(length) = part_length(head) else {
+            lost += 1
+            let .Some(next) = next_part(mut w, at + 1)? else { break }
+            at = next
+            continue
+        }
+        let id = head[3]
+        if id == 0xBA { widen(mut file.clock, pack_clock(head)) } else if id == 0xBC { read_map(w.peek(at, length)?, mut kinds) } else if id == 0xBD || id >= 0xC0 && id <= 0xEF || id == 0xFD {
+            let d = w.peek(at, length)?
+            // Cut off by the end of the file.
+            if d.len() < length { break }
+            if PesHead.read(d) is .Some(h) {
+                let carried = d[std.num.min<u64>(h.length, length)..]
+                let sub: Option<u8> = if id == 0xBD && !carried.is_empty() { .Some(carried[0]) } else { .None }
+                let place = if sub is .Some(n) { 256 + n.to_u64() } else { id.to_u64() }
+                if places[place] == NO_STREAM {
+                    places[place] = streams.len().to_u16()
+                    let kind = kinds[id.to_u64()]
+                    let codec = program_codec(id, sub, kind, old)
+                    let pcm: Option<Pcm> = if codec == .PcmDvd { read_pcm(carried) } else { .None }
+                    let splitter = Splitter.new(codec)
+                    streams.push(Reading { stream: Stream { id: .Program { id, sub }, kind, codec: move codec, pcm }, splitter: move splitter })
+                }
+                let i = places[place].to_u64()
+                streams[i].stream.packets += 1
+                let pts: Option<i64> = if h.pts is .Some(t) { .Some(times.next(t)) } else { .None }
+                let dts: Option<i64> = if h.dts is .Some(t) { .Some(times.next(t)) } else { .None }
+                streams[i].splitter.packet(pts, dts)
+                let skip = if sub is .Some(n) { std.num.min<u64>(sub_head(n), carried.len()) } else { 0 }
+                streams[i].splitter.feed(at, carried[skip..])
+            }
+        }
+        at = at.saturating_add(length)
+    }
+    if lost > 0 { file.warnings.push("resynchronised $lost time(s)") }
+    if streams.is_empty() { fail container.Error.Invalid { message: "program stream without elementary streams" } }
+    for r in move streams { file.add(move r) }
+    file
+}
+
+fn read_program(s: Stream, u: Unit, mut out: Vec<u8>) needs { container.Source } fails { container.Error } {
+    let .Program { id, sub } = s.id else { fail container.Error.Invalid { message: "not a PS stream" } }
+    let (size, need) = (container.Source.size(), u.size.to_u64())
+    let (skip, at) = (u.offset.to_u64(), u.packet)
+    let w = Window { size }
+    while out.len() < need && at < size && size - at >= 4 {
+        let head = w.peek(at, 32)?
+        let .Some(length) = part_length(head) else { return }
+        if head[3] == id {
+            let d = w.peek(at, length)?
+            if PesHead.read(d) is .Some(h) {
+                let carried = d[std.num.min<u64>(h.length, d.len())..]
+                let first: Option<u8> = if carried.is_empty() { .None } else { .Some(carried[0]) }
+                if id != 0xBD || first == sub {
+                    let from = if id == 0xBD && sub is .Some(n) { std.num.min<u64>(sub_head(n), carried.len()) } else { 0 }
+                    let _ = take_part(mut out, mut skip, need, carried[from..])
+                }
+            }
+        }
+        at = at.saturating_add(length)
+    }
+}

@@ -2,7 +2,8 @@
 """films.py DIR: small films of every kind ffmpeg can write to MP4 and MOV, to hold the two readers against each other.
 films.py damage DIR OUT N SEED: N damaged copies of them in one file, each after its length in 4 bytes.
 films.py mkv DIR, films.py mkvdamage DIR OUT N SEED: the same for Matroska and WebM. Films in DIR can also be packs (*.pack).
-films.py mkvpack IN OUT: the films that `mkv write` printed, as a pack. films.py mkvtimes OUT N SEED: films with odd times."""
+films.py mkvpack IN OUT: the films that `mkv write` printed, as a pack. films.py mkvtimes OUT N SEED: films with odd times.
+films.py mpeg DIR, films.py mpegdamage DIR OUT N SEED: the same for transport and program streams."""
 import itertools, os, random, struct, subprocess, sys
 
 VIDEO = {
@@ -199,7 +200,84 @@ def times_mkv(out, n, seed):
             seek = el(0x114D9B74, el(0x4DBB, el(0x53AB, bytes.fromhex("1C53BB6B")) + el(0x53AC, at))); o_ = b + body + seek
             o.write(struct.pack(">I", len(o_)) + o_)
 
+MPEG_VIDEO = {"mpeg2": "-c:v mpeg2video -b:v 400k", "mpeg2i": "-c:v mpeg2video -b:v 400k -flags +ildct+ilme -top 1", "mpeg2b": "-c:v mpeg2video -b:v 400k -bf 2 -g 12", "mpeg1": "-c:v mpeg1video -b:v 400k -bf 2", "h264": "-c:v libx264 -preset ultrafast",
+              "h264b": "-c:v libx264 -preset fast -bf 3 -g 10", "h264i": "-c:v libx264 -preset ultrafast -x264opts tff=1", "hevc": "-c:v libx265 -preset ultrafast -x265-params log-level=error:keyint=10", "mpeg4": "-c:v mpeg4", "none": "-vn"}
+MPEG_AUDIO = {"mp2": "-c:a mp2", "mp2low": "-c:a mp2 -ar 24000 -b:a 64k", "mp3": "-c:a libmp3lame", "mp3low": "-c:a libmp3lame -ar 11025 -ac 1", "aac": "-c:a aac", "latm": "-c:a aac -mpegts_flags latm", "ac3": "-c:a ac3", "ac3six": "-c:a ac3 -ac 6 -ar 44100", "eac3": "-c:a eac3 -b:a 128k", "dts": "-c:a dca -strict -2",
+              "truehd": "-c:a truehd -strict -2", "opus": "-c:a libopus", "bluray": "-c:a pcm_bluray", "dvd": "-c:a pcm_dvd", "two": "-map 0:v -map 1:a -map 1:a -c:a:0 ac3 -c:a:1 mp2 -metadata:s:a:0 language=fre -metadata:s:a:1 language=ger", "none": "-an"}
+MPEG_FILES = {"ts": "-f mpegts", "m2ts": "-f mpegts -mpegts_m2ts_mode 1", "vob": "-f vob", "dvd": "-f dvd", "mpg": "-f mpeg", "mpg2": "-f mpeg -b:a 192k", "svcd": "-f svcd"}
+def make_mpeg(d):
+    os.makedirs(d, exist_ok=True); made = failed = 0
+    def one(name, options):
+        nonlocal made, failed
+        path = f"{d}/{name}"
+        if not os.path.exists(path):
+            ok = subprocess.run(f"nice ffmpeg -v error -y -f lavfi -i testsrc2=s=128x96:r=25:d=1.2 -f lavfi -i sine=440:d=1.2:r=48000 {options} {path}".split(), capture_output=True).returncode == 0
+            if not ok or not os.path.getsize(path): failed += 1; os.path.exists(path) and os.remove(path); return
+        made += 1
+    for (f, fo), (v, vo), (a, ao) in itertools.product(MPEG_FILES.items(), MPEG_VIDEO.items(), MPEG_AUDIO.items()):
+        if (v, a) != ("none", "none") and not (v == "none" and a == "two") and (v in ("mpeg2", "h264", "none") or a in ("mp2", "ac3")): one(f"{v}-{a}.{f}", f"{vo} {ao} {fo}")
+    # Times start again after 95,443.7 s.
+    for v in ("mpeg2b", "h264b"):
+        for f in ("ts", "mpg", "m2ts"): one(f"wrap-{v}.{f}", f"{MPEG_VIDEO[v]} -c:a mp2 -output_ts_offset 95443.2 {MPEG_FILES[f]}")
+    one("programs.ts", "-map 0:v -map 1:a -c:v mpeg2video -c:a mp2 -program title=A:program_num=7:st=0 -program title=B:program_num=9:st=1 -f mpegts"); one("often.ts", "-c:v mpeg2video -c:a mp2 -pat_period 0.01 -f mpegts"); one("eia.ts", "-c:v mpeg2video -c:a ac3 -mpegts_flags system_b -f mpegts")
+    for f in ("mpeg2-mp2", "h264-aac"):
+        b = open(f"{d}/{f}.ts", "rb").read(); open(f"{d}/{f}.204.ts", "wb").write(b"".join(b[i:i + 188] + bytes(16) for i in range(0, len(b), 188)))
+    print(f"{made} films, {failed} not made")
+
+def mpeg_sum(d):
+    x = 0xFFFFFFFF
+    for b in d:
+        x ^= b << 24
+        for _ in range(8): x = (x << 1 ^ 0x04C11DB7 if x & 0x80000000 else x << 1) & 0xFFFFFFFF
+    return x
+def damage_mpeg(d, out, n, seed):
+    r = random.Random(seed); films = [open(f"{d}/{f}", "rb").read() for f in sorted(os.listdir(d))]; films = [b for b in films if len(b) < 150000]
+    def grid(b): return next(((size, sync) for size, sync in ((188, 0), (192, 4), (204, 0)) if len(b) > 5 * size and all(b[sync + k * size] == 0x47 for k in range(5))), None)
+    with open(out, "wb") as o:
+        for _ in range(n):
+            b = bytearray(r.choice(films)); g = grid(b)
+            if r.random() < .3: del b[r.randrange(1000, len(b)):]
+            for _ in range(r.choice((1, 1, 2, 4, 10, 40))):
+                if len(b) < 1000: break
+                what = r.randrange(10)
+                if g:
+                    size, sync = g; at = r.randrange(len(b) // size - 1) * size; p = at + sync
+                    if what < 2:
+                        # A table that says something else, with a sum that is right.
+                        tables = [k for k in range(sync, min(len(b), 400 * size) - 188, size) if b[k + 1] & 0x5F in (0x40, 0x50) and b[k + 2] == 0 and b[k + 3] & 0x30 == 0x10 and b[k + 4] == 0 and b[k + 5] in (0, 2)]
+                        if tables:
+                            k = r.choice(tables[:4]) + 5; m = 3 + ((b[k + 1] & 15) << 8 | b[k + 2])
+                            if 12 < m < 180:
+                                for _ in range(r.choice((1, 1, 3))): b[r.randrange(k + 5, k + m - 4)] = r.choice((0, 2, 5, 6, 0x0F, 0x1B, 0x24, 0x59, 0x81, 0x87, 0xFF, 0x0A, 3, 0x0B, 0x20, 0xC2, 0x85, 0xA0, r.randrange(256)))
+                                if r.random() < .5: b[k + 5] = b[k + 5] & 0xC1 | r.randrange(32) << 1
+                                if r.random() < .3: b[k + m - 4:k + m] = b"\0" * 4; m = min(m + r.randrange(-4, 30), 178); b[k + 1] = 0xB0; b[k + 2] = m - 3
+                                if m > 12: b[k + m - 4:k + m] = mpeg_sum(b[k:k + m - 4]).to_bytes(4, "big")
+                    elif what == 2: b[p + r.randrange(6)] ^= 1 << r.randrange(8)
+                    elif what == 3: del b[at:at + size]
+                    elif what == 4: b[at:at] = b[at:at + size]
+                    elif what == 5: b[at:at] = r.choice((b"\x47", b"\x11")) * r.randrange(1, 800)
+                    elif what == 6: b[p + 4] = r.randrange(256); b[p + 3] |= 0x20
+                    elif what == 7: at = r.randrange(len(b)); del b[at:at + r.randrange(1, 500)]
+                    elif what == 8: other = r.randrange(len(b) // size - 1) * size; b[at:at + size], b[other:other + size] = b[other:other + size], b[at:at + size]
+                if not g or what == 9:
+                    # At a start code: another kind, length or time, or another place.
+                    at = b.find(b"\0\0\1", r.randrange(len(b) - 100))
+                    if at < 0 or at + 40 > len(b): continue
+                    kind = r.randrange(8)
+                    if kind == 0: b[at + 3] = r.choice((0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xC0, 0xE0, 0xB9, 0xFD, 0, 1, 0xB3, 0xB5, 0xB8, 0x65, r.randrange(256)))
+                    elif kind == 1: b[at + r.randrange(3, 24)] = r.choice((0, 0xFF, 0x80, 0x0F, 0x21, 0x31, 0x40, r.randrange(256)))
+                    elif kind == 2: b[at + 4:at + 6] = r.randbytes(2)
+                    elif kind == 3: del b[at:at + r.randrange(1, 30)]
+                    elif kind == 4: b[at:at] = r.randbytes(r.randrange(1, 60))
+                    elif kind == 5: b[at:at] = b[at:at + r.randrange(4, 3000)]
+                    elif kind == 6: b[at + 9:at + 14] = r.randbytes(5)
+                    # A map that names the streams.
+                    else: m = b"".join(bytes((r.choice((2, 3, 6, 0x0F, 0x1B, 0x81, 0x80, r.randrange(256))), r.choice((0xE0, 0xC0, 0xBD, 0xC1)), 0, r.choice((0, 0, 2)))) for _ in range(r.randrange(5))); m = b"\xE0\xFF" + bytes((0, r.choice((0, 0, 1, 9)))) + struct.pack(">H", len(m) + r.choice((0, 0, 4))) + m + bytes(4); b[at:at] = b"\0\0\1\xBC" + struct.pack(">H", len(m)) + m
+            o.write(struct.pack(">I", len(b)) + b)
+
 if sys.argv[1] == "mkv": make_mkv(sys.argv[2])
+elif sys.argv[1] == "mpeg": make_mpeg(sys.argv[2])
+elif sys.argv[1] == "mpegdamage": damage_mpeg(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
 elif sys.argv[1] == "mkvdamage": damage_mkv(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
 elif sys.argv[1] == "mkvpack": pack_mkv(sys.argv[2], sys.argv[3])
 elif sys.argv[1] == "mkvtimes": times_mkv(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))

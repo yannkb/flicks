@@ -1,0 +1,460 @@
+/// Ported from the tests in `crates/mpegts/src`: a small writer makes streams whose units are known.
+namespace container.mpeg
+
+fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+fn repeated(b: u8, n: u64) -> Vec<u8> { [b for _ in 0..n] }
+
+/// A time as a PES packet has it.
+fn time_bytes(mark: u8, t: i64) -> Vec<u8> { [mark << 4 | (t >> 30 & 7).to_u8() << 1 | 1, (t >> 22).to_u8(), (t >> 15 & 0x7F).to_u8() << 1 | 1, (t >> 7).to_u8(), (t & 0x7F).to_u8() << 1 | 1] }
+
+/// A PES packet. If `bounded`, it says how long it is.
+fn pes(id: u8, pts: Option<i64>, dts: Option<i64>, d: [u8], bounded: bool) -> Vec<u8> {
+    let (h, flags) = (Vec<u8>.new(), 0u8)
+    if pts is .Some(p) {
+        flags = if dts.is_some() { 0xC0 } else { 0x80 }
+        h.push_bytes(time_bytes(if dts.is_some() { 3 } else { 2 }, p))
+        if dts is .Some(t) { h.push_bytes(time_bytes(1, t)) }
+    }
+    let n = if bounded { 3 + h.len() + d.len() } else { 0 }
+    joined([[0u8, 0, 1, id, (n >> 8).to_u8(), n.to_u8(), 0x80, flags, h.len().to_u8()], h, d.to_vec()])
+}
+
+/// Writes a transport stream.
+struct Writer { out: Vec<u8> = [], counts: Vec<u8>, disc: bool }
+
+fn Writer.new(disc: bool) -> Writer { Writer { counts: std.Vec.filled(8192, 0u8), disc } }
+
+/// A packet with the start of `d`. Says how much of it.
+fn Writer.packet(mut w: Writer, pid: u16, starts: bool, d: [u8]) -> u64 {
+    let n = std.num.min<u64>(d.len(), 184)
+    let count = w.counts[pid.to_u64()]
+    w.counts[pid.to_u64()] = count + 1 & 15
+    if w.disc { w.out.push_bytes([0u8, 0, 0, 0]) }
+    w.out.push_bytes([0x47u8, (if starts { 0x40u8 } else { 0 }) | (pid >> 8).to_u8(), pid.to_u8(), (if n < 184 { 0x30u8 } else { 0x10 }) | count])
+    if n < 184 {
+        w.out.push_byte((183 - n).to_u8())
+        if n < 183 {
+            w.out.push_byte(0)
+            w.out.push_bytes(repeated(0xFF, 182 - n))
+        }
+    }
+    w.out.push_bytes(d[..n])
+    n
+}
+
+fn Writer.section(mut w: Writer, pid: u16, d: [u8]) {
+    let x = joined([[0u8], d.to_vec()])
+    x.push_u32_be(section_sum(d))
+    let _ = w.packet(pid, true, x)
+}
+
+/// The tables for program 1, with a stream of each type and pid.
+fn Writer.tables(mut w: Writer, streams: Vec<(u8, u16)>) {
+    w.section(0, [0u8, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE1, 0])
+    let d: Vec<u8> = [2, 0xB0, (13 + 5 * streams.len()).to_u8(), 0, 1, 0xC1, 0, 0, 0xE1, 0, 0xF0, 0]
+    for s in streams { d.push_bytes([s.0, 0xE0 | (s.1 >> 8).to_u8(), s.1.to_u8(), 0xF0, 0]) }
+    w.section(0x100, d)
+}
+
+fn Writer.pes(mut w: Writer, pid: u16, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len() { at += w.packet(pid, at == 0, d[at..]) }
+}
+
+/// A coded picture of MPEG-2, with its headers if it is an I, or two fields.
+fn picture(coding: u8, order: u64, fields: bool, filling: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    if coding == 1 { d.push_bytes([0u8, 0, 1, 0xB3, 0x14, 0, 0xF0, 0x13, 0xFF, 0xFF, 0xE0, 0x18, 0, 0, 1, 0xB8, 0, 8, 0, 0x40]) }
+    for i in 0u64..if fields { 2 } else { 1 } {
+        let structure: u8 = if fields { (i + 1).to_u8() } else { 3 }
+        d.push_bytes([0u8, 0, 1, 0, (order >> 2).to_u8(), ((order & 3) << 6).to_u8() | coding << 3, 0xFF, 0xF8, 0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF0 | structure, 0x80, 0x80, 0, 0, 1, 1])
+        for k in 0..filling { d.push_byte((k % 200).to_u8() | 0x10) }
+    }
+    d
+}
+
+/// A frame of MPEG audio, layer 2: 48 kHz, 192 kbit/s, 576 bytes.
+fn sound(k: u64) -> Vec<u8> { joined([[0xFFu8, 0xFD, 0xA4, 0], [i.to_u8() ^ k.to_u8() for i in 0..572u64]]) }
+
+fn adts(k: u8) -> Vec<u8> { joined([[0xFFu8, 0xF1, 0x50, 0x80, 0x0C, 0x9F, 0xFC], repeated(k, 93)]) }
+
+fn whole(d: [u8]) -> File fails { container.Error } { provide { container.Source.Memory(d) } { open()? } }
+
+fn units(f: File, d: [u8], stream: u64) -> Vec<Vec<u8>> fails { container.Error } {
+    provide { container.Source.Memory(d) } {
+        let out: Vec<Vec<u8>> = []
+        for i in 0..f.streams[stream].units.len() { out.push(f.read(stream, i)?) }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- parts
+
+test "which kind of file" {
+    assert sniff([0u8, 0, 1, 0xBA, 0x44]) == .Some(.Program { old: false }) && sniff([0u8, 0, 1, 0xBA, 0x21]) == .Some(.Program { old: true })
+    assert sniff([0u8, 0, 0, 0, 1, 0xBA, 0x44]) == .Some(.Program { old: false })
+    assert sniff([0u8, 0, 1, 0xB3, 0x44]).is_none() && sniff([]).is_none() && sniff([0u8, 0, 1, 0xBA]).is_none()
+    for x in [(188u64, 0u64), (192, 4), (204, 0)] {
+        let d = repeated(0, 5 * x.0 + 20)
+        for k in 0..5 { d[7 + x.1 + k * x.0] = 0x47 }
+        assert sniff(d) == .Some(.Transport { packet: x.0, sync: x.1 })
+    }
+}
+
+test "heads of PES packets" {
+    let (pts, dts) = (0x1_2345_6789i64, 0x8765_4321i64)
+    let d = joined([[0u8, 0, 1, 0xE0, 0, 0, 0x80, 0xC0, 10], time_bytes(3, pts), time_bytes(1, dts), [0xAAu8]])
+    assert PesHead.read(d) == .Some(PesHead { length: 19, pts: .Some(pts), dts: .Some(dts) })
+    assert PesHead.read(d[..18]).is_none()
+    // MPEG-1, with filling and the size of a buffer.
+    let old = joined([[0u8, 0, 1, 0xC0, 0, 20, 0xFF, 0xFF, 0x40, 0x20], time_bytes(2, 90000)])
+    assert PesHead.read(old) == .Some(PesHead { length: 15, pts: .Some(90000) })
+    for n in 0..old.len() { assert PesHead.read(old[..n]).is_none() }
+    assert PesHead.read([0u8, 0, 1, 0xC0, 0, 1, 0x0F]) == .Some(PesHead { length: 7 })
+    assert PesHead.read([0u8, 0, 1, 0xBE, 0, 4]) == .Some(PesHead { length: 6 })
+    assert PesHead.read(joined([[0u8, 0, 1, 0xC0, 0, 20], repeated(0xFF, 17), [0x0Fu8]])).is_none()
+    assert PesHead.read(joined([[0u8, 0, 1, 0xC0, 0, 20], repeated(0xFF, 16), [0x0Fu8]])).is_some()
+}
+
+test "sums of tables" {
+    assert section_sum(b"123456789") == 0x0376_E6E7 && section_sum([]) == 0xFFFF_FFFF
+    let d: Vec<u8> = [(i * 37 % 251).to_u8() for i in 0..40u64]
+    d.push_u32_be(section_sum(d))
+    assert section_sum(d) == 0
+}
+
+test "times go on after 33 bits" {
+    let c = Clock {}
+    let near = WRAP - 3000
+    assert c.next(near) == near && c.next(600) == WRAP + 600 && c.next(near + 1000) == near + 1000 && c.next(4200) == WRAP + 4200
+}
+
+test "heads of frames of sound" {
+    assert MpegHead.read([0xFFu8, 0xFD, 0xA4, 0]) == .Some(MpegHead { length: 576, rate: 48000, samples: 1152 })
+    assert MpegHead.read([0xFFu8, 0xFB, 0x92, 0]) == .Some(MpegHead { length: 418, rate: 44100, samples: 1152 })
+    assert MpegHead.read([0xFFu8, 0xF3, 0x84, 0]) == .Some(MpegHead { length: 192, rate: 24000, samples: 576 })
+    assert ac3_length(0, 30) == .Some(1792) && ac3_length(1, 21) == .Some(836) && ac3_length(2, 0) == .Some(192) && ac3_length(3, 0).is_none() && ac3_length(0, 38).is_none()
+    assert FrameInfo.read(.AacAdts, adts(0)) == .Some(FrameInfo { rate: 44100, channels: 2, samples: 1024, variant: 2 }) && frame_length(.AacAdts, adts(0)) == .Some(100)
+    // The byte that says how many channels isn't there.
+    assert FrameInfo.read(.Ac3, [0x0Bu8, 0x77, 0, 0, 0x1E, 0x40]).is_none() && FrameInfo.read(.Ac3, [0x0Bu8, 0x77, 0, 0, 0x1E, 0x40, 0]).is_none()
+    assert FrameInfo.read(.Ac3, [0x0Bu8, 0x77, 0, 0, 0x1E, 0x40, 0xE1, 0]) == .Some(FrameInfo { rate: 48000, channels: 6, samples: 1536, variant: 8 })
+    // The fourth half rate doesn't exist.
+    assert FrameInfo.read(.Eac3, [0x0Bu8, 0x77, 0, 7, 0xF0, 128]).is_none()
+    assert FrameInfo.read(.Eac3, [0x0Bu8, 0x77, 0, 7, 0xE0, 128]) == .Some(FrameInfo { rate: 16000, channels: 2, samples: 1536, variant: 16 })
+    assert frame_length(.Dts, adts(0)).is_none() && FrameInfo.read(.H264, adts(0)).is_none()
+}
+
+/// A frame of E-AC-3, 16 bytes: six blocks, two channels.
+fn eac3(kind: u8) -> Vec<u8> { joined([[0x0Bu8, 0x77, kind << 6, 7, 0x34, 128], repeated(0, 10)]) }
+
+test "more channels go with the frame before" {
+    let s = Splitter.new(.Eac3)
+    let d = joined([eac3(0), eac3(1), eac3(0), eac3(1)])
+    s.feed(0, d)
+    s.finish()
+    assert [u.size for u in s.units] == [32u32, 32] && FrameInfo.read(.Eac3, d) is .Some(i) && i.samples == 1536
+    assert !joins([0x0Bu8, 0x77, 0x40, 0, 0, 64], 0)
+}
+
+test "noise makes no units" {
+    let s = Splitter.new(.Eac3)
+    let d: Vec<u8> = []
+    for _ in 0..10000 { d.push_bytes([0x0Bu8, 0x77, 0, 1]) }
+    s.feed(0, d)
+    s.finish()
+    assert s.units.is_empty() && s.skipped > 39990
+}
+
+test "units are limited" {
+    let s = Splitter.new(.Eac3)
+    s.most = 10
+    for i in 0..100 { s.feed(i * 188, eac3(0)) }
+    s.finish()
+    assert s.units.len() == 10 && s.truncated && s.chunks.len() <= 3
+}
+
+test "a unit for each packet" {
+    for c in [Codec.PcmBluray, .Unknown { kind: 0x99 }] {
+        let s = Splitter.new(c)
+        for k in 0..5000 {
+            s.packet(.Some(k.to_i64()), .None)
+            s.feed(k * 188, repeated(0x11, 184))
+        }
+        s.finish()
+        assert s.chunks.is_empty() && s.marks.len() <= 4 * MARKS && s.units.len() == 5000
+        for k in 0..5000 { assert s.units[k].packet == k * 188 && s.units[k].offset == 0 && s.units[k].pts == .Some(k.to_i64()) && s.units[k].key }
+    }
+}
+
+test "codecs by type" {
+    assert codec_of(6, [0x6Au8, 0], false) == .Ac3 && codec_of(6, [5u8, 4, 'E', 'A', 'C', '3'], false) == .Eac3 && codec_of(6, [5u8, 4, 'D', 'T', 'S', '2'], false) == .Dts
+    assert codec_of(6, [0x59u8, 0], false).kind() == .Subtitle && codec_of(6, [0x59u8], false) == .Unknown { kind: 6 }
+    assert codec_of(0x80, [], true) == .PcmBluray && codec_of(0x80, [], false) == .Mpeg2 && codec_of(0x83, [], false) == .Unknown { kind: 0x83 } && codec_of(0x1B, [], true) == .H264
+    assert Codec.Unknown { kind: 6 }.name() == "stream type 0x06"
+    assert language_of([0x52u8, 1, 0, 0x0A, 4, 'f', 'r', 'e', 0]) == .Some("fre") && language_of([0x0Au8, 4, 'f', 'r']).is_none() && language_of([0x0Au8, 3, ' ', ' ', ' ']).is_none()
+    // Blanks that aren't ASCII, and one that is but is rare.
+    assert language_of([0x0Au8, 3, 0x0B, 'a', 'b']) == .Some("ab") && language_of([0x0Au8, 3, 0xC2, 0xA0, 'a']) == .Some("a") && language_of([0x0Au8, 3, 0xC2, 0x85, ' ']).is_none()
+    assert language_of([0x0Au8, 3, 0xE2, 0x80, 0x83]).is_none() && language_of([0x0Au8, 3, 0xC3, 0xA9, ' ']) == .Some("é") && language_of([0x0Au8, 3, 'a', ' ', 'b']) == .Some("a b")
+}
+
+// ---------------------------------------------------------------- transport streams
+
+test "a transport stream gives back its units" {
+    for disc in [false, true] {
+        let w = Writer.new(disc)
+        w.tables([(2, 0x1011), (3, 0x1100)])
+        // As they are decoded: I, P, and two B shown before it.
+        let made: [(u8, u64, bool); 4] = [(1, 0, false), (2, 3, false), (3, 1, true), (3, 2, false)]
+        let pictures: Vec<Vec<u8>> = [picture(made[k].0, made[k].1, made[k].2, 300 + 97 * k) for k in 0..4]
+        for k in 0..4 {
+            w.pes(0x1011, pes(0xE0, .Some(90000 + made[k].1.to_i64() * 3600), if made[k].0 == 3 { .None } else { .Some(86400 + k.to_i64() * 3600) }, pictures[k], false))
+            // Two frames in each packet. The second has no time of its own.
+            w.pes(0x1100, pes(0xC0, .Some(90000 + 4320 * k.to_i64()), .None, joined([sound(2 * k), sound(2 * k + 1)]), true))
+        }
+        let f = whole(w.out)?
+        assert f.layout == .Transport { packet: if disc { 192 } else { 188 }, sync: if disc { 4 } else { 0 } }
+        assert f.warnings.is_empty() && f.program == .Some(1) && f.find(.Video) == .Some(0) && f.find(.Audio) == .Some(1) && f.find(.Subtitle).is_none()
+        assert units(f, w.out, 0)? == pictures
+        let s = f.streams[0]
+        assert s.codec == .Mpeg2 && s.id == .Transport { pid: 0x1011 } && s.packets == 4 && s.pts_range() == .Some((90000, 100800))
+        for k in 0..4 {
+            let u = s.units[k]
+            assert u.pts == .Some(90000 + made[k].1.to_i64() * 3600) && u.key == (made[k].0 == 1) && u.disposable == (made[k].0 == 3)
+            assert u.picture is .Some(p) && p.coding == made[k].0 && p.order.to_u64() == made[k].1 && p.structure == (if k == 2 { 1 } else { 3 }) && p.sequence == (k == 0) && p.group == (k == 0) && p.closed == (k == 0)
+        }
+        assert units(f, w.out, 1)? == [sound(k) for k in 0..8]
+        for k in 0..8 { assert f.streams[1].units[k].pts == (if k % 2 == 0 { .Some(90000 + 2160 * k.to_i64()) } else { .None }) }
+        provide { container.Source.Memory(w.out) } {
+            assert (try f.read(0, 4)).is_err() && (try f.read(2, 0)).is_err()
+        }
+    }
+}
+
+test "what isn't a PES packet doesn't count" {
+    for goes_on in [false, true] {
+        let w = Writer.new(false)
+        w.tables([(0x0F, 0x1100)])
+        let _ = w.packet(0x1100, true, repeated(0x55, 184))
+        for k in 0..10 { let _ = w.packet(0x1100, false, adts(k.to_u8())) }
+        if goes_on { w.pes(0x1100, pes(0xC0, .Some(9000), .None, adts(2), true)) }
+        let f = whole(w.out)?
+        assert [u.pts for u in f.streams[0].units] == (if goes_on { [Option.Some(9000i64)] } else { [] })
+    }
+}
+
+test "a packet without content doesn't end what is going on" {
+    let w = Writer.new(false)
+    w.tables([(3, 0x1100)])
+    let d = pes(0xC0, .Some(9000), .None, joined([sound(0), sound(1)]), true)
+    let _ = w.packet(0x1100, true, d[..184])
+    w.out.push_bytes(joined([[0x47u8, 0x51, 0, 0x21, 183, 0], repeated(0xFF, 182)]))
+    let at: u64 = 184
+    while at < d.len() { at += w.packet(0x1100, false, d[at..]) }
+    let f = whole(w.out)?
+    assert units(f, w.out, 0)? == [sound(0), sound(1)] && f.streams[0].units[0].pts == .Some(9000)
+}
+
+test "a unit that is too large isn't read" {
+    let f = File { layout: .Transport { packet: 188, sync: 0 }, streams: [Stream { id: .Transport { pid: 256 }, kind: 0x1B, codec: .H264, units: [Unit { size: std.u32.MAX }, Unit { size: 5 }] }] }
+    provide { container.Source.Memory([]) } {
+        assert (try f.read(0, 0)) == .Err(container.Error.Invalid { message: "unit 0 is 4294967295 bytes (limit 134217728)" })
+        assert (try f.read(0, 1)) == .Err(container.Error.Invalid { message: "unit 1 truncated (0 of 5 bytes)" })
+    }
+}
+
+/// Memory that says how much was read from it.
+layer Counted(d: [u8], reads: std.sync.Atomic<u64>): container.Source {
+    fn size() -> u64 { d.len() }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+        reads.fetch_add(count, .Relaxed)
+        d[at..at + count].to_vec()
+    }
+}
+
+fn open_counted(d: [u8], reads: std.sync.Atomic<u64>) -> File fails { container.Error } { provide { Counted(d, reads) } { open()? } }
+
+test "damage is read once" {
+    // Packets that say more than fits, and a sync byte in each 189 that never makes five in a row.
+    let (long, noise) = (Vec<u8>.new(), Vec<u8>.new())
+    for i in 0..1504 { noise.push_byte(if i % 188 == 0 { 0x47 } else { 0 }) }
+    for _ in 0..3000 {
+        long.push_bytes(joined([[0x47u8, 0x11, 0, 0x30], repeated(0xFF, 184)]))
+        noise.push_byte(0x47)
+        noise.push_bytes(repeated(0x11, 188))
+    }
+    for x in [(long, "3000 packet(s) with an invalid adaptation field"), (noise, "lost packet sync 1 time(s)")] {
+        let reads = std.sync.Atomic.new(0u64)
+        let f = open_counted(x.0, reads)?
+        assert f.warnings.contains(x.1) && f.streams.is_empty()
+        assert reads.load(.Relaxed) <= 4 * x.0.len()
+    }
+}
+
+test "packets line up again after something else" {
+    for disc in [false, true] {
+        let size: u64 = if disc { 192 } else { 188 }
+        // Around the end of the first block that is read.
+        for x in [(0u64, 100u64), (1, 37), (2, 188), (3, 301), (5, 5), (8, 1000)] {
+            let w = Writer.new(disc)
+            w.out.push_bytes([0x11u8, 0x47, 0x22])
+            w.tables([(2, 0x1011)])
+            let made: Vec<Vec<u8>> = []
+            let placed = false
+            while made.len() < 3000 || !placed {
+                if !placed && w.out.len() >= (BLOCK - x.0) * size {
+                    for i in 0..x.1 { w.out.push_byte(if i == 3 { 0x47 } else { 0x10 + (i % 7).to_u8() }) }
+                    placed = true
+                }
+                let k = made.len()
+                let p = picture(if k == 0 { 1 } else { 2 }, k % 1000, false, 40 + k % 300)
+                w.pes(0x1011, pes(0xE0, .Some(90000 + 3600 * k.to_i64()), .None, p, false))
+                made.push(move p)
+            }
+            assert w.out.len() > (BLOCK + 4) * size
+            let f = whole(w.out)?
+            assert f.warnings.len() == 1 && f.warnings[0].starts_with("lost packet sync") && f.streams[0].units.len() == made.len()
+            provide { container.Source.Memory(w.out) } {
+                for k in 0..made.len() {
+                    assert f.streams[0].units[k].pts == .Some(90000 + 3600 * k.to_i64())
+                    if k % 50 == 0 || k > made.len() - 20 { assert f.read(0, k)? == made[k] }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- program streams
+
+const PACK: [u8; 14] = [0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8]
+const OLD_PACK: [u8; 12] = [0, 0, 1, 0xBA, 0x21, 0, 1, 0, 1, 0x80, 0, 1]
+
+test "a program stream gives back its units" {
+    let made: Vec<Vec<u8>> = [picture(if k == 0 { 1 } else { 2 }, k, k == 3, 2500 + 300 * k) for k in 0..5]
+    let all = joined(made.clone())
+    let (d, at, packs) = (Vec<u8>.new(), 0u64, 0u64)
+    while at < all.len() {
+        d.push_bytes(PACK)
+        let n = std.num.min<u64>(all.len() - at, 2000)
+        // It has a time if a picture starts in it.
+        let (time, start) = (Option<i64>.None, 0u64)
+        for k in 0..5 {
+            if time.is_none() && start >= at && start < at + n { time = .Some(3600 * k.to_i64()) }
+            start += made[k].len()
+        }
+        d.push_bytes(pes(0xE0, time, .None, all[at..at + n], true))
+        at += n
+        packs += 1
+        // A frame of AC-3 in the first stream a DVD puts in 0xBD, after 4 bytes, and sound without a codec.
+        d.push_bytes(pes(0xBD, .Some(1000 + 2880 * packs.to_i64()), .None, joined([[0x80u8, 1, 0, 1, 0x0B, 0x77, 0, 0, 30, 0x40], repeated(packs.to_u8(), 1786)]), true))
+        d.push_bytes(pes(0xBD, .None, .None, [0xA0u8, 1, 0, 1, 0, 0x91, 0x80, 7, 7], true))
+    }
+    d.push_bytes([0u8, 0, 1, 0xB9])
+    let f = whole(d)?
+    assert f.layout == .Program { old: false } && f.find(.Video) == .Some(0) && f.clock.is_some()
+    assert units(f, d, 0)? == made
+    for k in 0..5 { assert f.streams[0].units[k].pts == .Some(3600 * k.to_i64()) }
+    let s = f.streams[1]
+    assert s.codec == .Ac3 && s.id == .Program { id: 0xBD, sub: .Some(0x80) } && s.units.len() == packs
+    let sounds = units(f, d, 1)?
+    for i in 0..packs { assert sounds[i].len() == 1792 && sounds[i][0] == 0x0B && sounds[i][1791] == i.to_u8() + 1 }
+    assert f.streams[2].codec == .PcmDvd && f.streams[2].pcm == .Some(Pcm { rate: 96000, channels: 2, bits: 24 }) && units(f, d, 2)?[0] == [7u8, 7]
+}
+
+/// Two streams of sound in packets as large as they get, over more than two reads.
+fn large(old: bool, count: u64) -> Vec<u8> {
+    let (a, b) = (joined([sound(k) for k in 0..count]), joined([sound(k ^ 0x55) for k in 0..count]))
+    let (d, at) = (Vec<u8>.new(), 0u64)
+    while at < a.len() {
+        let end = std.num.min<u64>(at + 60000, a.len())
+        for x in [(0xC0u8, a[at..end]), (0xC1, b[at..end])] {
+            if old { d.push_bytes(OLD_PACK) } else { d.push_bytes(PACK) }
+            d.push_bytes(pes(x.0, .None, .None, x.1, true))
+        }
+        at = end
+    }
+    d.push_bytes([0u8, 0, 1, 0xB9])
+    d
+}
+
+test "a program stream of several reads" {
+    for old in [false, true] {
+        let d = large(old, 2000)
+        assert d.len() > 2 * READ
+        let f = whole(d)?
+        assert f.layout == .Program { old } && f.streams.len() == 2
+        for s in 0..2 {
+            assert f.streams[s].units.len() == 2000
+            for i in 0..100 { provide { container.Source.Memory(d) } { assert f.read(s, i * 20 + 19)? == sound((i * 20 + 19) ^ s * 0x55) } }
+        }
+        for cut in [d.len() - 1, d.len() - 4, d.len() - 30000, d.len() - 61000, 100000, READ] {
+            let g = whole(d[..cut])?
+            for s in 0..g.streams.len() {
+                let n = g.streams[s].units.len()
+                provide { container.Source.Memory(d[..cut]) } { for i in 0..n / 50 { assert g.read(s, i * 50)? == sound(i * 50 ^ s * 0x55) } }
+            }
+        }
+    }
+}
+
+test "a map of the streams" {
+    let map: Vec<u8> = [0, 0, 1, 0xBC, 0, 18, 0xE0, 0xFF, 0, 0, 0, 8, 0x1B, 0xE0, 0, 0, 0x0F, 0xC0, 0, 0, 0, 0, 0, 0]
+    let d = joined([PACK.to_vec(), map, pes(0xE0, .Some(0), .None, [0u8, 0, 1, 0x65, 1, 2, 3], true), pes(0xC0, .Some(0), .None, adts(1), true)])
+    let f = whole(d)?
+    assert f.streams[0].codec == .H264 && f.streams[0].kind == 0x1B && f.streams[0].units[0].key && f.streams[1].codec == .AacAdts
+    assert units(f, d, 1)? == [adts(1)]
+}
+
+// ---------------------------------------------------------------- damage
+
+/// Reads all units, right or not.
+fn exercise(d: [u8]) -> bool {
+    provide { container.Source.Memory(d) } {
+        let .Ok(f) = try open() else { return false }
+        for s in 0..f.streams.len() {
+            for i in 0..f.streams[s].units.len() { if (try f.read(s, i)) is .Ok(x) { let _ = FrameInfo.read(f.streams[s].codec, x) } }
+            let _ = f.streams[s].pts_range()
+        }
+    }
+    true
+}
+
+test "damaged streams never end the program" {
+    let w = Writer.new(false)
+    w.tables([(2, 0x1011), (0x0F, 0x1100), (0x1B, 0x1200)])
+    let program: Vec<u8> = []
+    for k in 0..6 {
+        let time: Option<i64> = .Some(3600 * k.to_i64())
+        let p = picture(if k == 0 { 1 } else { 3 }, k, k % 2 == 1, 400)
+        w.pes(0x1011, pes(0xE0, time, .None, p, false))
+        w.pes(0x1100, pes(0xC0, time, .None, adts(0x21), true))
+        w.pes(0x1200, pes(0xE1, time, .None, [0u8, 0, 0, 1, 9, 0xF0, 0, 0, 1, 0x65, 0x88, 1, 2, 3], false))
+        if k < 3 { program.push_bytes(PACK) } else { program.push_bytes(OLD_PACK) }
+        program.push_bytes(pes(0xE0, time, .None, p, true))
+        program.push_bytes(pes(0xBD, time, .None, joined([[0x80u8, 1, 0, 1], eac3(0)]), true))
+    }
+    let f = whole(w.out)?
+    assert f.streams.len() == 3 && f.streams[1].units.len() == 6 && f.streams[2].units.all { u => u.key }
+    let (state, good) = (0x4D50_4547u64, 0u64)
+    for d in [w.out.clone(), move program] {
+        assert exercise(d)
+        for n in 0..d.len() / 7 { exercise(d[..n * 7]) }
+        for n in 0..64 { exercise(d[..n]) }
+        for _ in 0..2000 {
+            let x = d.clone()
+            for _ in 0..8 {
+                state = state ^ state >> 12
+                state = state ^ state << 25
+                state = state ^ state >> 27
+                let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                x[(r >> 8) % x.len()] = r.to_u8()
+            }
+            if exercise(x) { good += 1 }
+        }
+    }
+    assert good > 2000
+}

@@ -18,7 +18,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | Step | Crates | Rust lines | Open licence | State |
 |---|---|---|---|---|
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
-| 2 | `mpegts`, `testkit` | 3,943 | yes | |
+| 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
@@ -55,5 +55,20 @@ Matroska and WebM, against the same functions in Rust:
 - A film of 2 hours with 496,938 frames opens in 2.2 ms (Rust 1.3), is indexed in 51 ms (Rust 60), and all its frames are read in 67 ms (Rust 444).
 
 Differences on purpose: films are written in memory only, a tick longer than 2^32 ns is refused when writing, the default duration of a frame times its place in a block stops at 2^64 ticks, and the texts of I/O errors.
+
+Transport and program streams, against the same functions in Rust:
+
+- 324 films ffmpeg makes (7 kinds of file, 9 video and 15 audio codecs) and 120,000 damaged copies read the same: streams, units, times, warnings and errors. None ends the program.
+- The heads of 3,000,000 random frames of sound read the same.
+- 20,000 made-up language names read the same.
+- A transport stream of 2 hours (243 MB) opens in 88 ms (Rust 99), a program stream (601 MB) in 225 ms (Rust 242).
+
+Differences on purpose: clocks stop at 2^63 instead of starting again, and the texts of errors.
+
+Bugs of the Rust reader that the port still has, so that both can be compared. To fix once the Rust half is gone:
+
+- A unit has wrong bytes when the head of its PES packet goes over two transport packets: the rest of the head is taken for content.
+- A unit with garbage between its packets can't be read, though the scan finds its end.
+- A transport packet sent twice, which H.222.0 allows, counts twice (seen in the code, not tried).
 
 `compare/films.py` makes and damages the films.

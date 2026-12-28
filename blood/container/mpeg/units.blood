@@ -1,0 +1,480 @@
+/// Cuts a stream into pictures and frames of sound while the file is read.
+///
+/// The bytes of a stream come in chunks: what one packet carries. A unit remembers the packet its first byte came in.
+/// To find where a unit starts takes a few bytes more than one chunk, so only the last chunks are kept in mind.
+///
+/// Ported from `crates/mpegts/src/es.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace container.mpeg
+
+/// The most units in a stream: 47 hours of AAC. It keeps a file made to do harm from taking all memory.
+const MOST_UNITS: u64 = 8_388_608
+
+@derive(Copy, Eq)
+enum Way {
+    /// A coded picture, or two fields that make one.
+    Pictures
+    /// H.264 or HEVC: what comes in a PES packet with a time.
+    Nals { hevc: bool }
+    Sound { sync: Sync }
+    /// Each PES packet.
+    Packets
+}
+
+@derive(Copy, Eq)
+enum Sync { Mpeg, Adts, Loas, Ac3 }
+
+fn Sync.of(c: Codec) -> Option<Sync> { match c { .MpegAudio => .Some(.Mpeg), .AacAdts => .Some(.Adts), .AacLatm => .Some(.Loas), .Ac3 | .Eac3 => .Some(.Ac3), _ => .None } }
+
+fn Way.of(c: Codec) -> Way {
+    if Sync.of(c) is .Some(sync) { return .Sound { sync } }
+    match c { .Mpeg1 | .Mpeg2 => .Pictures, .H264 => .Nals { hevc: false }, .Hevc => .Nals { hevc: true }, _ => .Packets }
+}
+
+// ---------------------------------------------------------------- heads of frames of sound
+
+const AC3_RATES: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+/// Channels by how they are placed, without the one for low sounds.
+const AC3_CHANNELS: [u32; 8] = [2, 1, 2, 3, 3, 4, 4, 5]
+
+/// How many bytes a frame of AC-3 takes, by the two numbers in its head (A/52, table 5.18).
+fn ac3_length(rate: u8, size: u8) -> Option<u64> {
+    if rate > 2 || size / 2 > 18 { return .None }
+    let kbps = AC3_RATES[(size / 2).to_u64()]
+    .Some(2 * match rate { 0 => kbps * 2, 1 => kbps * 96000 / 44100 + (size & 1).to_u64(), _ => kbps * 3 })
+}
+
+/// In kbit/s: MPEG-1 layers 1, 2 and 3, then MPEG-2 layer 1, and layers 2 and 3.
+const MPEG_RATES: [[u64; 15]; 5] = [[0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448], [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384], [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256], [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]]
+
+@derive(Copy, Eq, Show)
+struct MpegHead { length: u64, rate: u32, samples: u32 }
+
+/// The head of a frame of MPEG audio (ISO/IEC 11172-3, 2.4.2.3).
+fn MpegHead.read(d: [u8]) -> Option<MpegHead> {
+    if d.len() < 4 || d[0] != 0xFF || d[1] & 0xE0 != 0xE0 { return .None }
+    // 0 is MPEG-2.5, 2 MPEG-2, 3 MPEG-1. Layers go down from 3, which is the first.
+    let (version, layer, kbps, rate) = (d[1] >> 3 & 3, d[1] >> 1 & 3, d[2] >> 4, d[2] >> 2 & 3)
+    if version == 1 || layer == 0 || kbps == 0 || kbps == 15 || rate == 3 { return .None }
+    let hz = match rate { 0 => 44100u64, 1 => 48000, _ => 32000 } / match version { 3 => 1, 2 => 2, _ => 4 }
+    let table: u64 = if version == 3 { 3 - layer.to_u64() } else if layer == 3 { 3 } else { 4 }
+    let bits = MPEG_RATES[table][kbps.to_u64()] * 1000
+    let more = (d[2] >> 1 & 1).to_u64()
+    if layer == 3 { return .Some(MpegHead { length: (12 * bits / hz + more) * 4, rate: hz.to_u32(), samples: 384 }) }
+    let samples: u64 = if layer == 1 && version != 3 { 576 } else { 1152 }
+    .Some(MpegHead { length: samples / 8 * bits / hz + more, rate: hz.to_u32(), samples: samples.to_u32() })
+}
+
+/// How many bytes the frame at `at` takes, or `.None` if there is no head of one.
+fn Sync.length(s: Sync, d: [u8], at: u64) -> Option<u64> {
+    let left = d.len() - at
+    match s {
+        .Mpeg => if MpegHead.read(d[at..]) is .Some(h) { .Some(h.length) } else { .None }
+        .Adts => {
+            if left < 7 || d[at] != 0xFF || d[at + 1] & 0xF6 != 0xF0 { return .None }
+            let n = (d[at + 3].to_u64() & 3) << 11 | d[at + 4].to_u64() << 3 | d[at + 5].to_u64() >> 5
+            if n >= 7 { .Some(n) } else { .None }
+        }
+        .Loas => {
+            if left < 3 || d[at] != 0x56 || d[at + 1] & 0xE0 != 0xE0 { return .None }
+            let n = (d[at + 1].to_u64() & 0x1F) << 8 | d[at + 2].to_u64()
+            if n > 0 { .Some(n + 3) } else { .None }
+        }
+        .Ac3 => {
+            if left < 6 || d[at] != 0x0B || d[at + 1] != 0x77 { return .None }
+            let version = d[at + 5] >> 3
+            if version <= 10 { return ac3_length(d[at + 4] >> 6, d[at + 4] & 0x3F) }
+            // E-AC-3. No real frame is shorter than 8 bytes, and noise would make many units.
+            let n = ((d[at + 2].to_u64() & 7) << 8 | d[at + 3].to_u64()) * 2 + 2
+            if version <= 16 && n >= 8 { .Some(n) } else { .None }
+        }
+    }
+}
+
+/// How many bytes the frame of sound at the start of `d` takes. For files whose chunks don't follow the frames, as AVI.
+pub fn frame_length(c: Codec, d: [u8]) -> Option<u64> { if Sync.of(c) is .Some(s) { s.length(d, 0) } else { .None } }
+
+/// What the head of a frame of sound says.
+@derive(Copy, Eq, Show)
+pub struct FrameInfo {
+    rate: u32
+    channels: u32
+    /// For each channel.
+    samples: u32
+    /// The layer of MPEG audio, the version of AC-3 (`bsid`), the kind of AAC.
+    variant: u8
+}
+
+pub fn FrameInfo.read(c: Codec, d: [u8]) -> Option<FrameInfo> {
+    match c {
+        .MpegAudio => {
+            let .Some(h) = MpegHead.read(d) else { return .None }
+            .Some(FrameInfo { rate: h.rate, channels: if d[3] >> 6 == 3 { 1 } else { 2 }, samples: h.samples, variant: 4 - (d[1] >> 1 & 3) })
+        }
+        .AacAdts => {
+            if Sync.Adts.length(d, 0).is_none() { return .None }
+            let rates: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+            let (rate, channels) = ((d[2] >> 2 & 15).to_u64(), (d[2] & 1).to_u32() << 2 | (d[3] >> 6).to_u32())
+            if rate > 12 { return .None }
+            .Some(FrameInfo { rate: rates[rate], channels: match channels { 0 => 2, 7 => 8, n => n }, samples: 1024 * ((d[6] & 3).to_u32() + 1), variant: (d[2] >> 6) + 1 })
+        }
+        .Ac3 | .Eac3 => ac3_info(d)
+        _ => .None
+    }
+}
+
+fn ac3_info(d: [u8]) -> Option<FrameInfo> {
+    if Sync.Ac3.length(d, 0).is_none() { return .None }
+    let rates: [u32; 3] = [48000, 44100, 32000]
+    let (variant, code) = (d[5] >> 3, (d[4] >> 6).to_u64())
+    if variant > 10 {
+        let next = (d[4] >> 4 & 3).to_u64()
+        // Half the rate, always with 6 blocks, when the first number is 3.
+        if code == 3 && next == 3 { return .None }
+        let blocks: u32 = if code == 3 || next == 3 { 6 } else { next.to_u32() + 1 }
+        return .Some(FrameInfo { rate: if code == 3 { rates[next] / 2 } else { rates[code] }, channels: AC3_CHANNELS[(d[4] >> 1 & 7).to_u64()] + (d[4] & 1).to_u32(), samples: 256 * blocks, variant })
+    }
+    if code > 2 || d.len() < 8 { return .None }
+    // How the channels are placed, then up to three numbers of 2 bits that depend on it, then the one for low sounds.
+    let placed = d[6] >> 5
+    let bit: u32 = 3
+    if placed & 1 != 0 && placed != 1 { bit += 2 }
+    if placed & 4 != 0 { bit += 2 }
+    if placed == 2 { bit += 2 }
+    let low = (d[6].to_u32() << 8 | d[7].to_u32()) >> (15 - bit) & 1
+    .Some(FrameInfo { rate: rates[code], channels: AC3_CHANNELS[placed.to_u64()] + low, samples: 1536, variant })
+}
+
+/// Whether a frame of E-AC-3 goes with the one before it: more channels for it, or another program (A/52, E2.3.1.1).
+fn joins(d: [u8], at: u64) -> bool {
+    if d.len() - at < 6 { return false }
+    let version = d[at + 5] >> 3
+    version >= 11 && version <= 16 && (d[at + 2] >> 6 == 1 || d[at + 2] >> 3 & 7 != 0)
+}
+
+// ---------------------------------------------------------------- cutting
+
+/// The times of a PES packet, which starts at `start` in the stream. One unit gets them.
+@derive(Copy)
+struct Mark { start: u64, pts: Option<i64>, dts: Option<i64>, used: bool = false }
+
+/// How many of them are looked at.
+const MARKS: u64 = 64
+
+@derive(Copy)
+struct Chunk { packet: u64, start: u64 }
+
+const NOWHERE: u64 = std.u64.MAX
+
+/// A unit whose end isn't known yet. It starts at `start` in the stream.
+@derive(Copy)
+struct Begun {
+    start: u64
+    /// `NOWHERE` until its first byte comes.
+    packet: u64
+    offset: u32
+    unit: Unit
+    /// A part of a picture was seen.
+    sliced: bool = false
+}
+
+/// A picture at `at`, before it is known whether it is a frame or a field. Its unit starts at `start`.
+@derive(Copy)
+struct Pending { start: u64, at: u64, picture: Picture }
+
+@derive(Copy)
+struct Group { closed: bool, broken: bool }
+
+struct Splitter {
+    way: Way
+    /// How much of the stream came so far.
+    length: u64 = 0
+    chunks: std.VecDeque<Chunk>
+    marks: Vec<Mark> = []
+    /// What isn't done with, which starts at `start` in the stream.
+    held: Vec<u8> = []
+    start: u64 = 0
+    begun: Option<Begun> = .None
+    units: Vec<Unit> = []
+    skipped: u64 = 0
+    /// There were more than `most`.
+    truncated: bool = false
+    most: u64 = MOST_UNITS
+    /// For pictures: where the headers before the next one start, and what they say.
+    headers: Option<u64> = .None
+    sequence: bool = false
+    group: Option<Group> = .None
+    pending: Option<Pending> = .None
+    /// The field that waits for the other one.
+    field: u8 = 0
+    /// For sound: where the next frame starts.
+    next: Option<u64> = .None
+}
+
+fn Splitter.new(c: Codec) -> Splitter { Splitter { way: Way.of(c), chunks: std.VecDeque.new() } }
+
+/// A PES packet starts. What it carries comes next.
+fn Splitter.packet(mut s: Splitter, pts: Option<i64>, dts: Option<i64>) {
+    if s.marks.len() >= 4 * MARKS { s.marks.drop_front(s.marks.len() - MARKS) }
+    s.marks.push(Mark { start: s.length, pts, dts })
+    let starts = match s.way { .Packets => true, .Nals { .. } => pts.is_some() || dts.is_some() || s.begun.is_none(), _ => false }
+    if starts {
+        s.close(s.length)
+        s.begin(s.length, s.length, NOWHERE, 0, Unit { key: s.way == .Packets })
+    }
+}
+
+/// Begins a unit. It gets the times of the packet that `at` is in, if no other one did.
+fn Splitter.begin(mut s: Splitter, start: u64, at: u64, packet: u64, offset: u32, unit: Unit) {
+    let b = Begun { start, packet, offset, unit }
+    let n = s.marks.len()
+    for i in 1..=std.num.min<u64>(n, MARKS) {
+        let m = s.marks[n - i]
+        if m.start > at { continue }
+        if !m.used && (m.pts.is_some() || m.dts.is_some()) {
+            b.unit.pts = m.pts
+            b.unit.dts = m.dts
+            s.marks[n - i].used = true
+        }
+        break
+    }
+    s.begun = .Some(b)
+}
+
+/// Begins a unit whose bytes came already.
+fn Splitter.begin_at(mut s: Splitter, start: u64, at: u64, unit: Unit) {
+    let (packet, offset) = (NOWHERE, 0u32)
+    let i = s.chunks.len()
+    while i > 0 {
+        i -= 1
+        if s.chunks.get(i) is .Some(c) && c.start <= start {
+            packet = c.packet
+            offset = (start - c.start).to_u32()
+            break
+        }
+    }
+    s.begin(start, at, packet, offset, unit)
+}
+
+/// Ends the unit that was begun.
+fn Splitter.close(mut s: Splitter, end: u64) {
+    let .Some(b) = s.begun else { return }
+    s.begun = .None
+    if end <= b.start || b.packet == NOWHERE { return }
+    if s.units.len() >= s.most {
+        s.truncated = true
+        return
+    }
+    let u = b.unit
+    u.size = std.num.min<u64>(end - b.start, std.u32.MAX.to_u64()).to_u32()
+    u.packet = b.packet
+    u.offset = b.offset
+    s.units.push(u)
+}
+
+/// What the packet at `packet` in the file carries of this stream.
+fn Splitter.feed(mut s: Splitter, packet: u64, d: [u8]) {
+    if d.is_empty() { return }
+    if s.begun is .Some(b) && b.packet == NOWHERE && b.start == s.length {
+        let x = b
+        x.packet = packet
+        s.begun = .Some(x)
+    }
+    let start = s.length
+    s.length += d.len()
+    match s.way {
+        .Packets => return
+        .Nals { hevc } => {
+            s.hold(start, d)
+            s.scan_nals(hevc)
+            return
+        }
+        .Pictures => {
+            s.chunks.push_back(Chunk { packet, start })
+            s.hold(start, d)
+            s.scan_pictures()
+        }
+        .Sound { sync } => {
+            s.chunks.push_back(Chunk { packet, start })
+            // Nothing to see inside of a frame.
+            if !(s.next is .Some(n) && n >= s.length) {
+                s.hold(start, d)
+                s.scan_sound(sync)
+            }
+        }
+    }
+    let needed = s.start
+    if s.pending is .Some(p) { needed = std.num.min<u64>(needed, std.num.min<u64>(p.start, p.at)) }
+    if s.headers is .Some(h) { needed = std.num.min<u64>(needed, h) }
+    while s.chunks.len() > 2 && s.chunks.get(1) is .Some(c) && c.start <= needed { let _ = s.chunks.pop_front() }
+}
+
+fn Splitter.hold(mut s: Splitter, start: u64, d: [u8]) {
+    if s.held.is_empty() || s.start + s.held.len() != start {
+        s.held.clear()
+        s.start = start
+    }
+    s.held.push_bytes(d)
+}
+
+fn Splitter.drop(mut s: Splitter, n: u64) {
+    s.held.drop_front(n)
+    s.start += n
+}
+
+/// Where the next 0, 0, 1 is, or `.None`.
+fn find_start(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 3 <= d.len() {
+        let b = d[i + 2]
+        if b > 1 { i += 3 } else if b == 1 && d[i] == 0 && d[i + 1] == 0 { return .Some(i) } else if b == 0 { i += 1 } else { i += 3 }
+    }
+    .None
+}
+
+/// Forgets what was looked at: up to a start that needs more bytes, or to the last three, where one can begin.
+fn Splitter.forget(mut s: Splitter, done: u64, waiting: Option<u64>) {
+    let n = s.held.len()
+    let keep = if waiting is .Some(at) { at } else { std.num.max<u64>(done, n.saturating_sub(3)) }
+    s.drop(std.num.min<u64>(keep, n))
+}
+
+fn Splitter.scan_nals(mut s: Splitter, hevc: bool) {
+    let i: u64 = 0
+    let waiting: Option<u64> = .None
+    while find_start(s.held, i) is .Some(k) {
+        if k + 5 > s.held.len() {
+            waiting = .Some(k)
+            break
+        }
+        i = k + 3
+        let h = s.held[k + 3]
+        let kind = if hevc { h >> 1 & 0x3F } else { h & 0x1F }
+        let slice = if hevc { kind < 32 } else { kind >= 1 && kind <= 5 }
+        if !slice { continue }
+        if s.begun is .Some(b) {
+            // A picture that decoding can start with, and one that no other needs.
+            let key = if hevc { kind >= 16 && kind <= 23 } else { kind == 5 }
+            let free = if hevc { kind < 16 && kind % 2 == 0 } else { h & 0x60 == 0 }
+            let x = b
+            x.unit.key = x.unit.key || key
+            x.unit.disposable = free && (x.unit.disposable || !x.sliced)
+            x.sliced = true
+            s.begun = .Some(x)
+        }
+    }
+    s.forget(i, waiting)
+}
+
+fn Splitter.scan_pictures(mut s: Splitter) {
+    let i: u64 = 0
+    let waiting: Option<u64> = .None
+    while find_start(s.held, i) is .Some(k) {
+        // Up to 5 bytes after it are looked at.
+        if k + 9 > s.held.len() {
+            waiting = .Some(k)
+            break
+        }
+        i = k + 3
+        let at = s.start + k
+        let code = s.held[k + 3]
+        let p: [u8; 5] = [s.held[k + 4], s.held[k + 5], s.held[k + 6], s.held[k + 7], s.held[k + 8]]
+        if code == 0xB2 { continue }
+        if code == 0xB5 {
+            // What a picture has more in MPEG-2.
+            if p[0] >> 4 != 8 { continue }
+            if s.pending is .Some(x) {
+                let y = x
+                y.picture.structure = p[2] & 3
+                y.picture.top_first = p[3] & 0x80 != 0
+                y.picture.repeats = p[3] & 2 != 0
+                y.picture.progressive = p[4] & 0x80 != 0
+                s.pending = .Some(y)
+            }
+        }
+        s.settle()
+        if code == 0xB3 || code == 0xB8 {
+            if s.headers.is_none() { s.headers = .Some(at) }
+            if code == 0xB3 { s.sequence = true } else { s.group = .Some(Group { closed: p[3] & 0x40 != 0, broken: p[3] & 0x20 != 0 }) }
+        } else if code == 0 {
+            let picture = Picture { coding: p[1] >> 3 & 7, order: p[0].to_u16() << 2 | (p[1] >> 6).to_u16(), sequence: s.sequence }
+            if s.group is .Some(g) {
+                picture.group = true
+                picture.closed = g.closed
+                picture.broken = g.broken
+            }
+            s.pending = .Some(Pending { start: s.headers ?? at, at, picture })
+            s.headers = .None
+            s.sequence = false
+            s.group = .None
+        }
+    }
+    s.forget(i, waiting)
+}
+
+/// All is known about a picture: it begins a unit, or it is the other field of the one before.
+fn Splitter.settle(mut s: Splitter) {
+    let .Some(p) = s.pending else { return }
+    s.pending = .None
+    let structure = p.picture.structure
+    if s.field != 0 && structure != 3 && structure != 0 && structure != s.field {
+        s.field = 0
+        return
+    }
+    s.close(p.start)
+    s.begin_at(p.start, p.at, Unit { key: p.picture.coding == 1 || p.picture.coding == 4, disposable: p.picture.coding == 3, picture: .Some(p.picture) })
+    s.field = if structure == 3 { 0 } else { structure }
+}
+
+fn Splitter.scan_sound(mut s: Splitter, sync: Sync) {
+    while true {
+        let at = s.start
+        if s.next is .Some(n) && n >= at { at = n }
+        let i = at - s.start
+        if i + 8 > s.held.len() {
+            s.drop(std.num.min<u64>(i, s.held.len()))
+            return
+        }
+        let length = sync.length(s.held, i)
+        if length is .Some(n) && (s.next == .Some(at) || s.confirmed(sync, i + n)) {
+            if !(sync == .Ac3 && s.begun.is_some() && joins(s.held, i)) {
+                s.close(at)
+                s.begin_at(at, at, Unit { key: true })
+            }
+            s.next = .Some(at + n)
+            if at + n >= s.start + s.held.len() {
+                s.held.clear()
+                s.start = at + n
+                return
+            }
+            continue
+        }
+        // Not the head of a frame: look for the next one.
+        s.next = .None
+        let first: u8 = match sync { .Ac3 => 0x0B, .Loas => 0x56, _ => 0xFF }
+        let found = std.bytes.find_byte(s.held, i + 1, s.held.len(), first)
+        s.skipped += found - i
+        if found == s.held.len() {
+            s.drop(s.held.len().saturating_sub(7))
+            return
+        }
+        s.next = .Some(s.start + found)
+    }
+}
+
+/// Whether another frame follows at `at`, or it can't be seen yet.
+fn Splitter.confirmed(s: Splitter, sync: Sync, at: u64) -> bool { at + 8 > s.held.len() || sync.length(s.held, at).is_some() }
+
+/// The stream ends.
+fn Splitter.finish(mut s: Splitter) {
+    s.settle()
+    let end = s.length
+    if s.way is .Sound { .. } && s.next is .Some(n) {
+        if n > s.length && s.begun is .Some(b) {
+            // The last frame isn't whole.
+            s.skipped += s.length - b.start
+            s.begun = .None
+        }
+        end = std.num.min<u64>(n, end)
+    }
+    s.close(end)
+}

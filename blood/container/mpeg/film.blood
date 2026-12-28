@@ -1,0 +1,234 @@
+/// Reads MPEG transport streams (`.ts`, `.m2ts`, `.mts`) and program streams (`.mpg`, `.vob`): which streams are in the
+/// file, and where each picture and each frame of sound starts (ITU-T H.222.0, ISO/IEC 11172-1).
+///
+/// `open` goes through the file once and keeps a small entry for each unit. `File.read` goes back for the bytes.
+///
+/// Ported from `crates/mpegts/src/lib.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace container.mpeg
+
+/// How the file is cut into packets.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Packets of one size, each with the byte 0x47 at `sync`, which is 4 in the 192 bytes of a Blu-ray or AVCHD packet.
+    Transport { packet: u64, sync: u64 }
+    /// `old` is MPEG-1.
+    Program { old: bool }
+}
+
+pub fn Layout.name(l: Layout) -> str {
+    match l {
+        .Transport { packet, .. } => if packet == 192 { "MPEG-2 TS (BDAV/AVCHD)" } else { "MPEG-2 TS" }
+        .Program { old } => if old { "MPEG-1 System" } else { "MPEG-2 PS" }
+    }
+}
+
+/// Knows a transport stream by five packets in a row, a program stream by its first pack.
+pub fn sniff(head: [u8]) -> Option<Layout> {
+    for x in [(188u64, 0u64), (192, 4), (204, 0)] { if first_sync(head, x.0, x.1).is_some() { return .Some(.Transport { packet: x.0, sync: x.1 }) } }
+    // There can be a few zeros before the pack.
+    let zeros: u64 = 0
+    while zeros < 64 && zeros < head.len() && head[zeros] == 0 { zeros += 1 }
+    let at = zeros.saturating_sub(2)
+    if head.len() >= at + 5 && head[at] == 0 && head[at + 1] == 0 && head[at + 2] == 1 && head[at + 3] == 0xBA { return .Some(.Program { old: head[at + 4] >> 6 != 1 }) }
+    .None
+}
+
+/// The first place from which five packets line up.
+fn first_sync(head: [u8], packet: u64, sync: u64) -> Option<u64> {
+    for start in 0..std.num.min<u64>(packet, head.len()) {
+        let fits = true
+        for k in 0..5 { if start + sync + k * packet >= head.len() || head[start + sync + k * packet] != 0x47 { fits = false; break } }
+        if fits { return .Some(start) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Video, Audio, Subtitle, Other }
+
+@derive(Eq, Show)
+pub enum Codec {
+    Mpeg1
+    Mpeg2
+    H264
+    Hevc
+    /// MPEG-1 or 2, any layer.
+    MpegAudio
+    AacAdts
+    AacLatm
+    Ac3
+    Eac3
+    Dts
+    TrueHd
+    /// Each PES packet starts with 4 bytes about it.
+    PcmBluray
+    /// `Stream.pcm` says what it is.
+    PcmDvd
+    Subtitle { name: str }
+    /// The type the file gave it.
+    Unknown { kind: u8 }
+}
+
+pub fn Codec.name(c: Codec) -> str {
+    match c {
+        .Mpeg1 => "MPEG-1 Video"
+        .Mpeg2 => "MPEG-2 Video"
+        .H264 => "H.264"
+        .Hevc => "HEVC"
+        .MpegAudio => "MPEG Audio"
+        .AacAdts => "AAC (ADTS)"
+        .AacLatm => "AAC (LATM)"
+        .Ac3 => "AC-3"
+        .Eac3 => "E-AC-3"
+        .Dts => "DTS"
+        .TrueHd => "Dolby TrueHD"
+        .PcmBluray => "LPCM (Blu-ray)"
+        .PcmDvd => "LPCM (DVD)"
+        .Subtitle { name } => name.clone()
+        .Unknown { kind } => "stream type 0x${std.enc.hex_str([kind])}"
+    }
+}
+
+pub fn Codec.kind(c: Codec) -> Kind {
+    match c {
+        .Mpeg1 | .Mpeg2 | .H264 | .Hevc => .Video
+        .MpegAudio | .AacAdts | .AacLatm | .Ac3 | .Eac3 | .Dts | .TrueHd | .PcmBluray | .PcmDvd => .Audio
+        .Subtitle { .. } => .Subtitle
+        .Unknown { .. } => .Other
+    }
+}
+
+/// What an MPEG-1 or 2 picture says about itself; the first one if a unit has two.
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    /// 1 is I, 2 P, 3 B, 4 D.
+    coding: u8
+    /// Its place among the pictures of its group.
+    order: u16
+    /// 1 is the upper field, 2 the lower one, 3 a whole frame.
+    structure: u8 = 3
+    top_first: bool = false
+    repeats: bool = false
+    progressive: bool = true
+    /// There is a sequence header before it.
+    sequence: bool = false
+    /// There is a group header before it, and what it says.
+    group: bool = false
+    closed: bool = false
+    broken: bool = false
+}
+
+/// A coded picture, a frame of sound, or a packet of what can't be cut.
+@derive(Copy, Eq, Show)
+pub struct Unit {
+    /// In 1/90000 s, without the jump back that comes every 26.5 hours.
+    pts: Option<i64> = .None
+    dts: Option<i64> = .None
+    /// Decoding can start here.
+    key: bool = false
+    /// Nothing else needs it.
+    disposable: bool = false
+    size: u32 = 0
+    /// Where the packet with its first byte is in the file, and where the byte is in what that packet carries.
+    packet: u64 = 0
+    offset: u32 = 0
+    picture: Option<Picture> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pcm { rate: u32, channels: u32, bits: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum StreamId {
+    Transport { pid: u16 }
+    /// `sub` is one of the streams DVDs put in stream 0xBD.
+    Program { id: u8, sub: Option<u8> }
+}
+
+@derive(Eq)
+pub struct Stream {
+    id: StreamId
+    /// The type the file gives it, or 0.
+    kind: u8
+    codec: Codec
+    /// Three letters.
+    language: Option<str> = .None
+    units: Vec<Unit> = []
+    pcm: Option<Pcm> = .None
+    /// How many PES packets it came in.
+    packets: u64 = 0
+    /// Bytes that belong to no unit.
+    skipped: u64 = 0
+}
+
+/// The first and the last time shown.
+pub fn Stream.pts_range(s: Stream) -> Option<(i64, i64)> {
+    let range: Option<(i64, i64)> = .None
+    for u in s.units { if u.pts is .Some(t) { widen(mut range, t) } }
+    range
+}
+
+fn widen(mut range: Option<(i64, i64)>, t: i64) { range = if range is .Some(r) { .Some((std.num.min<i64>(r.0, t), std.num.max<i64>(r.1, t))) } else { .Some((t, t)) } }
+
+@derive(Eq)
+pub struct File {
+    layout: Layout
+    streams: Vec<Stream> = []
+    /// The number of the program that was read. A transport stream can have several.
+    program: Option<u16> = .None
+    /// The first and the last time of the clock, in 1/27000000 s.
+    clock: Option<(i64, i64)> = .None
+    /// What was wrong and could be passed over.
+    warnings: Vec<str> = []
+}
+
+/// The largest unit that is read. Without times, a whole stream can look like one unit.
+pub const MOST_UNIT: u32 = 134_217_728
+
+pub fn open() -> File needs { container.Source } fails { container.Error } {
+    let head = container.Source.read_at(0, std.num.min<u64>(container.Source.size(), 65536))?
+    match sniff(head) {
+        .Some(.Transport { packet, sync }) => scan_transport(packet, sync)?
+        .Some(.Program { old }) => scan_program(old)?
+        .None => fail container.Error.NotMpeg
+    }
+}
+
+/// The first stream of a kind that has units.
+pub fn File.find(f: File, kind: Kind) -> Option<u64> { f.streams.find_index { s => s.codec.kind() == kind && !s.units.is_empty() } }
+
+/// The bytes of one unit.
+pub fn File.read(f: File, stream: u64, unit: u64) -> Vec<u8> needs { container.Source } fails { container.Error } {
+    if stream >= f.streams.len() { fail container.Error.Invalid { message: "no such stream" } }
+    let s = f.streams[stream]
+    if unit >= s.units.len() { fail container.Error.Invalid { message: "no such unit" } }
+    let u = s.units[unit]
+    if u.size > MOST_UNIT { fail container.Error.Invalid { message: "unit $unit is ${u.size} bytes (limit $MOST_UNIT)" } }
+    let out: Vec<u8> = []
+    match f.layout {
+        .Transport { packet, sync } => read_transport(packet, sync, s, u, mut out)?
+        .Program { .. } => read_program(s, u, mut out)?
+    }
+    if out.len() < u.size.to_u64() { fail container.Error.Invalid { message: "unit $unit truncated (${out.len()} of ${u.size} bytes)" } }
+    out
+}
+
+const WRAP: i64 = 8_589_934_592
+
+/// Times have 33 bits, so they start again from 0 every 26.5 hours. This makes them go on.
+struct Clock { last: Option<i64> = .None, base: i64 = 0 }
+
+fn Clock.next(mut c: Clock, raw: i64) -> i64 {
+    let t = raw.saturating_add(c.base)
+    if c.last is .Some(last) {
+        if t < last - WRAP / 2 {
+            c.base = c.base.saturating_add(WRAP)
+            t = t.saturating_add(WRAP)
+        } else if t > last.saturating_add(WRAP / 2) && c.base > 0 {
+            // From just before it started again, as for a B picture.
+            return t - WRAP
+        }
+    }
+    c.last = .Some(t)
+    t
+}

@@ -1,0 +1,109 @@
+/// The other half is `crates/mpegts/examples/mpeg.rs`.
+namespace compare.mpeg
+
+fn n<T: std.Show>(x: Option<T>) -> str { if x is .Some(v) { "$v" } else { "-" } }
+
+fn b(on: bool) -> str { if on { "1" } else { "0" } }
+
+fn range(r: Option<(i64, i64)>) -> str { if r is .Some(x) { "${x.0} ${x.1}" } else { "-" } }
+
+fn place(x: Option<u64>) -> str { if x is .Some(v) { "Some($v)" } else { "None" } }
+
+fn sum(d: [u8]) -> u32 {
+    let s: u32 = 7
+    for x in d { s = s.wrapping_mul(31).wrapping_add(x.to_u32()) }
+    s
+}
+
+fn message(e: container.Error) -> str { match e { .Io { .. } | .Truncated { .. } => "io", _ => e.message() } }
+
+fn put_info(mut o: std.bytes.Bytes, c: container.mpeg.Codec, d: [u8]) { if container.mpeg.FrameInfo.read(c, d) is .Some(h) { o.push_str(" ${h.rate} ${h.channels} ${h.samples} ${h.variant}") } }
+
+fn dump(mut o: std.bytes.Bytes, d: [u8]) {
+    provide { container.Source.Memory(d) } {
+        match try container.mpeg.open() {
+            .Ok(f) => put_file(mut o, f)
+            .Err(e) => o.push_str("error ${message(e)}\n")
+        }
+    }
+}
+
+fn put_file(mut o: std.bytes.Bytes, f: container.mpeg.File) needs { container.Source } {
+    o.push_str("film ${f.layout.name()} ${n(f.program)} ${range(f.clock)} ${place(f.find(.Video))} ${place(f.find(.Audio))}\n")
+    for w in f.warnings { o.push_str(" warning $w\n") }
+    for i in 0..f.streams.len() {
+        let s = f.streams[i]
+        let id = match s.id { .Transport { pid } => "$pid", .Program { id, sub } => "$id/${n(sub)}" }
+        let pcm = if s.pcm is .Some(p) { "${p.rate} ${p.channels} ${p.bits}" } else { "-" }
+        o.push_str(" stream $id ${s.kind} ${s.codec.name()} ${n(s.language)} $pcm ${s.packets} ${s.skipped} ${range(s.pts_range())}\n")
+        let count = s.units.len()
+        for k in 0..count {
+            let u = s.units[k]
+            o.push_str("  ${n(u.pts)} ${n(u.dts)} ${b(u.key)} ${b(u.disposable)} ${u.size}")
+            if u.picture is .Some(p) { o.push_str(" ${p.coding} ${p.order} ${p.structure} ${b(p.top_first)} ${b(p.repeats)} ${b(p.progressive)} ${b(p.sequence)} ${b(p.group)} ${b(p.closed)} ${b(p.broken)}") }
+            if k < 12 || k + 4 > count || k % 16 == 0 {
+                match try f.read(i, k) {
+                    .Ok(x) => {
+                        o.push_str(" ${sum(x)}")
+                        put_info(mut o, s.codec, x)
+                    }
+                    .Err(e) => o.push_str(" ${message(e)}")
+                }
+            }
+            o.push_byte('\n')
+        }
+        if (try f.read(i, count)) is .Err(e) { o.push_str("  ${message(e)}\n") }
+    }
+}
+
+fn heads(mut o: std.bytes.Bytes, d: [u8]) {
+    let codecs: [container.mpeg.Codec; 5] = [.MpegAudio, .AacAdts, .AacLatm, .Ac3, .Eac3]
+    for i in 0..d.len() / 10 {
+        let x = d[i * 10..i * 10 + 10].to_vec()
+        let which = (x[9] % 5).to_u64()
+        x[0] = match which { 0 | 1 => 0xFF, 2 => 0x56, _ => 0x0B }
+        x[1] = match which { 0 | 2 => x[1] | 0xE0, 1 => x[1] & 0x0F | 0xF0, _ => 0x77 }
+        let head = x[..(x[8] % 9).to_u64()]
+        o.push_str(n(container.mpeg.frame_length(codecs[which], head)))
+        put_info(mut o, codecs[which], head)
+        o.push_byte('\n')
+    }
+}
+
+fn time(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, container.Error } {
+    let length = std.sys.Fs.stat(path)?.len
+    for _ in 0..7 {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { container.Source.File(fd, length) } {
+            let at = std.perf.now_ns()
+            let f = container.mpeg.open()?
+            let opened = std.perf.now_ns() - at
+            at = std.perf.now_ns()
+            let (units, bytes) = (0u64, 0u64)
+            for i in 0..f.streams.len() {
+                units += f.streams[i].units.len()
+                let k: u64 = 0
+                while k < f.streams[i].units.len() {
+                    bytes += f.read(i, k)?.len()
+                    k += 100
+                }
+            }
+            std.sys.Stdio.eprintln("open ${opened / 1000} us, read 1 in 100 ${(std.perf.now_ns() - at) / 1000} us, $units units, $bytes bytes")
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, container.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "time" { return time(args[1])? }
+        let o = std.bytes.Bytes.new()
+        if args[0] == "heads" { heads(mut o, std.sys.Fs.read(args[1])?) } else if args[0] == "pack" {
+            let d = std.sys.Fs.read(args[1])?
+            let r = std.bytes.Reader.new(d)
+            while r.u32_be() is .Some(n) { if r.take(n.to_u64()) is .Some(film) { dump(mut o, film) } }
+        } else { for path in args { dump(mut o, std.sys.Fs.read(path)?) } }
+        std.sys.Stdio.write_out(o)?
+    }
+}

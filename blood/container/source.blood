@@ -18,6 +18,7 @@ pub enum Error {
     /// A film without the box that describes it.
     NoMoov
     NotMatroska { message: str }
+    NotMpeg
     NoSuchTrack { index: u64 }
     NoSuchSample { index: u64 }
     /// Asked to write what can't be written.
@@ -33,6 +34,7 @@ pub fn Error.message(e: Error) -> str {
         .TooLarge { what } => "size limit exceeded: $what"
         .NoMoov => "no moov box found"
         .NotMatroska { message } => "not a Matroska/WebM file: $message"
+        .NotMpeg => "not an MPEG transport or program stream"
         .NoSuchTrack { index } => "track index $index out of range"
         .NoSuchSample { index } => "sample index $index out of range"
         .Write { message } => "muxer: $message"
