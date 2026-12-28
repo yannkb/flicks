@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """films.py DIR: small films of every kind ffmpeg can write to MP4 and MOV, to hold the two readers against each other.
-films.py damage DIR OUT N SEED: N damaged copies of them in one file, each after its length in 4 bytes."""
+films.py damage DIR OUT N SEED: N damaged copies of them in one file, each after its length in 4 bytes.
+films.py mkv DIR, films.py mkvdamage DIR OUT N SEED: the same for Matroska and WebM. Films in DIR can also be packs (*.pack).
+films.py mkvpack IN OUT: the films that `mkv write` printed, as a pack. films.py mkvtimes OUT N SEED: films with odd times."""
 import itertools, os, random, struct, subprocess, sys
 
 VIDEO = {
@@ -73,5 +75,133 @@ def damage(d, out, n, seed):
                 else: b[at:at + 4] = r.choice(NAMES)
             o.write(struct.pack(">I", len(b)) + b)
 
-if sys.argv[1] == "damage": damage(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
+MKV_VIDEO = VIDEO | {"vp8": "-c:v libvpx -deadline realtime -cpu-used 8", "prores": "-c:v prores_ks", "ffv1": "-c:v ffv1", "raw": "-c:v rawvideo -pix_fmt uyvy422", "alpha": "-vf format=yuva420p -c:v libvpx-vp9 -deadline realtime -cpu-used 8",
+             "alpha8": "-vf format=yuva420p -c:v libvpx -auto-alt-ref 0 -deadline realtime -cpu-used 8", "mpeg2": "-c:v mpeg2video", "huff": "-c:v huffyuv"}
+MKV_AUDIO = AUDIO | {"vorbis": "-c:a vorbis -strict -2 -ac 2", "mp2": "-c:a mp2", "dts": "-c:a dca -strict -2", "truehd": "-c:a truehd -strict -2 -ar 48000", "wavpack": "-c:a wavpack"} | {n: "-c:a pcm_" + n for n in ("u8", "s16le", "s16be", "s24le", "s32le", "f32le", "f64le", "mulaw")}
+MKV_SHAPES = {"plain": "", "front": "-cues_to_front 1", "room": "-reserve_index_space 4096", "live": "-live 1", "short": "-cluster_time_limit 100", "small": "-cluster_size_limit 2000", "late": "-output_ts_offset 1.5", "nocrc": "-write_crc32 0"}
+def make_mkv(d):
+    os.makedirs(d, exist_ok=True); made = failed = 0
+    with open(f"{d}/s.srt", "w") as f: f.write("1\n00:00:00,100 --> 00:00:01,000\nHi\n\n2\n00:00:01,200 --> 00:00:01,900\nThere\n")
+    with open(f"{d}/ch.txt", "w") as f: f.write(";FFMETADATA1\ntitle=Hafen é漢\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n")
+    def one(name, options, ext="mkv", more_in="", pipe=False):
+        nonlocal made, failed
+        path = f"{d}/{name}.{ext}"
+        if not os.path.exists(path):
+            c = f"nice ffmpeg -v error -y -f lavfi -i testsrc2=s=128x96:r=25:d=2 -f lavfi -i sine=440:d=2 {more_in} {options}".split()
+            if pipe: ok = subprocess.run([*c, "-f", "matroska" if ext == "mkv" else "webm", "-"], stdout=open(path, "wb"), stderr=subprocess.DEVNULL).returncode == 0
+            else: ok = subprocess.run([*c, path], capture_output=True).returncode == 0
+            if not ok: failed += 1; print("not made:", name, ext); os.path.exists(path) and os.remove(path); return
+        made += 1
+    for v, vo in MKV_VIDEO.items():
+        one(f"v-{v}", f"{vo} -c:a aac"); one(f"pipe-{v}", f"{vo} -c:a aac", pipe=True)
+        if v in ("av1", "vp8", "vp9", "alpha", "alpha8"): one(f"v-{v}", f"{vo} -c:a libopus", "webm"); one(f"pipe-{v}", f"{vo} -c:a libopus", "webm", pipe=True)
+    for a, ao in MKV_AUDIO.items(): one(f"a-{a}", f"-c:v libx264 -preset ultrafast {ao}"); one(f"only-{a}", f"-map 1:a -ac 2 {ao}")
+    for a in ("opus", "vorbis"): one(f"only-{a}", f"-map 1:a -ac 2 {MKV_AUDIO[a]}", "webm")
+    for (s, so), v in itertools.product(MKV_SHAPES.items(), ("h264", "h264i", "vp9")): one(f"s-{s}-{v}", f"{MKV_VIDEO[v]} -c:a libopus {so}"); v == "vp9" and one(f"s-{s}-{v}", f"{MKV_VIDEO[v]} -c:a libopus {so}", "webm")
+    x = "-c:v libx264 -preset ultrafast -c:a aac"; subs = f"-i {d}/s.srt"
+    for c in ("srt", "ass", "ssa", "webvtt"): one(f"subs-{c}", f"{x} -map 0:v -map 1:a -map 2:s -c:s {c} -metadata:s:s:0 language=fre -metadata:s:s:0 title=Styled -disposition:s:0 forced+hearing_impaired", "mkv", subs)
+    one("subs-webvtt", "-c:v libvpx -deadline realtime -c:a libopus -map 0:v -map 1:a -map 2:s -c:s webvtt", "webm", subs)
+    one("chapters", f"{x} -map 0:v -map 1:a -map_metadata 2 -attach {d}/ch.txt -metadata:s:t mimetype=text/plain", "mkv", f"-i {d}/ch.txt")
+    one("two", "-map 0:v -map 1:a -map 1:a -map 0:v -c:v libx264 -preset ultrafast -c:a aac"); one("aspect", x + " -aspect 16:9 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv")
+    one("timecode", x + " -timecode 01:02:03:04"); one("interlaced", x + " -flags +ildct+ilme -x264opts tff=1"); one("fast60", x + " -r 60000/1001")
+    one("stereo", x + " -metadata:s:v:0 stereo_mode=left_right"); one("vfw", "-c:v msmpeg4v3 -c:a aac"); one("vfr", x + " -vf select=not(mod(n\\,3)) -fps_mode vfr")
+    for turn in (90, 180, 270, 45):
+        out = f"{d}/turn{turn}.mkv"
+        if not os.path.exists(out): subprocess.run(["ffmpeg", "-v", "error", "-y", "-display_rotation", str(turn), "-i", f"{d}/aspect.mkv", "-c", "copy", out], capture_output=True)
+        made += os.path.exists(out)
+    print(f"{made} films, {failed} not made")
+
+PARENTS = {0x18538067, 0x1F43B675, 0x1654AE6B, 0x1549A966, 0x114D9B74, 0x1C53BB6B, 0x1941A469, 0x1043A770, 0x1254C367, 0x1A45DFA3, 0x4DBB, 0xA0, 0x75A1, 0xA6, 0xAE, 0xE0, 0xE1, 0x55B0, 0x55D0, 0x7670, 0x6D80, 0x6240, 0x5034, 0xBB, 0xB7, 0x61A7, 0x45B9, 0xB6, 0x80, 0x7373, 0x63C0, 0x67C8}
+def elements(b):
+    """Where the id, the size and the content of each element start, and where it ends."""
+    out = []; todo = [(0, len(b))]
+    while todo:
+        at, end = todo.pop()
+        while at < end:
+            n = 9 - b[at].bit_length()
+            if n > 4 or at + n >= end: break
+            m = 9 - b[at + n].bit_length()
+            if m > 8 or at + n + m > end: break
+            size = int.from_bytes(b[at + n:at + n + m], "big") & (1 << 7 * m) - 1; inner = at + n + m
+            stop = end if size == (1 << 7 * m) - 1 else min(inner + size, end)
+            out.append((at, at + n, inner, stop))
+            if int.from_bytes(b[at:at + n], "big") in PARENTS: todo.append((inner, stop))
+            at = stop
+    return out
+def unpack(b):
+    at = 0
+    while at + 4 <= len(b): n = int.from_bytes(b[at:at + 4], "big"); yield b[at + 4:at + 4 + n]; at += 4 + n
+def damage_mkv(d, out, n, seed):
+    r = random.Random(seed); films = []
+    for f in sorted(os.listdir(d)):
+        if f.endswith((".mkv", ".webm", ".pack")):
+            b = open(f"{d}/{f}", "rb").read()
+            films += [(x, elements(x)) for x in (unpack(b) if f.endswith(".pack") else [b]) if len(x) < 60000]
+    ids = sorted({x[a:s] for x, e in films for a, s, _, _ in e})
+    with open(out, "wb") as o:
+        for _ in range(n):
+            b, spots = r.choice(films); b = bytearray(b)
+            # From the end on, so that places before it stay right. Elements that aren't blocks count more.
+            rare = [e for e in spots if e[3] - e[2] < 5000 and b[e[0]] not in (0xA3, 0xA1, 0xA0)]
+            for a, s, i, e in sorted((r.choice(rare if rare and r.random() < .7 else spots) for _ in range(r.choice((1, 1, 2, 3, 8)))), reverse=True):
+                e = min(e, len(b))
+                if i > e or i >= len(b): continue
+                what = r.randrange(12)
+                if what == 0: b[a:s] = r.choice(ids)
+                elif what == 1: b[s:i] = r.choice((b"\xff", b"\x01" + b"\xff" * 7, b"\x80", b"\x81", b"\x01" + b"\0" * 7, b"\x01\xff\xff\xff\xff\xff\xff\xfe", b"\x08\xff\xff\xff\xff", b"\0"))
+                elif what == 2 and i > s: b[i - 1] = (b[i - 1] + r.choice((-8, -1, 1, 4, 8))) & 0xFF
+                elif what in (3, 4) and e > i:
+                    v = r.choice((b"\xff" * 8, b"\0" * 8, b"\x7f" + b"\xff" * 7, b"\x80" + b"\0" * 7, r.randbytes(8))); b[i:e] = v[:e - i] + b[i + 8:e]
+                elif what == 5: b[i:e] = b""
+                elif what == 6: b[a:a] = b[a:e]
+                elif what == 7: del b[a:e]
+                elif what == 8: at = r.randrange(a, max(e, a + 1)); at < len(b) and b.__setitem__(at, b[at] ^ 1 << r.randrange(8))
+                elif what == 9: at = r.randrange(i, max(e, i + 1)); b[at:at] = r.randbytes(r.randrange(1, 40))
+                elif what == 10: v = r.choice((b"\xff" * 8, b"\x01" + b"\0" * 7, r.randbytes(r.randrange(9)))); b[s:e] = bytes([0x80 | len(v)]) + v
+                elif r.random() < .3: del b[max(a, 40):]
+            o.write(struct.pack(">I", len(b)) + b)
+def pack_mkv(source, out):
+    b = open(source, "rb").read(); at = n = 0
+    with open(out, "wb") as o:
+        while at < len(b):
+            line = b[at:b.index(b"\n", at)].split(); at += sum(map(len, line)) + len(line)
+            if line[0] == b"film" and line[1].isdigit(): size = int(line[1]); o.write(struct.pack(">I", size) + b[at:at + size]); at += size; n += 1
+    print(n, "films")
+def times_mkv(out, n, seed):
+    r = random.Random(seed)
+    def number(): return r.choice((0, 1, 2, r.randrange(300), r.randrange(1 << 20), r.randrange(1 << 33), r.getrandbits(64), 1 << 63, (1 << 63) - 1, (1 << 64) - 1, (1 << 64) - r.randrange(1, 1 << 33), (1 << 63) + r.randrange(-1 << 33, 1 << 33)))
+    def el(i, d):
+        d = d if isinstance(d, bytes) else d.to_bytes(8, "big"); return i.to_bytes((i.bit_length() + 7) // 8, "big") + (1 << 56 | len(d)).to_bytes(8, "big") + d
+    with open(out, "wb") as o:
+        for _ in range(n):
+            tick = r.choice((1, 2, 3, 7, 1000, 10**6, 10**6, 10**9, 41666666, 1 << 32, r.randrange(1, 1 << 32))); near = r.choice((0, 0, 0, (1 << 63) // tick, (1 << 64) // tick))
+            def time(): return min(max(near + r.randrange(-3, 4), 0), (1 << 64) - 1) if r.random() < .4 else number()
+            tracks = b""
+            for t in (1, 2):
+                e = el(0xD7, t) + el(0x83, t) + el(0x86, b"A_X")
+                if r.random() < .6: e += el(0x23E383, r.choice((number() >> 8, 21333333, 41708333)))  # 256 of them have to fit in 64 bits
+                if r.random() < .6: e += el(0x56AA, r.choice((number(), 6500000, tick // 2, tick // 2 + 1)))
+                tracks += el(0xAE, e)
+            body = el(0x1549A966, el(0x2AD7B1, tick)) + el(0x1654AE6B, tracks); cues = b""
+            for _ in range(3):
+                at = time(); c = el(0xE7, at); blocks = []
+                for _ in range(4):
+                    k = r.choice((1, 1, 2, 3, 5, 256)); head = bytes([0x80 | r.choice((1, 2))]) + struct.pack(">h", r.choice((0, 1, -1, 5, -32768, 32767)))
+                    b = head + (b"\x80" + b"abc" if k == 1 else b"\x84" + bytes([k - 1]) + b"x" * k); blocks.append(len(c))
+                    if r.random() < .5: c += el(0xA3, b)
+                    else: c += el(0xA0, el(0xA1, b) + (el(0x9B, r.choice((number(), 20, 7))) if r.random() < .8 else b"") + (el(0xFB, 1) if r.random() < .2 else b"") + (el(0x75A2, number()) if r.random() < .2 else b""))
+                cues += b"".join(el(0xBB, el(0xB3, min(at + r.choice((0, 0, 1, 5)), (1 << 64) - 1)) + el(0xB7, el(0xF7, t) + el(0xF1, len(body)) + (el(0xF0, r.choice(blocks)) if r.random() < .7 else b""))) for t in (1, 2) if r.random() < .8)
+                body += el(0x1F43B675, c)
+            # What it says about itself can come again, and be something else.
+            if r.random() < .3: body += el(0x1549A966, el(0x2AD7B1, r.choice((1, 1000, 10**6, tick)))) + (el(0x1654AE6B, el(0xAE, el(0xD7, r.choice((1, 2, 3))) + el(0x83, 1) + el(0x86, b"A_Y") + el(0x23E383, 5000000))) if r.random() < .5 else b"")
+            at = len(body); body += el(0x1C53BB6B, cues) if cues else b""
+            b = el(0x1A45DFA3, el(0x4282, b"matroska")) + bytes.fromhex("1853806701FFFFFFFFFFFFFF")
+            seek = el(0x114D9B74, el(0x4DBB, el(0x53AB, bytes.fromhex("1C53BB6B")) + el(0x53AC, at))); o_ = b + body + seek
+            o.write(struct.pack(">I", len(o_)) + o_)
+
+if sys.argv[1] == "mkv": make_mkv(sys.argv[2])
+elif sys.argv[1] == "mkvdamage": damage_mkv(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
+elif sys.argv[1] == "mkvpack": pack_mkv(sys.argv[2], sys.argv[3])
+elif sys.argv[1] == "mkvtimes": times_mkv(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+elif sys.argv[1] == "damage": damage(sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))
 else: make(sys.argv[1])

@@ -1,0 +1,274 @@
+/// Writes Matroska and WebM films. They are made in memory.
+///
+/// Ported from `crates/container/src/matroska/mux.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mkv
+
+/// How to pack several frames of sound in a block.
+@derive(Copy, Eq, Show)
+pub enum Lacing {
+    None
+    Xiph
+    Ebml
+    /// One size for all where they have it, else as `Ebml`.
+    Fixed
+}
+
+/// What to write in general.
+pub struct Plan {
+    /// `matroska` or `webm`.
+    kind: str = "matroska"
+    /// Nanoseconds a tick has.
+    tick: u64 = 1_000_000
+    /// After so many nanoseconds, a new cluster starts with the next picture that needs no other.
+    cluster_duration: u64 = 1_000_000_000
+    lacing: Lacing = .None
+    /// Frames in a block, 1 to 256.
+    most_laced: u64 = 8
+    title: Option<str> = .None
+    writer: str = "flicks-container"
+}
+
+/// What to write for a track. Its number is its index and one more.
+pub struct TrackPlan {
+    kind: Kind
+    codec_id: str
+    private: Vec<u8> = []
+    /// Of each frame, in nanoseconds. Only a track that has it is laced.
+    default_duration: Option<u64> = .None
+    language: Option<str> = .None
+    name: Option<str> = .None
+    /// Of the picture, in pixels.
+    size: Option<(u32, u32)> = .None
+    audio: Option<Audio> = .None
+    /// In nanoseconds.
+    delay: u64 = 0
+    pre_roll: u64 = 0
+}
+
+/// Room for the table at the start.
+const SEEKS: u64 = 128
+
+pub struct FilmWriter {
+    priv plan: Plan
+    priv tracks: Vec<TrackPlan>
+    /// The clusters that are done, and what is in the one that isn't.
+    priv done: std.bytes.Bytes
+    priv cluster: std.bytes.Bytes
+    /// When it starts, in ticks and in nanoseconds.
+    priv started: Option<(i64, i64)> = .None
+    /// Frames that go into one block: their track, their bytes, the size of each, and when they start after the cluster.
+    priv laced: Vec<u8> = []
+    priv sizes: Vec<u64> = []
+    priv laced_track: u64 = 0
+    priv laced_at: i64 = 0
+    /// Time, number of the track, and where the cluster starts in `done`.
+    priv cues: Vec<(u64, u64, u64)> = []
+    /// In which cluster each track had its last cue.
+    priv cued: Vec<Option<u64>>
+    priv clusters: u64 = 0
+    priv end: i64 = 0
+    priv has_video: bool
+}
+
+pub fn FilmWriter.new(move tracks: Vec<TrackPlan>, move plan: Plan) -> FilmWriter fails { container.Error } {
+    if tracks.is_empty() || plan.tick == 0 || plan.tick > MOST_TICK { fail container.Error.Invalid { message: "muxer needs at least one track and a non-zero timestamp scale" } }
+    let cued: Vec<Option<u64>> = [.None for _ in 0..tracks.len()]
+    let has_video = tracks.find_index { t => t.kind == .Video }.is_some()
+    FilmWriter { plan: move plan, tracks: move tracks, done: std.bytes.Bytes.new(), cluster: std.bytes.Bytes.new(), cued, has_video }
+}
+
+/// Adds a frame. They are written in the order they come. `duration` is for one that differs from the others of its track.
+pub fn FilmWriter.write(mut f: FilmWriter, track: u64, pts_nanos: i64, is_sync: bool, data: [u8], duration: Option<u64>) fails { container.Error } {
+    if track >= f.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    let usual = f.tracks[track].default_duration
+    let is_video = f.tracks[track].kind == .Video
+    // Matroska leaves out the head of these.
+    let frame = if f.tracks[track].codec_id == "V_PRORES" && data.len() >= 8 && data[4..8] == b"icpf" { data[8..] } else { data }
+    let tick = f.plan.tick
+    let stored = later(pts_nanos, f.tracks[track].delay)
+    if stored < 0 { fail container.Error.Invalid { message: "negative timestamp" } }
+    let time = nearest(stored / tick.to_i64(), stored.to_u64() % tick, tick)
+    f.end = std.num.max<i64>(std.num.max<i64>(f.end, pts_nanos), later(pts_nanos, duration ?? usual ?? 0))
+    let own: Option<u64> = if duration == usual { .None } else { duration }
+    let start = f.started ?? (0, 0)
+    let long = stored - start.1 >= to_signed(f.plan.cluster_duration)
+    if f.started.is_none() || long && (!f.has_video || is_video && is_sync) || time - start.0 > 30000 || time < start.0 {
+        f.end_cluster()
+        start = (time, stored)
+        f.started = .Some(start)
+        put_uint(mut f.cluster, TIME, time.to_u64())
+    }
+    if if f.has_video { is_video && is_sync } else { f.cued[track] != .Some(f.clusters) } {
+        f.cued[track] = .Some(f.clusters)
+        let n = f.cues.len()
+        if n == 0 || f.cues[n - 1].2 != f.done.len() || f.cues[n - 1].1 != track + 1 { f.cues.push((time.to_u64(), track + 1, f.done.len())) }
+    }
+    let after = time - start.0
+    if f.tracks[track].kind == .Audio && f.plan.lacing != .None && own.is_none() && usual is .Some(d) {
+        // A reader finds the time of a laced frame from the durations before it, so that has to be right.
+        let n = f.sizes.len()
+        let rest = d % tick * n
+        // Without a block that was begun, `laced_at` is from another cluster.
+        if n > 0 && (f.laced_track != track || n >= std.num.clamp<u64>(f.plan.most_laced, 1, 256) || nearest(later(start.0 + f.laced_at, (d / tick).saturating_mul(n).saturating_add(rest / tick)), rest % tick, tick) != time) { f.end_block() }
+        if f.sizes.is_empty() {
+            f.laced_track = track
+            f.laced_at = after
+        }
+        f.laced.push_bytes(frame)
+        f.sizes.push(frame.len())
+        return
+    }
+    f.end_block()
+    let block = std.bytes.Bytes.with_capacity(frame.len() + 16)
+    put_size(mut block, track + 1, 1)
+    block.push_u16_be(after.to_u16())
+    block.push_byte(if own.is_none() && is_sync { 0x80 } else { 0 })
+    block.push_bytes(frame)
+    if own is .Some(d) {
+        let group = std.bytes.Bytes.new()
+        put(mut group, BLOCK, block)
+        put_uint(mut group, 0x9B, d / tick + if d % tick + tick / 2 >= tick { 1 } else { 0 })
+        if !is_sync { put(mut group, 0xFB, [0xFFu8]) }
+        put(mut f.cluster, BLOCK_GROUP, group)
+    } else { put(mut f.cluster, SIMPLE_BLOCK, block) }
+}
+
+/// Writes the laced frames.
+priv fn FilmWriter.end_block(mut f: FilmWriter) {
+    let n = f.sizes.len()
+    if n == 0 { return }
+    let block = std.bytes.Bytes.with_capacity(f.laced.len() + 16)
+    put_size(mut block, f.laced_track + 1, 1)
+    block.push_u16_be(f.laced_at.to_u16())
+    let same = true
+    for s in f.sizes { if s != f.sizes[0] { same = false } }
+    if n == 1 { block.push_byte(0x80) } else if f.plan.lacing == .Xiph {
+        block.push_byte(0x82)
+        block.push_byte((n - 1).to_u8())
+        for i in 0..n - 1 {
+            for _ in 0..f.sizes[i] / 255 { block.push_byte(255) }
+            block.push_byte((f.sizes[i] % 255).to_u8())
+        }
+    } else if f.plan.lacing == .Fixed && same {
+        block.push_byte(0x84)
+        block.push_byte((n - 1).to_u8())
+    } else {
+        block.push_byte(0x86)
+        block.push_byte((n - 1).to_u8())
+        put_size(mut block, f.sizes[0], 1)
+        for i in 1..n - 1 { put_difference(mut block, f.sizes[i].to_i64() - f.sizes[i - 1].to_i64()) }
+    }
+    block.push_bytes(f.laced)
+    put(mut f.cluster, SIMPLE_BLOCK, block)
+    f.laced.clear()
+    f.sizes.clear()
+}
+
+fn put_difference(mut b: std.bytes.Bytes, d: i64) {
+    let n: u64 = 1
+    while n < 8 && d.unsigned_abs() >= (1u64 << 7 * n - 1) - 1 { n += 1 }
+    put_bytes(mut b, (d + ((1u64 << 7 * n - 1) - 1).to_i64()).to_u64() | 1u64 << 7 * n, n)
+}
+
+priv fn FilmWriter.end_cluster(mut f: FilmWriter) {
+    f.end_block()
+    if f.started.is_some() { put(mut f.done, CLUSTER, f.cluster) }
+    f.cluster.clear()
+    f.started = .None
+    f.clusters += 1
+}
+
+pub fn FilmWriter.finish(move f: FilmWriter) -> Vec<u8> {
+    f.end_cluster()
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 0x4286, 1)
+    put_uint(mut b, 0x42F7, 1)
+    put_uint(mut b, 0x42F2, 4)
+    put_uint(mut b, 0x42F3, 8)
+    put_text(mut b, 0x4282, f.plan.kind)
+    put_uint(mut b, 0x4287, 4)
+    put_uint(mut b, 0x4285, 2)
+    let head = std.bytes.Bytes.new()
+    put(mut head, EBML, b)
+    b.clear()
+    put_uint(mut b, 0x2A_D7B1, f.plan.tick)
+    put_text(mut b, 0x4D80, "flicks-container")
+    put_text(mut b, 0x5741, f.plan.writer)
+    if f.plan.title is .Some(t) { put_text(mut b, 0x7BA9, t) }
+    put_float(mut b, 0x4489, f.end.to_f64() / f.plan.tick.to_f64())
+    let info = std.bytes.Bytes.new()
+    put(mut info, INFO, b)
+    b.clear()
+    for i in 0..f.tracks.len() { put(mut b, TRACK, f.tracks[i].bytes(i + 1, f.plan.lacing)) }
+    let tracks = std.bytes.Bytes.new()
+    put(mut tracks, TRACKS, b)
+    b.clear()
+    let first = SEEKS + info.len() + tracks.len()
+    for c in f.cues {
+        let position = std.bytes.Bytes.new()
+        put_uint(mut position, 0xF7, c.1)
+        put_uint(mut position, 0xF1, first + c.2)
+        let cue = std.bytes.Bytes.new()
+        put_uint(mut cue, 0xB3, c.0)
+        put(mut cue, 0xB7, position)
+        put(mut b, 0xBB, cue)
+    }
+    let cues = std.bytes.Bytes.new()
+    if !b.is_empty() { put(mut cues, CUES, b) }
+    // Three entries at most, which fit in any case.
+    b.clear()
+    put_seek(mut b, INFO, SEEKS)
+    put_seek(mut b, TRACKS, SEEKS + info.len())
+    if !cues.is_empty() { put_seek(mut b, CUES, first + f.done.len()) }
+    let out = std.bytes.Bytes.with_capacity(head.len() + 12 + first + f.done.len() + cues.len())
+    out.push_bytes(head)
+    put_id(mut out, SEGMENT)
+    put_size(mut out, first + f.done.len() + cues.len(), 8)
+    let start = out.len()
+    put(mut out, SEEK_HEAD, b)
+    let left = SEEKS - (out.len() - start) - 2
+    put(mut out, VOID, [0u8 for _ in 0..left])
+    out.push_bytes(info)
+    out.push_bytes(tracks)
+    out.push_bytes(f.done)
+    out.push_bytes(cues)
+    out.into_vec()
+}
+
+fn put_seek(mut b: std.bytes.Bytes, id: u32, position: u64) {
+    let kind = std.bytes.Bytes.new()
+    put_id(mut kind, id)
+    let seek = std.bytes.Bytes.new()
+    put(mut seek, 0x53AB, kind)
+    put_uint(mut seek, 0x53AC, position)
+    put(mut b, 0x4DBB, seek)
+}
+
+fn TrackPlan.bytes(t: TrackPlan, number: u64, lacing: Lacing) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, 0xD7, number)
+    put_uint(mut b, 0x73C5, 0x1000 + number)
+    put_uint(mut b, 0x83, t.kind.code())
+    put_uint(mut b, 0x9C, if t.kind == .Audio && lacing != .None { 1 } else { 0 })
+    if t.language is .Some(s) { put_text(mut b, 0x22_B59C, s) }
+    if t.name is .Some(s) { put_text(mut b, 0x536E, s) }
+    put_text(mut b, 0x86, t.codec_id)
+    if !t.private.is_empty() { put(mut b, 0x63A2, t.private) }
+    if t.default_duration is .Some(n) { put_uint(mut b, 0x23_E383, n) }
+    if t.delay > 0 { put_uint(mut b, 0x56AA, t.delay) }
+    if t.pre_roll > 0 { put_uint(mut b, 0x56BB, t.pre_roll) }
+    let inner = std.bytes.Bytes.new()
+    if t.size is .Some(s) {
+        put_uint(mut inner, 0xB0, s.0.to_u64())
+        put_uint(mut inner, 0xBA, s.1.to_u64())
+        put(mut b, 0xE0, inner)
+        inner.clear()
+    }
+    if t.audio is .Some(a) {
+        put_float(mut inner, 0xB5, a.rate)
+        put_uint(mut inner, 0x9F, a.channels)
+        if a.bits is .Some(n) { put_uint(mut inner, 0x6264, n) }
+        put(mut b, 0xE1, inner)
+    }
+    b.into_vec()
+}

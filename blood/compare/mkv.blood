@@ -1,0 +1,289 @@
+/// The other half is `crates/container/examples/mkv.rs`.
+namespace compare.mkv
+
+fn hex(mut o: std.bytes.Bytes, d: [u8]) {
+    for b in d { o.push_hex(b.to_u64(), 2, .Lower) }
+    o.push_byte(' ')
+}
+
+fn b(on: bool) -> str { if on { "1" } else { "0" } }
+
+fn n<T: std.Show>(x: Option<T>) -> str { if x is .Some(v) { "$v" } else { "-" } }
+
+fn bits(x: Option<f64>) -> str { if x is .Some(v) { "${v.to_bits()}" } else { "-" } }
+
+fn message(e: container.Error) -> str {
+    match e {
+        .Io { .. } | .Truncated { .. } => "io"
+        .NotMatroska { message } if message.starts_with("DocType") => "kind"
+        _ => e.message()
+    }
+}
+
+fn put_codec(mut o: std.bytes.Bytes, c: container.mkv.Codec) {
+    o.push_str("  ${c.name()} ")
+    match c {
+        .Avc { avcc } => hex(mut o, avcc)
+        .Hevc { hvcc } => hex(mut o, hvcc)
+        .Vp9 { private } | .Flac { private } => hex(mut o, private)
+        .Av1 { av1c } => hex(mut o, av1c)
+        .Apv { apvc } => hex(mut o, apvc)
+        .Aac { config } => hex(mut o, config)
+        .Opus { head } => hex(mut o, head)
+        .ProRes { kind } => if kind is .Some(k) { hex(mut o, k) } else { hex(mut o, []) }
+        .Windows { kind, header } => {
+            hex(mut o, kind)
+            hex(mut o, header)
+        }
+        .Vorbis { headers } => for h in headers { hex(mut o, h) }
+        .Pcm { float, big_endian, bits } => o.push_str("${b(float)} ${b(big_endian)} $bits")
+        .Ass { header, old } => {
+            o.push_str("${b(old)} ")
+            hex(mut o, header)
+        }
+        _ => {}
+    }
+    o.push_byte('\n')
+}
+
+fn put_chapter(mut o: std.bytes.Bytes, c: container.mkv.Chapter) {
+    o.push_str(" ( ${c.uid} ${n(c.id)} ${c.start} ${n(c.end)} ${b(c.hidden)} ${b(c.enabled)}")
+    for d in c.names { o.push_str(" [${d.name} ${std.text.join(d.languages, ",")} ${std.text.join(d.language_tags, ",")} ${std.text.join(d.countries, ",")}]") }
+    for x in c.chapters { put_chapter(mut o, x) }
+    o.push_str(" )")
+}
+
+fn put_tag(mut o: std.bytes.Bytes, t: container.mkv.SimpleTag) {
+    o.push_str(" ( ${t.name} ${t.language} ${b(t.default)} ${n(t.text)} ")
+    if t.binary is .Some(d) { hex(mut o, d) } else { hex(mut o, []) }
+    for x in t.tags { put_tag(mut o, x) }
+    o.push_str(" )")
+}
+
+fn put_list(mut o: std.bytes.Bytes, l: Vec<u64>) {
+    for x in l { o.push_str(" $x") }
+    o.push_byte('|')
+}
+
+fn put_track(mut o: std.bytes.Bytes, f: container.mkv.Film, index: u64) {
+    let t = f.tracks[index]
+    let kind = match t.kind { .Video => 1, .Audio => 2, .Complex => 3, .Logo => 16, .Subtitle => 17, .Buttons => 18, .Control => 32, .Metadata => 33, .Other { code } => code.to_u64() }
+    let base = t.timebase()
+    o.push_str(" track ${t.number} ${t.uid} $kind ${b(t.enabled)} ${b(t.default)} ${b(t.forced)} ${b(t.hearing_impaired)} ${b(t.lacing)} ${n(t.default_duration)} ${t.name} ${t.language} ${n(t.language_tag)} ${t.codec_id} ${t.codec_name} ${t.delay} ${t.pre_roll} ${base.0} ${base.1} ${b(t.readable())} ${t.prefix_length()}\n")
+    hex(mut o, t.private)
+    hex(mut o, t.prefix(1000))
+    put_codec(mut o, t.codec)
+    for e in t.encodings {
+        match e {
+            .Stripped { bytes, scope } => {
+                o.push_str(" stripped $scope ")
+                hex(mut o, bytes)
+            }
+            .Compressed { way, settings, scope } => {
+                o.push_str(" compressed $way $scope ")
+                hex(mut o, settings)
+            }
+            .Encrypted { scope } => o.push_str(" encrypted $scope ")
+        }
+    }
+    if t.video is .Some(v) {
+        o.push_str("  video ${v.width} ${v.height} ${n(v.shown_width)} ${n(v.shown_height)} ${v.unit} ${v.crop.top} ${v.crop.bottom} ${v.crop.left} ${v.crop.right} ${v.interlaced} ${n(v.field_order)} ${n(v.stereo)} ${v.alpha} ")
+        if v.layout is .Some(x) { hex(mut o, x) } else { hex(mut o, []) }
+        o.push_str("${n(v.turns())} ${v.pixel_aspect().0} ${v.pixel_aspect().1}")
+        if v.color is .Some(c) {
+            o.push_str(" color")
+            for x in [c.matrix, c.bits, c.chroma.across, c.chroma.down, c.cb.across, c.cb.down, c.siting.across, c.siting.down, c.range, c.transfer, c.primaries, c.most_light, c.most_average_light] { o.push_str(" ${n(x)}") }
+            if c.mastering is .Some(m) { for x in [m.red.x, m.red.y, m.green.x, m.green.y, m.blue.x, m.blue.y, m.white.x, m.white.y, m.brightest, m.darkest] { o.push_str(" ${x.to_bits()}") } }
+        }
+        if v.projection is .Some(p) { o.push_str(" projection ${p.kind} ${p.yaw.to_bits()} ${p.pitch.to_bits()} ${p.roll.to_bits()}") }
+        o.push_byte('\n')
+    }
+    if t.audio is .Some(a) { o.push_str("  audio ${a.rate.to_bits()} ${bits(a.output_rate)} ${a.channels} ${n(a.bits)}\n") }
+    for s in t.samples { o.push_str("   ${s.offset} ${s.size} ${s.pts} ${s.duration} ${b(s.is_sync)} ${s.cluster} ${s.block} ${s.lace} ${if s.addition is .Some(a) { "${a.offset} ${a.size}" } else { "-" }}\n") }
+    if index < 8 {
+        for x in [std.i64.MIN, -1, 0, 500_000_000, 1_000_000_000, std.i64.MAX] { o.push_str(" ${t.to_ticks(x)} ${t.to_nanos(x)} ${n(t.at_pts(t.to_ticks(x)))} ${n(f.sync_at(index, x))} ${t.sync_before(x.to_u32().to_u64())}") }
+        o.push_byte('\n')
+    }
+}
+
+fn put_film(mut o: std.bytes.Bytes, f: container.mkv.Film) {
+    let i = f.info
+    o.push_str("film ${f.kind} ${f.version} ${f.read_version} ${f.inner} ${f.end} ${b(f.live)} ${n(f.first_cluster)} ${b(f.indexed)} ${f.checksums} ${n(f.duration_nanos())}\n")
+    o.push_str(" info ${i.tick} ${bits(i.duration)} ${n(i.title)} ${i.muxer} ${i.writer} ${n(i.date)} ")
+    if i.uuid is .Some(u) { hex(mut o, u) } else { hex(mut o, []) }
+    o.push_byte('\n')
+    for x in f.bad_checksums { o.push_str(" bad $x\n") }
+    for x in f.warnings { o.push_str(" warning $x\n") }
+    for x in f.seeks { o.push_str(" seek ${x.id} ${x.position}\n") }
+    for c in f.cues {
+        o.push_str(" cue ${c.time}")
+        for p in c.positions { o.push_str(" ${p.track} ${p.cluster} ${n(p.block)} ${n(p.number)} ${n(p.duration)}") }
+        o.push_byte('\n')
+    }
+    for c in f.clusters { o.push_str(" cluster ${c.offset} ${c.inner} ${c.end} ${c.time}\n") }
+    for e in f.editions {
+        o.push_str(" edition ${n(e.uid)} ${b(e.hidden)} ${b(e.default)} ${b(e.ordered)}")
+        for c in e.chapters { put_chapter(mut o, c) }
+        o.push_byte('\n')
+    }
+    for t in f.tags {
+        o.push_str(" tag ${t.level} ${n(t.level_name)}")
+        put_list(mut o, t.tracks)
+        put_list(mut o, t.editions)
+        put_list(mut o, t.chapters)
+        put_list(mut o, t.attachments)
+        for s in t.tags { put_tag(mut o, s) }
+        o.push_byte('\n')
+    }
+    for a in f.attachments { o.push_str(" file ${a.uid} ${a.name} ${a.media_type} ${n(a.description)} ${a.offset} ${a.size}\n") }
+    for t in 0..f.tracks.len() { put_track(mut o, f, t) }
+}
+
+fn put_next(mut o: std.bytes.Bytes, mut d: container.mkv.Demuxer, most: u64) needs { container.Source } {
+    for _ in 0..most {
+        match try d.next() {
+            .Ok(.Some(p)) => o.push_str("  ${p.track} ${p.number} ${p.pts} ${p.pts_nanos} ${p.duration} ${p.duration_nanos} ${b(p.is_sync)} ${b(p.discardable)} ${b(p.invisible)} ${n(p.padding)} ${p.offset} ${p.lace} ${p.data.len()} ${std.hash.crc32(p.data)}\n")
+            .Ok(.None) => {
+                o.push_str("  end\n")
+                break
+            }
+            .Err(e) => {
+                o.push_str("  error ${message(e)}\n")
+                break
+            }
+        }
+    }
+}
+
+fn put_bytes(mut o: std.bytes.Bytes, d: [u8]) { o.push_str("  bytes ${d.len()} ${std.hash.crc32(d)}\n") }
+
+fn dump(mut o: std.bytes.Bytes, d: [u8]) {
+    provide { container.Source.Memory(d) } {
+        match try container.mkv.open_with(container.mkv.Options { index: true, checksums: true }) {
+            .Ok(f) => {
+                put_film(mut o, f)
+                for t in 0..std.num.min<u64>(f.tracks.len(), 8) {
+                    let l = f.tracks[t].samples.len()
+                    for i in [0u64, l / 2, l.saturating_sub(1), l] {
+                        match try f.read_sample(t, i) { .Ok(x) => put_bytes(mut o, x), .Err(e) => o.push_str("  error ${message(e)}\n") }
+                        match try f.read_addition(t, i) { .Ok(.None) => o.push_str("  none\n"), .Ok(.Some(x)) => put_bytes(mut o, x), .Err(e) => o.push_str("  error ${message(e)}\n") }
+                    }
+                }
+            }
+            .Err(e) => o.push_str("error ${message(e)}\n")
+        }
+        try {
+            let x = container.mkv.Demuxer.open(container.mkv.Options {})?
+            put_film(mut o, x.film())
+            put_next(mut o, mut x, 10000)
+            for t in 0..std.num.min<u64>(x.film().tracks.len(), 8) { seek(mut o, mut x, t) }
+            x.rewind()
+            put_next(mut o, mut x, 2)
+            for w in x.film().warnings { o.push_str(" warning $w\n") }
+            // An index in the middle of a block.
+            let y = container.mkv.Demuxer.open(container.mkv.Options {})?
+            for _ in 0..6 {
+                put_next(mut o, mut y, 1)
+                y.build_index()?
+            }
+            match try y.seek(0, 900_000_000) { .Ok(p) => o.push_str(" at ${p.pts}\n"), .Err(e) => o.push_str(" error ${message(e)}\n") }
+        } catch { e => o.push_str("error ${message(e)}\n") }
+    }
+}
+
+fn seek(mut o: std.bytes.Bytes, mut x: container.mkv.Demuxer, t: u64) needs { container.Source } {
+    for k in x.film().cue_keyframes(t) { o.push_str(" key ${k.pts} ${k.pts_nanos} ${k.cluster} ${n(k.in_cluster)}\n") }
+    let i: u64 = 0
+    for time in [0i64, 700_000_000, std.i64.MIN, 1_300_000_000, std.i64.MAX, 400_000_000, -5] {
+        let r: Result<Option<container.mkv.Place>, container.Error> = if i < 4 { try x.seek_cue(t, time, 1000) } else { match try x.seek(t, time) { .Ok(p) => .Ok(.Some(p)), .Err(e) => .Err(e) } }
+        i += 1
+        match r { .Ok(.Some(p)) => o.push_str(" at ${p.track} ${p.pts} ${p.pts_nanos} ${n(p.sample)} ${p.cluster} ${p.block}\n"), .Ok(.None) => o.push_str(" nowhere\n"), .Err(e) => o.push_str(" error ${message(e)}\n") }
+        put_next(mut o, mut x, 3)
+    }
+    match try x.keyframes(t) {
+        .Ok(l) => for k in l { o.push_str(" key ${k.pts} ${k.pts_nanos} ${k.cluster} ${n(k.sample)} ${n(k.block)}\n") }
+        .Err(e) => o.push_str(" error ${message(e)}\n")
+    }
+}
+
+const FAR: i64 = 1_152_921_504_606_846_976
+
+fn rewrite(mut o: std.bytes.Bytes, d: [u8]) {
+    provide { container.Source.Memory(d) } {
+        let .Ok(x) = try container.mkv.Demuxer.open(container.mkv.Options {}) else { return }
+        let packets: Vec<container.mkv.Packet> = []
+        for _ in 0..3000 {
+            let .Ok(.Some(p)) = try x.next() else { break }
+            if p.pts_nanos > -FAR && p.pts_nanos < FAR && p.duration_nanos < FAR.to_u64() && x.film().tracks[p.track].delay < FAR.to_u64() { packets.push(move p) }
+        }
+        for way in 0..8 { rewrite_as(mut o, x.film(), packets, way) }
+    }
+}
+
+fn rewrite_as(mut o: std.bytes.Bytes, f: container.mkv.Film, packets: Vec<container.mkv.Packet>, way: u64) {
+    let tracks: Vec<container.mkv.TrackPlan> = []
+    for t in f.tracks {
+        let p = container.mkv.TrackPlan { kind: t.kind, codec_id: t.codec_id.clone(), private: t.private.clone(), audio: t.audio, delay: t.delay, pre_roll: t.pre_roll }
+        p.default_duration = if t.default_duration.is_none() && way >= 4 && t.kind == .Audio { .Some(23_000_000) } else { t.default_duration }
+        if p.default_duration is .Some(n) && n >= FAR.to_u64() { p.default_duration = .None }
+        if way % 2 == 0 {
+            p.language = .Some(t.language.clone())
+            p.name = .Some(t.name.clone())
+        }
+        if t.video is .Some(v) { p.size = .Some((v.width, v.height)) }
+        tracks.push(move p)
+    }
+    let ways: [container.mkv.Lacing; 4] = [.None, .Xiph, .Ebml, .Fixed]
+    let durations: [u64; 3] = [1_000_000_000, 1, 200_000_000]
+    let most: [u64; 4] = [8, 300, 0, 3]
+    let plan = container.mkv.Plan { kind: f.kind.clone(), tick: if way == 5 { 1000 } else { f.info.tick }, cluster_duration: durations[way % 3], lacing: ways[way % 4], most_laced: most[way / 2], title: f.info.title.clone(), writer: "me" }
+    try {
+        let w = container.mkv.FilmWriter.new(move tracks, move plan)?
+        for p in packets { w.write(p.track, p.pts_nanos, p.is_sync, p.data, if way % 3 == 1 && p.duration_nanos > 0 { .Some(p.duration_nanos) } else { .None }) catch { e => o.push_str("frame ${message(e)}\n") } }
+        let d = w.finish()
+        o.push_str("film ${d.len()}\n")
+        o.push_bytes(d)
+    } catch { e => o.push_str("film ${message(e)}\n") }
+}
+
+fn time(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, container.Error } {
+    let length = std.sys.Fs.stat(path)?.len
+    for _ in 0..7 {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { container.Source.File(fd, length) } {
+            let at = std.perf.now_ns()
+            let _ = container.mkv.open()?
+            let opened = std.perf.now_ns() - at
+            at = std.perf.now_ns()
+            let f = container.mkv.open_with(container.mkv.Options { index: true })?
+            let indexed = std.perf.now_ns() - at
+            let (count, sum) = (0u64, 0u64)
+            for t in f.tracks {
+                for s in t.samples {
+                    count += 1
+                    sum = sum.wrapping_add(s.offset ^ s.pts.to_u64())
+                }
+            }
+            at = std.perf.now_ns()
+            let bytes: u64 = 0
+            let d = container.mkv.Demuxer.open(container.mkv.Options {})?
+            while d.next()? is .Some(p) { bytes += p.data.len() }
+            std.sys.Stdio.eprintln("open ${opened / 1000} us, index ${indexed / 1000} us, read all ${(std.perf.now_ns() - at) / 1000} us, $count frames, $bytes bytes, $sum")
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, container.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "time" { return time(args[1])? }
+        let o = std.bytes.Bytes.new()
+        if args[0] == "pack" || args[0] == "writepack" {
+            let d = std.sys.Fs.read(args[1])?
+            let r = std.bytes.Reader.new(d)
+            while r.u32_be() is .Some(n) { if r.take(n.to_u64()) is .Some(film) { if args[0] == "pack" { dump(mut o, film) } else { rewrite(mut o, film) } } }
+        } else if args[0] == "write" { for i in 1..args.len() { rewrite(mut o, std.sys.Fs.read(args[i])?) } } else { for path in args { dump(mut o, std.sys.Fs.read(path)?) } }
+        std.sys.Stdio.write_out(o)?
+    }
+}

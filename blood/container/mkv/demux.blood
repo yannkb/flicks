@@ -1,0 +1,907 @@
+/// Reads a Matroska or WebM film: what it says about itself, where its frames are, and the frames themselves.
+///
+/// `open` stops at the first pictures and finds the rest through the table at the start of the film. `Demuxer` gives the
+/// frames in the order they are in, from any time on.
+///
+/// Ported from `crates/container/src/matroska/demux.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mkv
+
+/// How much is read at once.
+const WINDOW: u64 = 65536
+/// The largest element besides clusters.
+const MOST_META: u64 = 268_435_456
+/// Frames in a whole file, whatever its size.
+const MOST_FRAMES: u64 = 67_108_864
+/// A frame takes some 80 bytes of memory once it is read, and a file can claim many in a few bytes. So each of them
+/// needs 8 bytes of file, but for the first million.
+const FILE_PER_FRAME: u64 = 8
+const FRAMES_ALWAYS: u64 = 1_048_576
+const MOST_TRACKS: u64 = 65536
+
+/// What a file may still claim.
+struct Budget {
+    frames: u64
+    /// Each frame takes one or more, though it can be empty.
+    bytes: u64
+}
+
+fn Budget.new(size: u64) -> Budget { Budget { frames: std.num.clamp<u64>(size / FILE_PER_FRAME, FRAMES_ALWAYS, MOST_FRAMES), bytes: size } }
+
+fn Budget.take(mut b: Budget, frames: Vec<Frame>) fails { container.Error } {
+    let bytes: u64 = 0
+    for f in frames { bytes += std.num.max<u64>(f.size.to_u64(), 1) }
+    if frames.len() > b.frames || bytes > b.bytes { fail container.Error.TooLarge { what: "frame count" } }
+    b.frames -= frames.len()
+    b.bytes -= bytes
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Finds every frame, for `Track.samples`. It reads the heads of all blocks, not what is in them.
+    index: bool = false
+    /// Checks the sums of the elements that have one.
+    checksums: bool = false
+    /// The most to read into memory at once.
+    most_read: u64 = std.u64.MAX
+}
+
+/// A film. Its pictures and sound stay in the source.
+@derive(Eq)
+pub struct Film {
+    /// `matroska` or `webm`.
+    kind: str = "matroska"
+    version: u64 = 1
+    read_version: u64 = 1
+    /// Where what is in the segment starts, and where it ends.
+    inner: u64 = 0
+    end: u64 = 0
+    /// It didn't know its length when it was written.
+    live: bool = false
+    info: Info = Info {}
+    tracks: Vec<Track> = []
+    seeks: Vec<Seek> = []
+    /// By time.
+    cues: Vec<Cue> = []
+    /// All of them only if `indexed`.
+    clusters: Vec<Cluster> = []
+    editions: Vec<Edition> = []
+    tags: Vec<Tag> = []
+    attachments: Vec<Attachment> = []
+    first_cluster: Option<u64> = .None
+    indexed: bool = false
+    checksums: u64 = 0
+    /// Where those elements are that aren't as they were.
+    bad_checksums: Vec<u64> = []
+    /// What was wrong and could be passed over.
+    warnings: Vec<str> = []
+}
+
+/// A frame.
+@derive(Eq, Show)
+pub struct Packet {
+    /// The index of its track, and its number.
+    track: u64
+    number: u64
+    /// In ticks, and in nanoseconds. A duration is 0 if unknown.
+    pts: i64
+    pts_nanos: i64
+    duration: u64
+    duration_nanos: u64
+    is_sync: bool
+    discardable: bool
+    invisible: bool
+    /// Nanoseconds of sound to leave out at its end.
+    padding: Option<i64>
+    offset: u64
+    /// Which one of the frames in its block it is. Without a duration, all of them have the time of the first.
+    lace: u16
+    /// As stored if `Track.readable` says no.
+    data: Vec<u8>
+}
+
+/// Where `Demuxer.seek` went.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    track: u64
+    pts: i64
+    pts_nanos: i64
+    /// If the film is indexed.
+    sample: Option<u64>
+    cluster: u64
+    block: u64
+}
+
+/// A place to start playing from.
+@derive(Copy, Eq, Show)
+pub struct Keyframe {
+    pts: i64
+    pts_nanos: i64
+    cluster: u64
+    /// These two if the film is indexed.
+    sample: Option<u64>
+    block: Option<u64>
+    /// Where the block is in the cluster, if a cue says so.
+    in_cluster: Option<u64>
+}
+
+// ---------------------------------------------------------------- reading
+
+/// The part of the file that was read last.
+struct Window { data: Vec<u8> = [], start: u64 = 0, size: u64, most: u64 }
+
+/// Up to `count` bytes from `at` on; fewer at the end of the file, and no more than `WINDOW`.
+fn Window.peek(mut w: Window, at: u64, count: u64) -> [u8] needs { container.Source } fails { container.Error } {
+    if at >= w.size { return w.data[0..0] }
+    let end = at + std.num.min<u64>(std.num.min<u64>(count, WINDOW), w.size - at)
+    if at < w.start || end - w.start > w.data.len() {
+        w.data = container.Source.read_at(at, std.num.min<u64>(w.size - at, WINDOW))?
+        w.start = at
+    }
+    w.data[at - w.start..end - w.start]
+}
+
+/// Whether so much may be read there.
+fn Window.check(w: Window, at: u64, count: u64) fails { container.Error } {
+    if count > w.most { fail container.Error.TooLarge { what: "read size" } }
+    if at > w.size || count > w.size - at { fail container.Error.Io { message: "read past end of file" } }
+}
+
+fn Window.read(mut w: Window, at: u64, count: u64) -> Vec<u8> needs { container.Source } fails { container.Error } {
+    w.check(at, count)?
+    if count <= WINDOW / 2 { w.peek(at, count)?.to_vec() } else { container.Source.read_at(at, count)? }
+}
+
+/// A number in an element that is no longer than it should be, or its first 8 bytes.
+fn Window.uint(mut w: Window, at: u64, end: u64) -> u64 needs { container.Source } fails { container.Error } { uint(w.peek(at, std.num.min<u64>(end - at, 8))?) }
+
+/// The element at `at`, or `.None` if there is none that can be right.
+fn Window.head(mut w: Window, at: u64, limit: u64) -> Option<Head> needs { container.Source } fails { container.Error } {
+    if at >= limit { return .None }
+    let .Some(h) = Head.read(w.peek(at, 12)?, at) else { return .None }
+    if h.inner() > limit { .None } else { .Some(h) }
+}
+
+/// The next place that looks like the start of an element of the segment.
+fn Window.resync(mut w: Window, from: u64, limit: u64) -> Option<u64> needs { container.Source } fails { container.Error } {
+    let at = from
+    while at < limit && limit - at >= 4 {
+        let d = w.peek(at, WINDOW)?.to_vec()
+        if d.len() < 4 { return .None }
+        for i in 0..d.len() - 3 {
+            if d[i] & 0xF0 != 0x10 { continue }
+            let id = d[i].to_u32() << 24 | d[i + 1].to_u32() << 16 | d[i + 2].to_u32() << 8 | d[i + 3].to_u32()
+            if is_top(id) && id != EBML && id != SEGMENT && w.plausible(at + i, id, limit)? { return .Some(at + i) }
+        }
+        at += d.len() - 3
+    }
+    .None
+}
+
+/// Whether the first element in it fits, which has to be a time in a cluster.
+fn Window.plausible(mut w: Window, at: u64, id: u32, limit: u64) -> bool needs { container.Source } fails { container.Error } {
+    let .Some(h) = w.head(at, limit)? else { return false }
+    if h.id != id || h.overruns(limit) || h.size.is_none() && id != CLUSTER { return false }
+    let end = h.end(limit)
+    let inner = h.inner()
+    for _ in 0..3 {
+        let .Some(e) = w.head(inner, end)? else { return false }
+        if e.overruns(end) { return false }
+        if id != CLUSTER || e.id == TIME { return true }
+        if e.id != CRC && e.id != VOID { return false }
+        inner = e.end(end)
+    }
+    false
+}
+
+/// Where an element of unknown size ends: at the first one that can't be in it.
+fn Window.unknown_end(mut w: Window, from: u64, limit: u64) -> u64 needs { container.Source } fails { container.Error } {
+    let at = from
+    while at < limit {
+        let .Some(h) = w.head(at, limit)? else { return at }
+        if is_top(h.id) || h.size.is_none() { return at }
+        at = h.end(limit)
+    }
+    limit
+}
+
+// ---------------------------------------------------------------- blocks
+
+/// The numbers of the tracks in order, each with its index.
+struct Numbers { list: Vec<(u64, u64)> = [] }
+
+fn Numbers.of(tracks: Vec<Track>) -> Numbers {
+    let list = [(tracks[i].number, i) for i in 0..tracks.len()]
+    list.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    Numbers { list }
+}
+
+/// The first of those with this number.
+fn Numbers.find(n: Numbers, number: u64) -> Option<u64> {
+    let i = std.slice.partition_point(n.list) { x => x.0 < number }
+    if i < n.list.len() && n.list[i].0 == number { .Some(n.list[i].1) } else { .None }
+}
+
+/// Finds the frames of a block, and says its flags. `.None` if it can't be right or its track isn't known.
+fn Window.read_frames(mut w: Window, at: u64, count: u64, cluster_time: i64, numbers: Numbers, mut b: Block) -> Option<u8> needs { container.Source } fails { container.Error } {
+    b.frames.clear()
+    let d = w.peek(at, std.num.min<u64>(count, 16))?
+    let .Some(n) = read_number(d) else { return .None }
+    let length = n.length + 3
+    if d.len() < length { return .None }
+    let after = (d[n.length].to_u16() << 8 | d[n.length + 1].to_u16()).to_i16()
+    let flags = d[n.length + 2]
+    let .Some(track) = numbers.find(n.value) else { return .None }
+    b.track = track
+    b.time = cluster_time.saturating_add(after.to_i64())
+    let from = at + length
+    let size = count - length
+    let way = flags >> 1 & 3
+    if way == 0 {
+        if size > std.u32.MAX_U64 { fail container.Error.TooLarge { what: "frame size" } }
+        b.frames.push(Frame { offset: from, size: size.to_u32() })
+        return .Some(flags)
+    }
+    w.check(from, size)?
+    let fit = if size <= WINDOW / 2 { split_frames(way, w.peek(from, size)?, from, mut b.frames) } else { split_frames(way, container.Source.read_at(from, size)?, from, mut b.frames) }
+    if fit { .Some(flags) } else { .None }
+}
+
+/// What a block has besides, if its number is 1.
+fn Window.read_addition(mut w: Window, from: u64, end: u64) -> Option<Frame> needs { container.Source } fails { container.Error } {
+    let at = from
+    while at < end {
+        let .Some(h) = w.head(at, end)? else { break }
+        at = h.end(end)
+        if h.id != 0xA6 { continue }
+        let id: u64 = 1
+        let found: Option<Frame> = .None
+        let inner = h.inner()
+        while inner < at {
+            let .Some(e) = w.head(inner, at)? else { break }
+            inner = e.end(at)
+            let size = inner - e.inner()
+            if e.id == 0xEE { id = w.uint(e.inner(), inner)? }
+            if e.id == 0xA5 { found = if size > 0 && size <= std.u32.MAX_U64 { .Some(Frame { offset: e.inner(), size: size.to_u32() }) } else { .None } }
+        }
+        if id == 1 && found.is_some() { return found }
+    }
+    .None
+}
+
+/// Fills `b` with the block that `h` starts, or says false if there is none.
+fn Window.read_block(mut w: Window, h: Head, end: u64, cluster_time: i64, numbers: Numbers, mut b: Block) -> bool needs { container.Source } fails { container.Error } {
+    b.at = h.at
+    b.duration = .None
+    b.padding = .None
+    b.addition = .None
+    if h.id == SIMPLE_BLOCK {
+        let .Some(flags) = w.read_frames(h.inner(), end - h.inner(), cluster_time, numbers, mut b)? else { return false }
+        b.is_sync = flags & 0x80 != 0
+        b.discardable = flags & 1 != 0
+        b.invisible = flags & 8 != 0
+        return true
+    }
+    if h.id != BLOCK_GROUP { return false }
+    let found: Option<u8> = .None
+    b.is_sync = true
+    b.discardable = false
+    let at = h.inner()
+    while at < end {
+        let .Some(e) = w.head(at, end)? else { break }
+        let inner = e.inner()
+        at = e.end(end)
+        match e.id {
+            0xA1 => found = w.read_frames(inner, at - inner, cluster_time, numbers, mut b)?
+            0x75A1 => b.addition = w.read_addition(inner, at)?
+            0x9B => b.duration = .Some(w.uint(inner, at)?)
+            // It needs another one.
+            0xFB => b.is_sync = false
+            0x75A2 => b.padding = .Some(int(w.peek(inner, std.num.min<u64>(at - inner, 8))?))
+            _ => {}
+        }
+    }
+    let .Some(flags) = found else { return false }
+    b.invisible = flags & 8 != 0
+    // It belongs to the block, not to one of its frames.
+    if b.frames.len() != 1 { b.addition = .None }
+    true
+}
+
+/// Goes over the blocks of a cluster.
+struct Scan {
+    head: Head
+    limit: u64
+    at: u64
+    time: i64 = 0
+    /// Once there are no more, where the cluster ends.
+    end: u64 = 0
+}
+
+fn Scan.new(head: Head, limit: u64) -> Scan { Scan { head, limit, at: head.inner() } }
+
+fn Scan.cluster(s: Scan) -> Cluster { Cluster { offset: s.head.at, inner: s.head.inner(), end: s.end, time: s.time.to_u64() } }
+
+fn Scan.next(mut s: Scan, mut w: Window, numbers: Numbers, mut b: Block, mut warnings: Vec<str>) -> bool needs { container.Source } fails { container.Error } {
+    let known = s.head.size.is_some()
+    let limit = s.head.end(s.limit)
+    while s.at < limit {
+        let at = s.at
+        let .Some(h) = w.head(at, limit)? else {
+            warnings.push("damaged cluster at ${s.head.at}: undecodable element at $at")
+            s.end = w.resync(at + 1, s.limit)? ?? s.limit
+            return false
+        }
+        if !known && is_top(h.id) {
+            s.end = at
+            return false
+        }
+        if h.size.is_none() || h.overruns(limit) {
+            warnings.push("damaged cluster at ${s.head.at}: element 0x${std.text.fmt_hex_u64_upper(h.id.to_u64(), 1)} at $at overruns")
+            // The end of a file that was cut off, and not of a wrong size.
+            let cut = h.overruns(limit) && (h.id == SIMPLE_BLOCK || h.id == BLOCK_GROUP) && w.size <= h.inner().saturating_add(h.size ?? 0)
+            s.end = if cut { limit } else { w.resync(at + 1, s.limit)? ?? s.limit }
+            return false
+        }
+        s.at = h.end(limit)
+        if h.id == TIME { s.time = to_signed(w.uint(h.inner(), s.at)?) }
+        if (h.id == SIMPLE_BLOCK || h.id == BLOCK_GROUP) && w.read_block(h, s.at, s.time, numbers, mut b)? { return true }
+    }
+    s.end = limit
+    false
+}
+
+// ---------------------------------------------------------------- opening
+
+pub fn open() -> Film needs { container.Source } fails { container.Error } { open_with(Options {})? }
+
+pub fn open_with(options: Options) -> Film needs { container.Source } fails { container.Error } {
+    let w = Window { size: container.Source.size(), most: options.most_read }
+    open_in(mut w, options)?
+}
+
+fn open_in(mut w: Window, options: Options) -> Film needs { container.Source } fails { container.Error } {
+    let size = w.size
+    // Something else may come before it.
+    let first = w.peek(0, WINDOW)?
+    let start = std.bytes.find(first, 0, first.len(), b"\x1A\x45\xDF\xA3")
+    if start == first.len() { fail container.Error.NotMatroska { message: "no EBML header" } }
+    let .Some(e) = w.head(start, size)? else { fail container.Error.NotMatroska { message: "bad EBML header" } }
+    let film = Film {}
+    film.read_kind(w.read(e.inner(), e.end(size) - e.inner())?)?
+    let at = e.end(size)
+    while true {
+        let .Some(h) = w.head(at, size)? else { fail container.Error.Invalid { message: "no Segment" } }
+        if h.id == SEGMENT {
+            film.inner = h.inner()
+            film.end = h.end(size)
+            film.live = h.size.is_none()
+            if h.overruns(size) { film.warnings.push("Segment extends past end of file (truncated)") }
+            break
+        }
+        if h.size.is_none() { fail container.Error.Invalid { message: "unknown-size element before Segment" } }
+        at = h.end(size)
+    }
+    let k = Walk { options, read: std.BTreeMap.new<u64, u64>(), left: size, budget: Budget.new(size) }
+    k.walk(mut w, mut film)?
+    for i in 0..film.tracks.len() { film.tracks[i].tick = film.info.tick }
+    film
+}
+
+fn Film.read_kind(mut f: Film, d: [u8]) fails { container.Error } {
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x4282 => f.kind = text(e.data)
+            0x4287 => f.version = uint(e.data)
+            0x4285 => f.read_version = uint(e.data)
+            0x42F2 => if uint(e.data) > 4 { fail container.Error.Unsupported { what: "EBMLMaxIDLength > 4" } }
+            0x42F3 => if uint(e.data) > 8 { fail container.Error.Unsupported { what: "EBMLMaxSizeLength > 8" } }
+            _ => {}
+        }
+    }
+    if f.kind != "matroska" && f.kind != "webm" { fail container.Error.NotMatroska { message: "DocType \"${f.kind}\"" } }
+}
+
+/// Goes over the elements of the segment.
+struct Walk {
+    options: Options
+    /// Where those that were read start and end.
+    read: std.BTreeMap<u64, u64>
+    /// Bytes they may still take. They don't lie in each other in a good film, so it can't be more than the file has.
+    left: u64
+    budget: Budget
+    numbers: Numbers = Numbers {}
+    block: Block = Block {}
+}
+
+fn Walk.walk(mut k: Walk, mut w: Window, mut f: Film) needs { container.Source } fails { container.Error } {
+    let end = f.end
+    let at = f.inner
+    while at < end {
+        let .Some(h) = w.head(at, end)? else {
+            let .Some(next) = w.resync(at + 1, end)? else { break }
+            f.warnings.push("undecodable element at $at; resynced at $next")
+            at = next
+            continue
+        }
+        if h.id == EBML || h.id == SEGMENT { break }
+        if h.id == CLUSTER {
+            if f.first_cluster.is_none() {
+                f.first_cluster = .Some(h.at)
+                // Without these, blocks mean nothing.
+                k.follow(mut w, mut f, [INFO, TRACKS])?
+                if !k.options.index { break }
+            }
+            at = k.index(mut w, mut f, h)?
+        } else if is_top(h.id) { at = k.read_element(mut w, mut f, h, end)? } else if h.size.is_none() { at = w.unknown_end(h.inner(), end)? } else if h.overruns(end) && h.id != VOID {
+            let .Some(next) = w.resync(at + 1, end)? else { break }
+            f.warnings.push("oversized element 0x${std.text.fmt_hex_u64_upper(h.id.to_u64(), 1)} at $at; resynced at $next")
+            at = next
+        } else { at = h.end(end) }
+    }
+    k.follow(mut w, mut f, [INFO, TRACKS, CUES, CHAPTERS, TAGS, ATTACHMENTS, SEEK_HEAD])?
+    // Those a second table names, which the first one named.
+    k.follow(mut w, mut f, [CUES, CHAPTERS, TAGS, ATTACHMENTS])?
+    f.cues.sort_by { (a: Cue, b: Cue) -> std.Ordering => a.time.cmp(b.time) }
+    f.indexed = k.options.index
+}
+
+/// Adds the frames of a cluster to their tracks, and says where it ends.
+fn Walk.index(mut k: Walk, mut w: Window, mut f: Film, h: Head) -> u64 needs { container.Source } fails { container.Error } {
+    let s = Scan.new(h, f.end)
+    let cluster = f.clusters.len().to_u32()
+    while s.next(mut w, k.numbers, mut k.block, mut f.warnings)? {
+        k.budget.take(k.block.frames)?
+        f.tracks[k.block.track].add(k.block, cluster, f.info.tick)
+    }
+    if k.options.checksums && h.size.is_some() { f.check(h.at, w.read(h.inner(), s.end - h.inner())?) }
+    f.clusters.push(s.cluster())
+    s.end
+}
+
+fn Track.add(mut t: Track, b: Block, cluster: u32, tick: u64) {
+    let pace = Pace.of(t, tick)
+    for i in 0..b.frames.len() {
+        let (pts, duration) = b.timing(i, pace)
+        if b.is_sync { t.sync.push(t.samples.len().to_u32()) }
+        t.samples.push(Sample { offset: b.frames[i].offset, size: b.frames[i].size, pts, duration, is_sync: b.is_sync, cluster, block: b.at, lace: i.to_u16(), addition: b.addition })
+    }
+}
+
+/// Reads what the table of the film names, if it is one of `ids`.
+fn Walk.follow(mut k: Walk, mut w: Window, mut f: Film, ids: [u32]) needs { container.Source } fails { container.Error } {
+    // Those that are found on the way don't count.
+    for i in 0..f.seeks.len() {
+        let s = f.seeks[i]
+        let wanted = false
+        for id in ids { if id == s.id { wanted = true } }
+        if !wanted || s.position > std.u64.MAX - f.inner { continue }
+        let at = f.inner + s.position
+        if k.read.contains(at) || at >= f.end { continue }
+        let end = f.end
+        if w.head(at, end)? is .Some(h) && h.id == s.id { k.read_element(mut w, mut f, h, end)? } else { f.warnings.push("SeekHead entry 0x${std.text.fmt_hex_u64_upper(s.id.to_u64(), 1)} -> $at does not point at that element") }
+    }
+}
+
+fn Film.check(mut f: Film, at: u64, d: [u8]) {
+    let .Some(fits) = checksum_fits(d) else { return }
+    f.checksums += 1
+    if !fits {
+        f.bad_checksums.push(at)
+        f.warnings.push("CRC-32 mismatch in element at $at")
+    }
+}
+
+/// Reads an element of the segment that isn't a cluster, and says where it ends.
+fn Walk.read_element(mut k: Walk, mut w: Window, mut f: Film, h: Head, limit: u64) -> u64 needs { container.Source } fails { container.Error } {
+    if k.read.get_cloned(h.at) is .Some(end) { return end }
+    let end = if h.size.is_none() { w.unknown_end(h.inner(), std.num.min<u64>(limit, h.inner().saturating_add(k.left)))? } else { h.end(limit) }
+    k.read.insert(h.at, end)
+    let name = "element 0x${std.text.fmt_hex_u64_upper(h.id.to_u64(), 1)} at ${h.at}"
+    if h.overruns(limit) { f.warnings.push("$name truncated") }
+    let size = end - h.inner()
+    if size > k.left || h.size.is_none() && size == k.left && end < limit {
+        k.left = 0
+        f.warnings.push("$name overlaps elements already read; skipped")
+        return end
+    }
+    k.left -= size
+    if h.id == ATTACHMENTS {
+        f.read_attachments(mut w, h.inner(), end)?
+        return end
+    }
+    if size > MOST_META {
+        f.warnings.push("$name too large ($size bytes); skipped")
+        return end
+    }
+    let d = w.read(h.inner(), size)?
+    if k.options.checksums { f.check(h.at, d) }
+    if h.id == SEEK_HEAD { parse_seeks(d, mut f.seeks) }
+    if h.id == INFO { f.info = Info.parse(d) }
+    if h.id == TRACKS && f.tracks.is_empty() {
+        let count: u64 = 0
+        let all = Elements.of(d)
+        while all.next() is .Some(e) { if e.id == TRACK { count += 1 } }
+        if count > MOST_TRACKS { fail container.Error.TooLarge { what: "track count" } }
+        f.tracks = parse_tracks(d, f.info.tick)
+        k.numbers = Numbers.of(f.tracks)
+    }
+    if h.id == CUES { parse_cues(d, mut f.cues) }
+    if h.id == CHAPTERS { parse_editions(d, mut f.editions) }
+    if h.id == TAGS { parse_tags(d, mut f.tags) }
+    end
+}
+
+fn Film.read_attachments(mut f: Film, mut w: Window, from: u64, end: u64) needs { container.Source } fails { container.Error } {
+    let at = from
+    while at < end {
+        let .Some(h) = w.head(at, end)? else { break }
+        at = h.end(end)
+        if h.id != 0x61A7 { continue }
+        let a = Attachment {}
+        let inner = h.inner()
+        while inner < at {
+            let .Some(e) = w.head(inner, at)? else { break }
+            inner = e.end(at)
+            let size = inner - e.inner()
+            if e.id == 0x465C {
+                a.offset = e.inner()
+                a.size = size
+            } else if size <= 4096 {
+                let d = w.peek(e.inner(), size)?
+                match e.id { 0x466E => a.name = text(d), 0x4660 => a.media_type = text(d), 0x467E => a.description = .Some(text(d)), 0x46AE => a.uid = uint(d), _ => {} }
+            }
+        }
+        f.attachments.push(move a)
+    }
+}
+
+// ---------------------------------------------------------------- the film
+
+pub fn Film.is_webm(f: Film) -> bool { f.kind == "webm" }
+
+/// As the film says, or up to the end of its last frame if it is indexed.
+pub fn Film.duration_nanos(f: Film) -> Option<u64> {
+    if f.info.duration is .Some(d) { return .Some(std.f64.round(d * f.info.tick.to_f64()).to_u64()) }
+    let end: Option<i64> = .None
+    for t in f.tracks { for s in t.samples { end = .Some(std.num.max<i64>(end ?? std.i64.MIN, later(s.pts, std.num.min<u64>(s.duration, std.i64.MAX.to_u64())))) } }
+    if end is .Some(x) { .Some(std.num.max<i64>(x, 0).to_u64().saturating_mul(f.info.tick)) } else { .None }
+}
+
+/// The index of the track with this number.
+pub fn Film.track_by_number(f: Film, number: u64) -> Option<u64> { f.tracks.find_index { t => t.number == number } }
+
+/// The first track of a kind that is to be played by default, or else the first one.
+pub fn Film.track_of_kind(f: Film, kind: Kind) -> Option<u64> {
+    let first = f.tracks.find_index { t => t.kind == kind && t.default }
+    if first.is_some() { first } else { f.tracks.find_index { t => t.kind == kind } }
+}
+
+/// Where a track can be played from as the cues say, without reading more. Empty if they don't.
+pub fn Film.cue_keyframes(f: Film, track: u64) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = []
+    if track >= f.tracks.len() { return out }
+    let tick = f.info.tick
+    let delay = f.tracks[track].delay
+    // To the nearest tick.
+    let early = delay / tick + if delay % tick + tick / 2 >= tick { 1 } else { 0 }
+    for c in f.cues {
+        let .Some(p) = c.position(f.tracks[track].number) else { continue }
+        if p.cluster >= f.end - f.inner { continue }
+        let pts = if c.time >= early { later(0, c.time - early) } else { earlier(0, early - c.time) }
+        out.push(Keyframe { pts, pts_nanos: nanos(0, c.time, 0, delay, tick), cluster: f.inner + p.cluster, sample: .None, block: .None, in_cluster: p.block })
+    }
+    out
+}
+
+fn Cue.position(c: Cue, number: u64) -> Option<CuePosition> {
+    for p in c.positions { if p.track == number { return .Some(p) } }
+    .None
+}
+
+fn Film.sample(f: Film, track: u64, index: u64) -> Sample fails { container.Error } {
+    if track >= f.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    if index >= f.tracks[track].samples.len() { fail container.Error.NoSuchSample { index } }
+    f.tracks[track].samples[index]
+}
+
+/// The bytes of a frame of an indexed film.
+pub fn Film.read_sample(f: Film, track: u64, index: u64) -> Vec<u8> needs { container.Source } fails { container.Error } {
+    let s = f.sample(track, index)?
+    let t = f.tracks[track]
+    if !t.readable() { fail container.Error.Unsupported { what: "content encoding of track ${t.number} (compression/encryption)" } }
+    let out = t.prefix(s.size.to_u64())
+    out.push_bytes(container.read_range(s.offset, s.size.to_u64())?)
+    out
+}
+
+/// What the block of a frame has besides, as stored: in WebM, the picture that says what is transparent.
+pub fn Film.read_addition(f: Film, track: u64, index: u64) -> Option<Vec<u8>> needs { container.Source } fails { container.Error } {
+    let .Some(a) = f.sample(track, index)?.addition else { return .None }
+    .Some(container.read_range(a.offset, a.size.to_u64())?)
+}
+
+/// The frame to start from to show `nanos`, in an indexed film.
+pub fn Film.sync_at(f: Film, track: u64, nanos: i64) -> Option<u64> { if track < f.tracks.len() { f.tracks[track].sync_at_pts(f.tracks[track].to_ticks(nanos)) } else { .None } }
+
+// ---------------------------------------------------------------- frames in order
+
+@derive(Copy)
+struct Inside { time: i64, end: Option<u64> }
+
+/// Reads the frames of all tracks in the order they are in.
+pub struct Demuxer {
+    priv film: Film
+    priv options: Options
+    priv window: Window
+    priv numbers: Numbers
+    priv at: u64
+    priv cluster: Option<Inside> = .None
+    priv block: Block = Block {}
+    /// That of the block, which an index that is built later doesn't change.
+    priv pace: Pace = Pace {}
+    /// Which frame of the block comes next.
+    priv next: u64 = 0
+    /// A block to start in the middle of, and with which frame.
+    priv skip: Option<(u64, u64)> = .None
+    priv done: bool = false
+}
+
+pub fn Demuxer.open(options: Options) -> Demuxer needs { container.Source } fails { container.Error } {
+    let window = Window { size: container.Source.size(), most: options.most_read }
+    let film = open_in(mut window, options)?
+    Demuxer { options, numbers: Numbers.of(film.tracks), at: film.first_cluster ?? film.end, film: move film, window: move window }
+}
+
+pub fn Demuxer.film(d: Demuxer) -> view Film { d.film }
+
+/// Finds every frame, unless that is done.
+pub fn Demuxer.build_index(mut d: Demuxer) needs { container.Source } fails { container.Error } {
+    if d.film.indexed { return }
+    d.film = open_in(mut d.window, Options { index: true, ..d.options })?
+    d.numbers = Numbers.of(d.film.tracks)
+}
+
+/// Where a track can be played from. The film is only indexed if the cues don't say.
+pub fn Demuxer.keyframes(mut d: Demuxer, track: u64) -> Vec<Keyframe> needs { container.Source } fails { container.Error } {
+    if track >= d.film.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    if !d.film.indexed {
+        let found = d.film.cue_keyframes(track)
+        if !found.is_empty() { return found }
+        d.build_index()?
+        if track >= d.film.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    }
+    let t = d.film.tracks[track]
+    let out: Vec<Keyframe> = []
+    for k in t.sync {
+        let s = t.samples[k.to_u64()]
+        out.push(Keyframe { pts: s.pts, pts_nanos: t.to_nanos(s.pts), cluster: d.film.clusters[s.cluster.to_u64()].offset, sample: .Some(k.to_u64()), block: .Some(s.block), in_cluster: .None })
+    }
+    out
+}
+
+/// Back to the first frame.
+pub fn Demuxer.rewind(mut d: Demuxer) {
+    d.start_at(d.film.first_cluster ?? d.film.end, .None)
+    d.skip = .None
+}
+
+priv fn Demuxer.start_at(mut d: Demuxer, at: u64, cluster: Option<Inside>) {
+    d.at = at
+    d.cluster = cluster
+    d.next = std.u64.MAX
+    d.done = false
+}
+
+/// Goes to the last place before `nanos` that a track can be played from, or to its first one. The next frame is that
+/// one. It asks the index, or else the cues, and builds an index only if there are none.
+pub fn Demuxer.seek(mut d: Demuxer, track: u64, nanos: i64) -> Place needs { container.Source } fails { container.Error } {
+    if track >= d.film.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    let ticks = d.film.tracks[track].to_ticks(nanos)
+    if !d.film.indexed {
+        if d.seek_cue(track, nanos, MOST_FRAMES)? is .Some(p) { return p }
+        d.build_index()?
+        if track >= d.film.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    }
+    let t = d.film.tracks[track]
+    let .Some(k) = t.sync_at_pts(ticks) else { fail container.Error.Invalid { message: "track ${t.number} has no keyframes" } }
+    let s = t.samples[k]
+    let c = d.film.clusters[s.cluster.to_u64()]
+    let place = Place { track, pts: s.pts, pts_nanos: t.to_nanos(s.pts), sample: .Some(k), cluster: c.offset, block: s.block }
+    d.start_in(c, s.block, s.lace.to_u64())
+    place
+}
+
+priv fn Demuxer.start_in(mut d: Demuxer, c: Cluster, block: u64, lace: u64) {
+    d.start_at(block, .Some(Inside { time: to_signed(c.time), end: .Some(c.end) }))
+    d.skip = if lace > 0 { .Some((block, lace)) } else { .None }
+}
+
+/// The same with the cues only, or `.None`. No more than `most_frames` frames are looked at.
+pub fn Demuxer.seek_cue(mut d: Demuxer, track: u64, nanos: i64, most_frames: u64) -> Option<Place> needs { container.Source } fails { container.Error } {
+    if track >= d.film.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    let number = d.film.tracks[track].number
+    let delay = d.film.tracks[track].delay
+    let first: Option<(u64, CuePosition)> = .None
+    let best: Option<(u64, CuePosition)> = .None
+    for c in d.film.cues {
+        let early = shows_by(c.time, delay, d.film.info.tick, nanos)
+        // They are in order of time.
+        if !early && first.is_some() { break }
+        if c.position(number) is .Some(p) {
+            if early { best = .Some((c.time, p)) }
+            if first.is_none() { first = .Some((c.time, p)) }
+        }
+    }
+    let found = if best.is_some() { best } else { first }
+    if found is .Some(x) { d.seek_to(track, d.film.tracks[track].to_ticks(nanos), x.0, x.1, most_frames)? } else { .None }
+}
+
+/// Whether what is stored at `ticks` shows at `nanos` or before.
+fn shows_by(ticks: u64, delay: u64, tick: u64, nanos: i64) -> bool {
+    if nanos < 0 && delay < nanos.unsigned_abs() { return false }
+    let limit = if nanos < 0 { delay - nanos.unsigned_abs() } else { delay.wrapping_add(nanos.to_u64()) }
+    let w = ticks.mul_wide(tick)
+    let high: u64 = if nanos >= 0 && limit < delay { 1 } else { 0 }
+    w.hi < high || w.hi == high && w.lo <= limit
+}
+
+priv fn Demuxer.seek_to(mut d: Demuxer, track: u64, ticks: i64, time: u64, p: CuePosition, most_frames: u64) -> Option<Place> needs { container.Source } fails { container.Error } {
+    let limit = d.film.end
+    if p.cluster > std.u64.MAX - d.film.inner {
+        d.film.warnings.push("cue position ${p.cluster} is past the segment end")
+        return .None
+    }
+    let at = d.film.inner + p.cluster
+    let .Some(h) = d.window.head(at, limit)? else { return .None }
+    if h.id != CLUSTER {
+        d.film.warnings.push("cue points at $at, which is not a Cluster")
+        return .None
+    }
+    let end = h.end(limit)
+    if p.block is .Some(inside) && inside < end - h.inner() { if d.seek_block(track, time, h, h.inner() + inside, end)? is .Some(place) { return .Some(place) } }
+    // It doesn't say where in the cluster, or that is wrong.
+    let scan = Scan.new(h, limit)
+    let budget = Budget.new(d.window.size)
+    budget.frames = std.num.min<u64>(budget.frames, most_frames)
+    let block = Block {}
+    let ignored: Vec<str> = []
+    let first: Option<(Place, u64)> = .None
+    let best: Option<(Place, u64)> = .None
+    let pace = Pace.of(d.film.tracks[track], d.film.info.tick)
+    while scan.next(mut d.window, d.numbers, mut block, mut ignored)? {
+        budget.take(block.frames)?
+        if block.track != track || !block.is_sync { continue }
+        for i in 0..block.frames.len() {
+            let pts = block.timing(i, pace).0
+            let x = (Place { track, pts, pts_nanos: block.timing_nanos(i, pace).0, sample: .None, cluster: at, block: block.at }, i)
+            if pts <= ticks && (if best is .Some(b) { pts >= b.0.pts } else { true }) { best = .Some(x) }
+            if if first is .Some(b) { pts < b.0.pts } else { true } { first = .Some(x) }
+        }
+    }
+    let found = if best.is_some() { best } else { first }
+    let .Some(x) = found else { return .None }
+    d.start_in(scan.cluster(), x.0.block, x.1)
+    .Some(x.0)
+}
+
+/// Goes right to the block a cue names, if that is what the cue says. Only the time of the cluster is read before it.
+priv fn Demuxer.seek_block(mut d: Demuxer, track: u64, cue: u64, cluster: Head, at: u64, end: u64) -> Option<Place> needs { container.Source } fails { container.Error } {
+    let time: Option<i64> = .None
+    let before = cluster.inner()
+    // It comes first in a good film.
+    for _ in 0..8 {
+        let .Some(h) = d.window.head(before, at)? else { break }
+        if h.overruns(at) || h.size.is_none() || is_top(h.id) || h.id == SIMPLE_BLOCK || h.id == BLOCK_GROUP { break }
+        before = h.end(end)
+        if h.id == TIME {
+            time = .Some(to_signed(d.window.uint(h.inner(), before)?))
+            break
+        }
+    }
+    let .Some(start) = time else { return .None }
+    let .Some(h) = d.window.head(at, end)? else { return .None }
+    if h.size.is_none() || h.overruns(end) { return .None }
+    let block = Block {}
+    if !d.window.read_block(h, h.end(end), start, d.numbers, mut block)? { return .None }
+    let near = if block.time < 0 { block.time == -1 && cue == 0 } else { block.time.to_u64().saturating_add(1) >= cue && cue.saturating_add(1) >= block.time.to_u64() }
+    if block.track != track || !block.is_sync || !near || block.frames.is_empty() { return .None }
+    let pace = Pace.of(d.film.tracks[track], d.film.info.tick)
+    let place = Place { track, pts: block.timing(0, pace).0, pts_nanos: block.timing_nanos(0, pace).0, sample: .None, cluster: cluster.at, block: at }
+    d.start_at(at, .Some(Inside { time: start, end: if cluster.size.is_none() { .None } else { .Some(end) } }))
+    d.skip = .None
+    .Some(place)
+}
+
+/// The next frame, or `.None` after the last one.
+pub fn Demuxer.next(mut d: Demuxer) -> Option<Packet> needs { container.Source } fails { container.Error } {
+    while d.next >= d.block.frames.len() {
+        if d.done || !d.fill()? {
+            d.done = true
+            return .None
+        }
+    }
+    d.next += 1
+    .Some(d.packet(d.next - 1)?)
+}
+
+priv fn Demuxer.packet(mut d: Demuxer, i: u64) -> Packet needs { container.Source } fails { container.Error } {
+    let (track, frame) = (d.block.track, d.block.frames[i])
+    let size = frame.size.to_u64()
+    let readable = d.film.tracks[track].readable()
+    if size + (if readable { d.film.tracks[track].prefix_length() } else { 0 }) > d.window.most { fail container.Error.TooLarge { what: "packet size" } }
+    let data: Vec<u8> = if readable { d.film.tracks[track].prefix(size) } else { [] }
+    if size <= WINDOW / 2 {
+        let part = d.window.peek(frame.offset, size)?
+        if part.len() != size { fail container.Error.Invalid { message: "frame data past end of file" } }
+        data.push_bytes(part)
+    } else { data.push_bytes(container.read_range(frame.offset, size)?) }
+    let (pts, duration) = d.block.timing(i, d.pace)
+    let (pts_nanos, duration_nanos) = d.block.timing_nanos(i, d.pace)
+    Packet {
+        track
+        number: d.film.tracks[track].number
+        pts
+        pts_nanos
+        duration
+        duration_nanos
+        is_sync: d.block.is_sync
+        discardable: d.block.discardable
+        invisible: d.block.invisible
+        padding: d.block.padding
+        offset: frame.offset
+        lace: i.to_u16()
+        data
+    }
+}
+
+/// Goes on to the next block that has frames. Says false at the end.
+priv fn Demuxer.fill(mut d: Demuxer) -> bool needs { container.Source } fails { container.Error } {
+    let end = d.film.end
+    // The block isn't right again before it is read.
+    d.next = std.u64.MAX
+    while d.at < end || d.cluster.is_some() {
+        let limit = if d.cluster is .Some(c) { c.end ?? end } else { end }
+        if d.at >= limit {
+            d.cluster = .None
+            continue
+        }
+        let head = d.window.head(d.at, limit)?
+        let good = if head is .Some(h) { d.cluster.is_none() || h.size.is_some() && !h.overruns(limit) || d.leaves(h) } else { false }
+        if !good {
+            d.cluster = .None
+            let .Some(at) = d.window.resync(d.at + 1, end)? else { return false }
+            d.at = at
+            continue
+        }
+        let .Some(h) = head else { return false }
+        if d.leaves(h) {
+            d.cluster = .None
+            continue
+        }
+        if d.cluster is .Some(c) {
+            d.at = h.end(limit)
+            if h.id == TIME { d.cluster = .Some(Inside { time: to_signed(d.window.uint(h.inner(), d.at)?), end: c.end }) }
+            if (h.id == SIMPLE_BLOCK || h.id == BLOCK_GROUP) && d.window.read_block(h, d.at, c.time, d.numbers, mut d.block)? {
+                d.next = 0
+                d.pace = Pace.of(d.film.tracks[d.block.track], d.film.info.tick)
+                if d.skip is .Some(s) && s.0 == h.at { d.next = s.1 }
+                d.skip = .None
+                if d.next < d.block.frames.len() { return true }
+            }
+            continue
+        }
+        if h.id == EBML || h.id == SEGMENT { return false }
+        if h.id == CLUSTER {
+            d.cluster = .Some(Inside { time: 0, end: if h.size.is_none() { .None } else { .Some(h.end(end)) } })
+            d.at = h.inner()
+        } else {
+            d.at = if h.size.is_none() { d.window.unknown_end(h.inner(), end)? } else { h.end(end) }
+            if d.at <= h.at { return false }
+        }
+    }
+    false
+}
+
+/// Whether `h` ends the cluster it comes in, whose size isn't known.
+priv fn Demuxer.leaves(d: Demuxer, h: Head) -> bool { if d.cluster is .Some(c) { c.end.is_none() && is_top(h.id) } else { false } }

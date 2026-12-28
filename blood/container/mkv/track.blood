@@ -1,0 +1,361 @@
+/// The tracks of a film, and when their frames show (RFC 9559, 5.1.4).
+///
+/// Times are in ticks, whose length in nanoseconds the file says. The length of frames is in nanoseconds, or in a part of
+/// a block, so a time is kept as whole ticks and the nanoseconds left over. That is exact, and no number passes 64 bits.
+/// What doesn't fit stops at the largest or smallest one that does.
+///
+/// Ported from `crates/container/src/matroska/{track,demux}.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mkv
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Video, Audio, Complex, Logo, Subtitle, Buttons, Control, Metadata, Other { code: u8 } }
+
+fn Kind.of(code: u64) -> Kind {
+    match code { 1 => .Video, 2 => .Audio, 3 => .Complex, 0x10 => .Logo, 0x11 => .Subtitle, 0x12 => .Buttons, 0x20 => .Control, 0x21 => .Metadata, _ => .Other { code: code.to_u8() } }
+}
+
+fn Kind.code(k: Kind) -> u64 {
+    match k { .Video => 1, .Audio => 2, .Complex => 3, .Logo => 0x10, .Subtitle => 0x11, .Buttons => 0x12, .Control => 0x20, .Metadata => 0x21, .Other { code } => code.to_u64() }
+}
+
+/// A color, as x and y of CIE 1931.
+@derive(Copy, Eq, Show)
+pub struct Point { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// The screen the film was made on. Light is in candela per square metre.
+@derive(Copy, Eq, Show)
+pub struct Mastering {
+    red: Point = Point {}
+    green: Point = Point {}
+    blue: Point = Point {}
+    white: Point = Point {}
+    brightest: f64 = 0.0
+    darkest: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pair { across: Option<u64> = .None, down: Option<u64> = .None }
+
+/// Codes are those of ITU-T H.273.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    matrix: Option<u64> = .None
+    bits: Option<u64> = .None
+    chroma: Pair = Pair {}
+    cb: Pair = Pair {}
+    siting: Pair = Pair {}
+    /// 1 is that of television, 2 full, 3 as `matrix` and `transfer` say.
+    range: Option<u64> = .None
+    transfer: Option<u64> = .None
+    primaries: Option<u64> = .None
+    /// The brightest point and the brightest picture.
+    most_light: Option<u64> = .None
+    most_average_light: Option<u64> = .None
+    mastering: Option<Mastering> = .None
+}
+
+/// Where in a round film the view starts, in degrees.
+@derive(Copy, Eq, Show)
+pub struct Projection {
+    /// 0 is flat, 1 round, 2 a cube, 3 a mesh.
+    kind: u64 = 0
+    yaw: f64 = 0.0
+    pitch: f64 = 0.0
+    /// To the left.
+    roll: f64 = 0.0
+}
+
+/// Pixels to cut at each side.
+@derive(Copy, Eq, Show)
+pub struct Crop { top: u32 = 0, bottom: u32 = 0, left: u32 = 0, right: u32 = 0 }
+
+@derive(Copy, Eq)
+pub struct Video {
+    width: u32 = 0
+    height: u32 = 0
+    /// How it is to be shown, in pixels if `unit` is 0. If it is 3, only their ratio counts.
+    shown_width: Option<u32> = .None
+    shown_height: Option<u32> = .None
+    unit: u64 = 0
+    crop: Crop = Crop {}
+    /// 1 is interlaced, 2 is not.
+    interlaced: u64 = 0
+    field_order: Option<u64> = .None
+    stereo: Option<u64> = .None
+    /// 1 if the blocks have a second picture that says what is transparent.
+    alpha: u64 = 0
+    /// How pictures that aren't compressed are laid out.
+    layout: Option<[u8; 4]> = .None
+    color: Option<Color> = .None
+    projection: Option<Projection> = .None
+}
+
+/// How many quarter turns to the right a flat picture is shown with, or `.None` if that isn't how it is turned.
+pub fn Video.turns(v: Video) -> Option<u8> {
+    let .Some(p) = v.projection else { return .Some(0) }
+    if p.kind != 0 || p.yaw != 0.0 || p.pitch != 0.0 || p.roll.rem_euclid(90.0) != 0.0 { return .None }
+    .Some((0.0 - p.roll / 90.0).to_i64().rem_floor(4).to_u8())
+}
+
+/// How wide a pixel is to its height.
+pub fn Video.pixel_aspect(v: Video) -> (u32, u32) {
+    let width = v.width.to_u64().saturating_sub(v.crop.left.to_u64() + v.crop.right.to_u64())
+    let height = v.height.to_u64().saturating_sub(v.crop.top.to_u64() + v.crop.bottom.to_u64())
+    let (w, h) = ((v.shown_width ?? 0).to_u64(), (v.shown_height ?? 0).to_u64())
+    if width == 0 || height == 0 || w == 0 || h == 0 || v.unit != 0 && v.unit != 3 { return (1, 1) }
+    let (across, down) = (w * height, h * width)
+    let g = common(across, down)
+    ((across / g).to_u32(), (down / g).to_u32())
+}
+
+/// The largest number that divides both.
+fn common(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    std.num.max<u64>(x, 1)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Audio {
+    rate: f64 = 8000.0
+    /// After the upper half of the sound is made.
+    output_rate: Option<f64> = .None
+    channels: u64 = 1
+    bits: Option<u64> = .None
+}
+
+/// What was done to the frames before they were stored. Bit 0 of `scope` is for frames, bit 1 for the private data.
+@derive(Eq, Show)
+pub enum Encoding {
+    /// These bytes were cut from the start of each.
+    Stripped { bytes: Vec<u8>, scope: u64 }
+    /// 0 is zlib, 1 bzlib, 2 lzo. Nothing here undoes it.
+    Compressed { way: u64, settings: Vec<u8>, scope: u64 }
+    Encrypted { scope: u64 }
+}
+
+/// One frame in the table of a track.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    offset: u64
+    /// As stored.
+    size: u32
+    pts: i64
+    /// 0 if unknown.
+    duration: u64
+    is_sync: bool
+    /// Which cluster it is in.
+    cluster: u32
+    /// Where its block starts.
+    block: u64
+    /// Which one of the frames in the block it is.
+    lace: u16
+    /// What the block has besides: in WebM, the picture that says what is transparent.
+    addition: Option<Frame>
+}
+
+@derive(Eq)
+pub struct Track {
+    number: u64 = 0
+    uid: u64 = 0
+    kind: Kind = .Other { code: 0 }
+    enabled: bool = true
+    default: bool = true
+    forced: bool = false
+    hearing_impaired: bool = false
+    lacing: bool = true
+    /// Of each frame, in nanoseconds.
+    default_duration: Option<u64> = .None
+    name: str = ""
+    language: str = "eng"
+    /// The newer way to say it, such as `pt-BR`.
+    language_tag: Option<str> = .None
+    codec_id: str = ""
+    private: Vec<u8> = []
+    codec_name: str = ""
+    codec: Codec = .Other { id: "" }
+    /// In nanoseconds: to take from each time, and to decode before a place to start from.
+    delay: u64 = 0
+    pre_roll: u64 = 0
+    video: Option<Video> = .None
+    audio: Option<Audio> = .None
+    /// In the order to undo them.
+    encodings: Vec<Encoding> = []
+    /// Nanoseconds a tick has.
+    tick: u64 = 1_000_000
+    /// Empty unless the film was opened with its index.
+    samples: Vec<Sample> = []
+    /// Which of them need no other.
+    sync: Vec<u32> = []
+}
+
+/// The length of a tick as a fraction of a second.
+pub fn Track.timebase(t: Track) -> (u64, u64) {
+    let g = common(t.tick, 1_000_000_000)
+    (t.tick / g, 1_000_000_000 / g)
+}
+
+/// Whether `read_sample` gives frames a decoder can read.
+pub fn Track.readable(t: Track) -> bool {
+    for e in t.encodings {
+        match e {
+            .Stripped { .. } => {}
+            .Compressed { scope, .. } | .Encrypted { scope } => if scope & 1 != 0 { return false }
+        }
+    }
+    true
+}
+
+/// What to put before a stored frame of `size` bytes: what was cut from it and, for ProRes, the head Matroska leaves out.
+pub fn Track.prefix(t: Track, size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let is_prores = t.codec is .ProRes { .. }
+    if is_prores {
+        b.push_u32_be(size.wrapping_add(t.prefix_length()).to_u32())
+        b.push_str("icpf")
+    }
+    for e in t.encodings {
+        if e is .Stripped { bytes, scope } && scope & 1 != 0 {
+            b.push_bytes(bytes)
+            break
+        }
+    }
+    b.into_vec()
+}
+
+pub fn Track.prefix_length(t: Track) -> u64 {
+    let n: u64 = if t.codec is .ProRes { .. } { 8 } else { 0 }
+    for e in t.encodings { if e is .Stripped { bytes, scope } && scope & 1 != 0 { return n + bytes.len() } }
+    n
+}
+
+pub fn Track.to_nanos(t: Track, ticks: i64) -> i64 { ticks.saturating_mul(t.tick.to_i64()) }
+
+/// Rounded down.
+pub fn Track.to_ticks(t: Track, nanos: i64) -> i64 { nanos.div_floor(t.tick.to_i64()) }
+
+/// Which sample shows at `pts`: the last that started by then, or the very first if none has.
+pub fn Track.at_pts(t: Track, pts: i64) -> Option<u64> {
+    if t.samples.is_empty() { return .None }
+    let best: Option<u64> = .None
+    let most = std.i64.MIN
+    for i in 0..t.samples.len() {
+        let x = t.samples[i].pts
+        if x <= pts && x >= most {
+            most = x
+            best = .Some(i)
+        }
+    }
+    .Some(best ?? 0)
+}
+
+/// The latest sample by `pts` that needs no other, or the first such.
+pub fn Track.sync_at_pts(t: Track, pts: i64) -> Option<u64> {
+    if t.sync.is_empty() { return .None }
+    let best: Option<u64> = .None
+    let most = std.i64.MIN
+    for k in t.sync {
+        let x = t.samples[k.to_u64()].pts
+        if x <= pts && x >= most {
+            most = x
+            best = .Some(k.to_u64())
+        }
+    }
+    .Some(best ?? t.sync[0].to_u64())
+}
+
+/// The nearest one at or before `index` that needs no other; the first if there is none.
+pub fn Track.sync_before(t: Track, index: u64) -> u64 {
+    let n = std.slice.partition_point(t.sync) { x => x.to_u64() <= index }
+    if n == 0 { 0 } else { t.sync[n - 1].to_u64() }
+}
+
+// ---------------------------------------------------------------- times
+
+/// A block and where its frames are. One is filled again and again, so that a scan takes no memory for each.
+struct Block {
+    track: u64 = 0
+    at: u64 = 0
+    /// In ticks.
+    time: i64 = 0
+    frames: Vec<Frame> = []
+    /// Of all frames together, in ticks.
+    duration: Option<u64> = .None
+    is_sync: bool = false
+    discardable: bool = false
+    invisible: bool = false
+    /// Nanoseconds of sound to leave out at its end.
+    padding: Option<i64> = .None
+    addition: Option<Frame> = .None
+}
+
+fn to_signed(v: u64) -> i64 { std.num.min<u64>(v, std.i64.MAX.to_u64()).to_i64() }
+
+/// `a + b`, up to the largest there is.
+fn later(a: i64, b: u64) -> i64 { if b > std.i64.MAX.to_u64().wrapping_sub(a.to_u64()) { std.i64.MAX } else { a.wrapping_add(b.to_i64()) } }
+
+/// `a - b`, down to the smallest there is.
+fn earlier(a: i64, b: u64) -> i64 { if b > a.to_u64().wrapping_sub(std.i64.MIN.to_u64()) { std.i64.MIN } else { a.wrapping_sub(b.to_i64()) } }
+
+/// Ticks and nanoseconds to the nearest tick. Halves go away from 0.
+fn nearest(ticks: i64, left: u64, tick: u64) -> i64 {
+    let up = if ticks >= 0 { left + tick / 2 >= tick } else { left > tick / 2 }
+    if up { ticks.saturating_add(1) } else { ticks }
+}
+
+/// `time` and `ticks` ticks and `left` nanoseconds, less `delay` nanoseconds.
+fn nanos(time: i64, ticks: u64, left: u64, delay: u64, tick: u64) -> i64 {
+    // A tick from the whole ones, if needed, so that what is left isn't below 0.
+    let take = delay / tick + if left < delay % tick { 1 } else { 0 }
+    let more = if left < delay % tick { left + tick - delay % tick } else { left - delay % tick }
+    let whole = if ticks >= take { later(time, ticks - take) } else { earlier(time, take - ticks) }
+    // Below 0, what is left goes towards 0, and must not come after a product that stopped at the limit.
+    if whole < 0 && more > 0 { (whole + 1).saturating_mul(tick.to_i64()).saturating_sub((tick - more).to_i64()) } else { whole.saturating_mul(tick.to_i64()).saturating_add(more.to_i64()) }
+}
+
+/// What the times of the frames in a block depend on besides the block.
+@derive(Copy)
+struct Pace { tick: u64 = 1_000_000, delay: u64 = 0, usual: Option<u64> = .None }
+
+fn Pace.of(t: Track, tick: u64) -> Pace { Pace { tick, delay: t.delay, usual: t.default_duration } }
+
+/// How long after its block frame `i` starts, in whole ticks and the nanoseconds left.
+fn Block.start(b: Block, i: u64, p: Pace) -> (u64, u64) {
+    if b.duration is .Some(d) {
+        let n = b.frames.len()
+        let rest = d % n * i
+        return (d / n * i + rest / n, rest % n * p.tick / n)
+    }
+    if p.usual is .Some(d) {
+        let rest = d % p.tick * i
+        return ((d / p.tick).saturating_mul(i).saturating_add(rest / p.tick), rest % p.tick)
+    }
+    (0, 0)
+}
+
+/// When frame `i` shows, and for how long, in ticks. The delay is rounded by itself, so that times stay on the ticks of
+/// the blocks.
+fn Block.timing(b: Block, i: u64, p: Pace) -> (i64, u64) {
+    let tick = p.tick
+    let (ticks, left) = b.start(i, p)
+    let pts = nearest(later(b.time, ticks), left, tick)
+    if p.delay > 0 { pts = pts.saturating_sub(nearest(to_signed(p.delay / tick), p.delay % tick, tick)) }
+    let (to, more) = b.start(i + 1, p)
+    let length = nearest(to_signed(to), more, tick) - nearest(to_signed(ticks), left, tick)
+    (pts, std.num.max<i64>(length, 0).to_u64())
+}
+
+/// The same in nanoseconds.
+fn Block.timing_nanos(b: Block, i: u64, p: Pace) -> (i64, u64) {
+    let tick = p.tick
+    let (ticks, left) = b.start(i, p)
+    let pts = nanos(b.time, ticks, left, p.delay, tick)
+    if b.duration.is_none() { return (pts, p.usual ?? 0) }
+    let (to, more) = b.start(i + 1, p)
+    let length = if more >= left { (to - ticks).saturating_mul(tick).saturating_add(more - left) } else { (to - ticks - 1).saturating_mul(tick).saturating_add(tick + more - left) }
+    (pts, length)
+}

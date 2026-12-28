@@ -1,0 +1,475 @@
+/// What a film says about itself: its length, what is in which place, chapters, tags and files that belong to it.
+///
+/// Ported from `crates/container/src/matroska/meta.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mkv
+
+/// Chapters and tags can lie in each other. Deeper ones are left out.
+const MOST_DEPTH: u64 = 64
+/// What was cut from the start of each frame is put before each, so its length multiplies what a small file can ask
+/// for. Real ones are a few bytes; frames with a longer one can't be read.
+const MOST_STRIPPED: u64 = 256
+/// About 4.3 seconds. It keeps times within 64 bits.
+const MOST_TICK: u64 = 0x1_0000_0000
+const MOST_CUES: u64 = 1_048_576
+
+@derive(Eq)
+pub struct Info {
+    /// Nanoseconds a tick has.
+    tick: u64 = 1_000_000
+    /// In ticks.
+    duration: Option<f64> = .None
+    title: Option<str> = .None
+    muxer: str = ""
+    writer: str = ""
+    /// Nanoseconds since 2001.
+    date: Option<i64> = .None
+    uuid: Option<Vec<u8>> = .None
+}
+
+/// Where an element is, counted from the start of the segment.
+@derive(Copy, Eq, Show)
+pub struct Seek { id: u32, position: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct CuePosition {
+    /// The number of the track, not its index.
+    track: u64 = 0
+    /// Counted from the start of the segment.
+    cluster: u64 = std.u64.MAX
+    /// Where the block is in the cluster.
+    block: Option<u64> = .None
+    number: Option<u64> = .None
+    duration: Option<u64> = .None
+}
+
+/// A time to start playing from, in ticks.
+@derive(Eq, Show)
+pub struct Cue { time: u64, positions: Vec<CuePosition> }
+
+@derive(Copy, Eq, Show)
+pub struct Cluster {
+    offset: u64
+    /// Where what is in it starts, and where it ends.
+    inner: u64
+    end: u64
+    time: u64
+}
+
+@derive(Eq, Show)
+pub struct ChapterName { name: str = "", languages: Vec<str> = [], language_tags: Vec<str> = [], countries: Vec<str> = [] }
+
+/// Times are in nanoseconds.
+@derive(Eq)
+pub struct Chapter {
+    uid: u64 = 0
+    id: Option<str> = .None
+    start: u64 = 0
+    end: Option<u64> = .None
+    hidden: bool = false
+    enabled: bool = true
+    names: Vec<ChapterName> = []
+    chapters: Vec<Chapter> = []
+}
+
+/// One way to go through the chapters.
+@derive(Eq)
+pub struct Edition { uid: Option<u64> = .None, hidden: bool = false, default: bool = false, ordered: bool = false, chapters: Vec<Chapter> = [] }
+
+@derive(Eq)
+pub struct SimpleTag {
+    name: str = ""
+    language: str = "und"
+    default: bool = true
+    text: Option<str> = .None
+    binary: Option<Vec<u8>> = .None
+    tags: Vec<SimpleTag> = []
+}
+
+/// Without any uid, it is about the whole film.
+@derive(Eq)
+pub struct Tag {
+    /// 50 is a film, 70 a collection, 30 a chapter.
+    level: u64 = 50
+    level_name: Option<str> = .None
+    tracks: Vec<u64> = []
+    editions: Vec<u64> = []
+    chapters: Vec<u64> = []
+    attachments: Vec<u64> = []
+    tags: Vec<SimpleTag> = []
+}
+
+/// A file in the film, such as a font. It stays where it is.
+@derive(Eq, Show)
+pub struct Attachment { uid: u64 = 0, name: str = "", media_type: str = "", description: Option<str> = .None, offset: u64 = 0, size: u64 = 0 }
+
+fn Info.parse(d: [u8]) -> Info {
+    let info = Info {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x2A_D7B1 => {
+                let v = uint(e.data)
+                if v > 0 && v <= MOST_TICK { info.tick = v }
+            }
+            0x4489 => {
+                let v = float(e.data)
+                info.duration = if std.f64.is_finite(v) && v >= 0.0 { .Some(v) } else { .None }
+            }
+            0x7BA9 => info.title = .Some(text(e.data))
+            0x4D80 => info.muxer = text(e.data)
+            0x5741 => info.writer = text(e.data)
+            0x4461 => info.date = .Some(int(e.data))
+            0x73A4 => info.uuid = if e.data.len() == 16 { .Some(e.data.to_vec()) } else { .None }
+            _ => {}
+        }
+    }
+    info
+}
+
+fn parse_seeks(d: [u8], mut out: Vec<Seek>) {
+    let all = Elements.of(d)
+    while all.next() is .Some(s) {
+        if s.id != 0x4DBB { continue }
+        let id: Option<u32> = .None
+        let position: Option<u64> = .None
+        let inner = Elements.of(s.data)
+        while inner.next() is .Some(e) { match e.id { 0x53AB => id = .Some(uint(e.data).to_u32()), 0x53AC => position = .Some(uint(e.data)), _ => {} } }
+        if id is .Some(i) && position is .Some(p) { out.push(Seek { id: i, position: p }) }
+    }
+}
+
+fn CuePosition.parse(d: [u8]) -> CuePosition {
+    let p = CuePosition {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0xF7 => p.track = uint(e.data)
+            0xF1 => p.cluster = uint(e.data)
+            0xF0 => p.block = .Some(uint(e.data))
+            0x5378 => p.number = .Some(uint(e.data))
+            0xB2 => p.duration = .Some(uint(e.data))
+            _ => {}
+        }
+    }
+    p
+}
+
+fn parse_cues(d: [u8], mut out: Vec<Cue>) {
+    let count: u64 = 0
+    for c in out { count += c.positions.len() }
+    let all = Elements.of(d)
+    while all.next() is .Some(c) {
+        if c.id != 0xBB { continue }
+        if count >= MOST_CUES { break }
+        let time: Option<u64> = .None
+        let positions: Vec<CuePosition> = []
+        let inner = Elements.of(c.data)
+        while inner.next() is .Some(e) {
+            if e.id == 0xB3 { time = .Some(uint(e.data)) }
+            if e.id != 0xB7 { continue }
+            if count >= MOST_CUES { break }
+            count += 1
+            let p = CuePosition.parse(e.data)
+            if p.track != 0 && p.cluster != std.u64.MAX { positions.push(p) }
+        }
+        if time is .Some(t) && !positions.is_empty() { out.push(Cue { time: t, positions: move positions }) }
+    }
+}
+
+fn ChapterName.parse(d: [u8]) -> ChapterName {
+    let n = ChapterName {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x85 => n.name = text(e.data)
+            0x437C => n.languages.push(text(e.data))
+            0x437D => n.language_tags.push(text(e.data))
+            0x437E => n.countries.push(text(e.data))
+            _ => {}
+        }
+    }
+    if n.languages.is_empty() { n.languages.push("eng") }
+    n
+}
+
+fn Chapter.parse(d: [u8], depth: u64) -> Chapter {
+    let c = Chapter {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x73C4 => c.uid = uint(e.data)
+            0x5654 => c.id = .Some(text(e.data))
+            0x91 => c.start = uint(e.data)
+            0x92 => c.end = .Some(uint(e.data))
+            0x98 => c.hidden = uint(e.data) != 0
+            0x4598 => c.enabled = uint(e.data) != 0
+            0x80 => c.names.push(ChapterName.parse(e.data))
+            0xB6 => if depth < MOST_DEPTH { c.chapters.push(Chapter.parse(e.data, depth + 1)) }
+            _ => {}
+        }
+    }
+    c
+}
+
+fn parse_editions(d: [u8], mut out: Vec<Edition>) {
+    let all = Elements.of(d)
+    while all.next() is .Some(x) {
+        if x.id != 0x45B9 { continue }
+        let edition = Edition {}
+        let inner = Elements.of(x.data)
+        while inner.next() is .Some(e) {
+            match e.id {
+                0x45BC => edition.uid = .Some(uint(e.data))
+                0x45BD => edition.hidden = uint(e.data) != 0
+                0x45DB => edition.default = uint(e.data) != 0
+                0x45DD => edition.ordered = uint(e.data) != 0
+                0xB6 => edition.chapters.push(Chapter.parse(e.data, 0))
+                _ => {}
+            }
+        }
+        out.push(move edition)
+    }
+}
+
+fn SimpleTag.parse(d: [u8], depth: u64) -> SimpleTag {
+    let t = SimpleTag {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x45A3 => t.name = text(e.data)
+            0x447A => t.language = text(e.data)
+            0x4484 => t.default = uint(e.data) != 0
+            0x4487 => t.text = .Some(text(e.data))
+            0x4485 => t.binary = .Some(e.data.to_vec())
+            0x67C8 => if depth < MOST_DEPTH { t.tags.push(SimpleTag.parse(e.data, depth + 1)) }
+            _ => {}
+        }
+    }
+    t
+}
+
+fn parse_tags(d: [u8], mut out: Vec<Tag>) {
+    let all = Elements.of(d)
+    while all.next() is .Some(x) {
+        if x.id != 0x7373 { continue }
+        let tag = Tag {}
+        let inner = Elements.of(x.data)
+        while inner.next() is .Some(e) {
+            if e.id == 0x67C8 { tag.tags.push(SimpleTag.parse(e.data, 0)) }
+            if e.id != 0x63C0 { continue }
+            let targets = Elements.of(e.data)
+            while targets.next() is .Some(t) {
+                match t.id {
+                    0x68CA => tag.level = uint(t.data)
+                    0x63CA => tag.level_name = .Some(text(t.data))
+                    0x63C5 => tag.tracks.push(uint(t.data))
+                    0x63C9 => tag.editions.push(uint(t.data))
+                    0x63C4 => tag.chapters.push(uint(t.data))
+                    0x63C6 => tag.attachments.push(uint(t.data))
+                    _ => {}
+                }
+            }
+        }
+        out.push(move tag)
+    }
+}
+
+fn Mastering.parse(d: [u8]) -> Mastering {
+    let m = Mastering {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        let v = float(e.data)
+        match e.id {
+            0x55D1 => m.red.x = v
+            0x55D2 => m.red.y = v
+            0x55D3 => m.green.x = v
+            0x55D4 => m.green.y = v
+            0x55D5 => m.blue.x = v
+            0x55D6 => m.blue.y = v
+            0x55D7 => m.white.x = v
+            0x55D8 => m.white.y = v
+            0x55D9 => m.brightest = v
+            0x55DA => m.darkest = v
+            _ => {}
+        }
+    }
+    m
+}
+
+fn Color.parse(d: [u8]) -> Color {
+    let c = Color {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        let v: Option<u64> = .Some(uint(e.data))
+        match e.id {
+            0x55B1 => c.matrix = v
+            0x55B2 => c.bits = v
+            0x55B3 => c.chroma.across = v
+            0x55B4 => c.chroma.down = v
+            0x55B5 => c.cb.across = v
+            0x55B6 => c.cb.down = v
+            0x55B7 => c.siting.across = v
+            0x55B8 => c.siting.down = v
+            0x55B9 => c.range = v
+            0x55BA => c.transfer = v
+            0x55BB => c.primaries = v
+            0x55BC => c.most_light = v
+            0x55BD => c.most_average_light = v
+            0x55D0 => c.mastering = .Some(Mastering.parse(e.data))
+            _ => {}
+        }
+    }
+    c
+}
+
+fn Projection.parse(d: [u8]) -> Projection {
+    let p = Projection {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x7671 => p.kind = uint(e.data)
+            0x7673 => p.yaw = float(e.data)
+            0x7674 => p.pitch = float(e.data)
+            0x7675 => p.roll = float(e.data)
+            _ => {}
+        }
+    }
+    p
+}
+
+fn Video.parse(d: [u8]) -> Video {
+    let v = Video {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        let n = uint(e.data)
+        match e.id {
+            0xB0 => v.width = n.to_u32()
+            0xBA => v.height = n.to_u32()
+            0x54B0 => v.shown_width = .Some(n.to_u32())
+            0x54BA => v.shown_height = .Some(n.to_u32())
+            0x54B2 => v.unit = n
+            0x54BB => v.crop.top = n.to_u32()
+            0x54AA => v.crop.bottom = n.to_u32()
+            0x54CC => v.crop.left = n.to_u32()
+            0x54DD => v.crop.right = n.to_u32()
+            0x9A => v.interlaced = n
+            0x9D => v.field_order = .Some(n)
+            0x53B8 => v.stereo = .Some(n)
+            0x53C0 => v.alpha = n
+            0x2E_B524 => v.layout = if e.data.len() == 4 { .Some(four(e.data)) } else { .None }
+            0x55B0 => v.color = .Some(Color.parse(e.data))
+            0x7670 => v.projection = .Some(Projection.parse(e.data))
+            _ => {}
+        }
+    }
+    v
+}
+
+fn Audio.parse(d: [u8]) -> Audio {
+    let a = Audio {}
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0xB5 => a.rate = float(e.data)
+            0x78B5 => a.output_rate = .Some(float(e.data))
+            0x9F => a.channels = uint(e.data)
+            0x6264 => a.bits = .Some(uint(e.data))
+            _ => {}
+        }
+    }
+    a
+}
+
+struct Ordered { order: u64, encoding: Encoding }
+
+fn Ordered.parse(d: [u8]) -> Ordered {
+    let (order, scope, kind) = (0u64, 1u64, 0u64)
+    let way: u64 = 0
+    let settings: Vec<u8> = []
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0x5031 => order = uint(e.data)
+            0x5032 => scope = uint(e.data)
+            0x5033 => kind = uint(e.data)
+            0x5034 => {
+                way = 0
+                settings = []
+                let inner = Elements.of(e.data)
+                while inner.next() is .Some(x) { match x.id { 0x4254 => way = uint(x.data), 0x4255 => settings = x.data.to_vec(), _ => {} } }
+            }
+            _ => {}
+        }
+    }
+    let encoding: Encoding = if kind == 1 { .Encrypted { scope } } else if way == 3 && settings.len() <= MOST_STRIPPED { .Stripped { bytes: move settings, scope } } else { .Compressed { way, settings: move settings, scope } }
+    Ordered { order, encoding: move encoding }
+}
+
+/// The last one done is the first to undo.
+fn parse_encodings(d: [u8]) -> Vec<Encoding> {
+    let list: Vec<Ordered> = []
+    let all = Elements.of(d)
+    while all.next() is .Some(e) { if e.id == 0x6240 { list.push(Ordered.parse(e.data)) } }
+    list.sort_by { (a: Ordered, b: Ordered) -> std.Ordering => b.order.cmp(a.order) }
+    let out: Vec<Encoding> = []
+    for x in move list {
+        let Ordered { encoding, .. } = move x
+        out.push(move encoding)
+    }
+    out
+}
+
+fn Track.parse(d: [u8], tick: u64) -> Track {
+    let t = Track { tick }
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        match e.id {
+            0xD7 => t.number = uint(e.data)
+            0x73C5 => t.uid = uint(e.data)
+            0x83 => t.kind = Kind.of(uint(e.data))
+            0xB9 => t.enabled = uint(e.data) != 0
+            0x88 => t.default = uint(e.data) != 0
+            0x55AA => t.forced = uint(e.data) != 0
+            0x55AB => t.hearing_impaired = uint(e.data) != 0
+            0x9C => t.lacing = uint(e.data) != 0
+            0x23_E383 => {
+                let n = uint(e.data)
+                t.default_duration = if n > 0 { .Some(n) } else { .None }
+            }
+            0x536E => t.name = text(e.data)
+            0x22_B59C => t.language = text(e.data)
+            0x22_B59D => t.language_tag = .Some(text(e.data))
+            0x86 => t.codec_id = text(e.data)
+            0x63A2 => t.private = e.data.to_vec()
+            0x25_8688 => t.codec_name = text(e.data)
+            0x56AA => t.delay = uint(e.data)
+            0x56BB => t.pre_roll = uint(e.data)
+            0xE0 => t.video = .Some(Video.parse(e.data))
+            0xE1 => t.audio = .Some(Audio.parse(e.data))
+            0x6D80 => t.encodings = parse_encodings(e.data)
+            _ => {}
+        }
+    }
+    if t.kind == .Audio && t.audio.is_none() { t.audio = .Some(Audio {}) }
+    // The private data can be cut like the frames are.
+    let whole: Vec<u8> = []
+    for i in 0..t.encodings.len() { if t.encodings[t.encodings.len() - 1 - i] is .Stripped { bytes, scope } && scope & 2 != 0 { whole.push_bytes(bytes) } }
+    if !whole.is_empty() {
+        whole.push_bytes(t.private)
+        t.private = move whole
+    }
+    t.codec = Codec.of(t.codec_id, t.private, t.audio)
+    t
+}
+
+/// One without a number has no blocks and is left out.
+fn parse_tracks(d: [u8], tick: u64) -> Vec<Track> {
+    let out: Vec<Track> = []
+    let all = Elements.of(d)
+    while all.next() is .Some(e) {
+        if e.id != TRACK { continue }
+        let t = Track.parse(e.data, tick)
+        if t.number != 0 { out.push(move t) }
+    }
+    out
+}

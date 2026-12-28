@@ -1,0 +1,221 @@
+/// The elements a Matroska or WebM file is made of (RFC 8794), and how a block holds several frames (RFC 9559, 10.3).
+///
+/// Ported from `crates/container/src/matroska/{ebml,ids}.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mkv
+
+// Kinds of elements that more than one place here asks for.
+const EBML: u32 = 0x1A45_DFA3
+const SEGMENT: u32 = 0x1853_8067
+const SEEK_HEAD: u32 = 0x114D_9B74
+const INFO: u32 = 0x1549_A966
+const TRACKS: u32 = 0x1654_AE6B
+const CLUSTER: u32 = 0x1F43_B675
+const CUES: u32 = 0x1C53_BB6B
+const ATTACHMENTS: u32 = 0x1941_A469
+const CHAPTERS: u32 = 0x1043_A770
+const TAGS: u32 = 0x1254_C367
+const CRC: u32 = 0xBF
+const VOID: u32 = 0xEC
+const TIME: u32 = 0xE7
+const SIMPLE_BLOCK: u32 = 0xA3
+const BLOCK_GROUP: u32 = 0xA0
+const BLOCK: u32 = 0xA1
+const TRACK: u32 = 0xAE
+
+/// Whether it can only be right inside a Segment, or starts a file. Such a one ends an element of unknown size.
+fn is_top(id: u32) -> bool {
+    id == CLUSTER || id == CUES || id == TAGS || id == SEEK_HEAD || id == INFO || id == TRACKS || id == ATTACHMENTS || id == CHAPTERS || id == EBML || id == SEGMENT
+}
+
+/// A number that says its own length in its first bits.
+@derive(Copy, Eq, Show)
+pub struct Number {
+    value: u64
+    /// In bytes, 1 to 8.
+    length: u64
+    /// All its bits are set. As a size, this means unknown.
+    full: bool
+}
+
+pub fn read_number(d: [u8]) -> Option<Number> {
+    if d.is_empty() { return .None }
+    let length = d[0].to_u64().leading_zeros() - 55
+    if length > 8 || length > d.len() { return .None }
+    let value = d[0].to_u64() & 0xFF >> length
+    for i in 1..length { value = value << 8 | d[i].to_u64() }
+    .Some(Number { value, length, full: value == (1u64 << 7 * length) - 1 })
+}
+
+/// The kind of an element, with the bits that say its length, and how many bytes it takes. A kind of all zeros is only
+/// right in one byte, where Matroska uses it for `ChapterDisplay`.
+pub fn read_id(d: [u8]) -> Option<(u32, u64)> {
+    let .Some(n) = read_number(d) else { return .None }
+    if n.length > 4 || n.full || n.value == 0 && n.length > 1 { return .None }
+    .Some(((n.value | 1u64 << 7 * n.length).to_u32(), n.length))
+}
+
+/// The start of an element.
+@derive(Copy, Eq, Show)
+struct Head {
+    id: u32
+    at: u64
+    /// `.None` when it isn't known.
+    size: Option<u64>
+    /// How long the head itself is.
+    length: u64
+}
+
+fn Head.read(d: [u8], at: u64) -> Option<Head> {
+    let .Some((id, n)) = read_id(d) else { return .None }
+    let .Some(size) = read_number(d[n..]) else { return .None }
+    .Some(Head { id, at, size: if size.full { .None } else { .Some(size.value) }, length: n + size.length })
+}
+
+/// Where what is in it starts.
+fn Head.inner(h: Head) -> u64 { h.at + h.length }
+
+/// Where it ends, which is at `limit` when it says more or nothing.
+fn Head.end(h: Head, limit: u64) -> u64 { if h.size is .Some(n) { std.num.min<u64>(h.inner().saturating_add(n), limit) } else { limit } }
+
+fn Head.overruns(h: Head, limit: u64) -> bool { if h.size is .Some(n) { h.inner().saturating_add(n) > limit } else { false } }
+
+/// An element in memory.
+@derive(Copy)
+pub struct Element {
+    id: u32
+    data: [u8]
+}
+
+/// Goes over the elements beside each other. One that can't be right is the end, one that is too long is cut.
+pub struct Elements {
+    priv data: [u8]
+    priv at: u64
+}
+
+pub fn Elements.of(data: [u8]) -> Elements { Elements { data, at: 0 } }
+
+pub fn Elements.next(mut e: Elements) -> Option<Element> {
+    let .Some(h) = Head.read(e.data[e.at..], e.at) else {
+        e.at = e.data.len()
+        return .None
+    }
+    let end = h.end(e.data.len())
+    e.at = end
+    .Some(Element { id: h.id, data: e.data[h.inner()..end] })
+}
+
+/// The first 8 bytes at most, as a number.
+fn uint(d: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..std.num.min<u64>(d.len(), 8) { v = v << 8 | d[i].to_u64() }
+    v
+}
+
+fn int(d: [u8]) -> i64 {
+    if d.is_empty() { return 0 }
+    let shift = 64 - 8 * std.num.min<u64>(d.len(), 8)
+    (uint(d) << shift).to_i64() >> shift.to_i64()
+}
+
+fn float(d: [u8]) -> f64 { match d.len() { 4 => std.f32.from_bits(uint(d).to_u32()).to_f64(), 8 => std.f64.from_bits(uint(d)), _ => 0.0 } }
+
+/// Up to the first zero.
+fn text(d: [u8]) -> str { std.text.from_utf8_lossy(d[0..std.bytes.find_byte(d, 0, d.len(), 0)]) }
+
+/// Whether an element that starts with a checksum is as it was, or `.None` if it has none.
+pub fn checksum_fits(d: [u8]) -> Option<bool> {
+    let .Some(h) = Head.read(d, 0) else { return .None }
+    let end = h.end(d.len())
+    if h.id != CRC || end - h.inner() != 4 { return .None }
+    let c = d[h.inner()..end]
+    .Some(std.hash.crc32(d[end..]) == (c[0].to_u32() | c[1].to_u32() << 8 | c[2].to_u32() << 16 | c[3].to_u32() << 24))
+}
+
+/// Where a frame is in the file.
+@derive(Copy, Eq, Show)
+pub struct Frame { offset: u64, size: u32 }
+
+/// Finds the frames in what follows the flags of a block, which starts at `base` in the file. `way` is how they are
+/// packed: 1 is Xiph, 2 all of one size, 3 EBML. Says false if they don't fit.
+fn split_frames(way: u8, d: [u8], base: u64, mut frames: Vec<Frame>) -> bool {
+    if d.is_empty() { return false }
+    let count = d[0].to_u64() + 1
+    let at: u64 = 1
+    let used: u64 = 0
+    // Sizes first. The last one isn't said.
+    if way == 2 {
+        if (d.len() - 1) % count != 0 { return false }
+        let size = (d.len() - 1) / count
+        for _ in 1..count { frames.push(Frame { offset: 0, size: size.to_u32() }) }
+        used = size * (count - 1)
+    } else {
+        let last: i64 = 0
+        for i in 1..count {
+            if way == 1 {
+                last = 0
+                while true {
+                    if at >= d.len() { return false }
+                    let b = d[at]
+                    at += 1
+                    last += b.to_i64()
+                    if b != 255 { break }
+                }
+            } else {
+                let .Some(n) = read_number(d[at..]) else { return false }
+                at += n.length
+                // The first is a size, the others how much more or less than the one before.
+                last = if i == 1 { n.value.to_i64() } else { last + n.value.to_i64() - ((1i64 << (7 * n.length - 1).to_i64()) - 1) }
+            }
+            if last < 0 || last.to_u64() > d.len() - used { return false }
+            used += last.to_u64()
+            frames.push(Frame { offset: 0, size: last.to_u32() })
+        }
+    }
+    if used > d.len() - at { return false }
+    frames.push(Frame { offset: 0, size: (d.len() - at - used).to_u32() })
+    for i in 0..count {
+        frames[i].offset = base + at
+        at += frames[i].size.to_u64()
+    }
+    true
+}
+
+// ---------------------------------------------------------------- writing
+
+fn put_id(mut b: std.bytes.Bytes, id: u32) {
+    let n: u64 = if id >= 0x100_0000 { 4 } else if id >= 0x1_0000 { 3 } else if id >= 0x100 { 2 } else { 1 }
+    for i in 0..n { b.push_byte((id >> (8 * (n - 1 - i)).to_u32()).to_u8()) }
+}
+
+/// In `least` bytes or more.
+fn put_size(mut b: std.bytes.Bytes, size: u64, least: u64) {
+    let n = least
+    while n < 8 && size >= (1u64 << 7 * n) - 1 { n += 1 }
+    put_bytes(mut b, size | 1u64 << 7 * n, n)
+}
+
+/// The last `n` bytes of a number.
+fn put_bytes(mut b: std.bytes.Bytes, v: u64, n: u64) { for i in 0..n { b.push_byte((v >> 8 * (n - 1 - i)).to_u8()) } }
+
+fn put_unknown_size(mut b: std.bytes.Bytes, n: u64) { put_bytes(mut b, (1u64 << 7 * n) - 1 | 1u64 << 7 * n, n) }
+
+fn put(mut b: std.bytes.Bytes, id: u32, d: [u8]) {
+    put_id(mut b, id)
+    put_size(mut b, d.len(), 1)
+    b.push_bytes(d)
+}
+
+fn put_uint(mut b: std.bytes.Bytes, id: u32, v: u64) {
+    let n = std.num.max<u64>(8 - v.leading_zeros() / 8, 1)
+    put_id(mut b, id)
+    put_size(mut b, n, 1)
+    put_bytes(mut b, v, n)
+}
+
+fn put_float(mut b: std.bytes.Bytes, id: u32, v: f64) {
+    put_id(mut b, id)
+    put_size(mut b, 8, 1)
+    b.push_u64_be(v.to_bits())
+}
+
+fn put_text(mut b: std.bytes.Bytes, id: u32, s: str) { put(mut b, id, std.bytes.of_str(s)) }

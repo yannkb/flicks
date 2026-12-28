@@ -17,7 +17,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 
 | Step | Crates | Rust lines | Open licence | State |
 |---|---|---|---|---|
-| 1 | `container`: bits, MP4, Matroska | 14,496 | yes | bits and MP4 done |
+| 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
@@ -45,4 +45,15 @@ MP4, against the same functions in Rust:
 - Each of the 149 films and of 4,500 damaged ones written again in 9 ways, and as a stream, gives the same bytes (1 GB).
 - A film of 2 hours with 496,938 samples opens in 11.5 ms (Rust 12.1), in fragments in 40 ms (Rust 114).
 
-`compare/films.py` makes the films. Differences on purpose: films are written in memory only, and titles longer than 65,535 bytes are cut instead of breaking the file.
+Differences on purpose: films are written in memory only, and titles longer than 65,535 bytes are cut instead of breaking the file.
+
+Matroska and WebM, against the same functions in Rust:
+
+- 136 films in every shape ffmpeg makes read the same: every field, frame, cue and seek. So do 1,088 copies of them written again in 8 ways, with every kind of lacing.
+- 45,000 damaged copies and 15,000 films made with extreme times read the same, with the same errors, and none ends the program.
+- The 136 films, 4,000 damaged ones and 3,000 with extreme times, each written again in 8 ways, give the same bytes (1.2 GB).
+- A film of 2 hours with 496,938 frames opens in 2.2 ms (Rust 1.3), is indexed in 51 ms (Rust 60), and all its frames are read in 67 ms (Rust 444).
+
+Differences on purpose: films are written in memory only, a tick longer than 2^32 ns is refused when writing, the default duration of a frame times its place in a block stops at 2^64 ticks, and the texts of I/O errors.
+
+`compare/films.py` makes and damages the films.

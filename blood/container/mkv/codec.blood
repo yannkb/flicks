@@ -1,0 +1,141 @@
+/// What a track is coded with.
+///
+/// Ported from `crates/container/src/matroska/codec.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mkv
+
+/// The records are as they are in the file: for the codecs of ISO, just what MP4 has in its boxes.
+@derive(Eq)
+pub enum Codec {
+    Avc { avcc: Vec<u8> }
+    Hevc { hvcc: Vec<u8> }
+    Vp8
+    Vp9 { private: Vec<u8> }
+    Av1 { av1c: Vec<u8> }
+    Apv { apvc: Vec<u8> }
+    /// Such as `apcn`, if it says.
+    ProRes { kind: Option<[u8; 4]> }
+    Mjpeg
+    /// Any other codec of Video for Windows.
+    Windows { kind: [u8; 4], header: Vec<u8> }
+    /// Made up when an old file has none.
+    Aac { config: Vec<u8> }
+    Opus { head: Vec<u8> }
+    /// Identification, comments and setup.
+    Vorbis { headers: Vec<Vec<u8>> }
+    /// `fLaC` and its blocks.
+    Flac { private: Vec<u8> }
+    Pcm { float: bool, big_endian: bool, bits: u16 }
+    Ac3
+    Eac3
+    Mp3
+    Mp2
+    Mp1
+    SubRip
+    WebVtt
+    Ass { header: Vec<u8>, old: bool }
+    /// What it says it is.
+    Other { id: str }
+}
+
+/// As ffmpeg calls it.
+pub fn Codec.name(c: Codec) -> str {
+    match c {
+        .Avc { .. } => "h264"
+        .Hevc { .. } => "hevc"
+        .Vp8 => "vp8"
+        .Vp9 { .. } => "vp9"
+        .Av1 { .. } => "av1"
+        .Apv { .. } => "apv"
+        .ProRes { .. } => "prores"
+        .Mjpeg => "mjpeg"
+        .Windows { kind, .. } => std.text.ascii_lower_str(std.text.from_utf8_lossy(kind).trim())
+        .Aac { .. } => "aac"
+        .Opus { .. } => "opus"
+        .Vorbis { .. } => "vorbis"
+        .Flac { .. } => "flac"
+        .Pcm { float, big_endian, bits } => {
+            let k = if float { "f" } else if bits == 8 { "u" } else { "s" }
+            if bits == 8 { "pcm_${k}8" } else { "pcm_$k$bits${if big_endian { "be" } else { "le" }}" }
+        }
+        .Ac3 => "ac3"
+        .Eac3 => "eac3"
+        .Mp3 => "mp3"
+        .Mp2 => "mp2"
+        .Mp1 => "mp1"
+        .SubRip => "subrip"
+        .WebVtt => "webvtt"
+        .Ass { old, .. } => if old { "ssa" } else { "ass" }
+        .Other { id } => id.clone()
+    }
+}
+
+fn four(d: [u8]) -> [u8; 4] requires d.len() >= 4 { [d[0], d[1], d[2], d[3]] }
+
+fn Codec.of(id: str, private: [u8], audio: Option<Audio>) -> Codec {
+    match id {
+        "V_MPEG4/ISO/AVC" => .Avc { avcc: private.to_vec() }
+        "V_MPEGH/ISO/HEVC" => .Hevc { hvcc: private.to_vec() }
+        "V_VP8" => .Vp8
+        "V_VP9" => .Vp9 { private: private.to_vec() }
+        "V_AV1" => .Av1 { av1c: private.to_vec() }
+        "V_APV" => .Apv { apvc: private.to_vec() }
+        "V_PRORES" => .ProRes { kind: if private.len() >= 4 { .Some(four(private)) } else { .None } }
+        "V_MJPEG" => .Mjpeg
+        "V_MS/VFW/FOURCC" => {
+            let kind: [u8; 4] = if private.len() >= 20 { four(private[16..20]) } else { [' ', ' ', ' ', ' '] }
+            match std.text.from_utf8_lossy(kind) {
+                "MJPG" | "mjpg" | "AVRn" | "AVDJ" => .Mjpeg
+                "H264" | "h264" | "avc1" | "X264" | "x264" => .Avc { avcc: [] }
+                "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => .ProRes { kind: .Some(kind) }
+                "apv1" | "APV1" => .Apv { apvc: [] }
+                _ => .Windows { kind, header: private.to_vec() }
+            }
+        }
+        "A_AAC" => .Aac { config: private.to_vec() }
+        "A_OPUS" => .Opus { head: private.to_vec() }
+        "A_VORBIS" => .Vorbis { headers: split_headers(private) }
+        "A_FLAC" => .Flac { private: private.to_vec() }
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
+            let float = id == "A_PCM/FLOAT/IEEE"
+            let said: Option<u64> = if audio is .Some(a) { a.bits } else { .None }
+            .Pcm { float, big_endian: id == "A_PCM/INT/BIG", bits: (said ?? if float { 32 } else { 16 }).to_u16() }
+        }
+        "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => .Ac3
+        "A_EAC3" => .Eac3
+        "A_MPEG/L3" => .Mp3
+        "A_MPEG/L2" => .Mp2
+        "A_MPEG/L1" => .Mp1
+        "S_TEXT/UTF8" => .SubRip
+        "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" | "D_WEBVTT/DESCRIPTIONS" | "D_WEBVTT/METADATA" => .WebVtt
+        "S_TEXT/ASS" | "S_ASS" => .Ass { header: private.to_vec(), old: false }
+        "S_TEXT/SSA" | "S_SSA" => .Ass { header: private.to_vec(), old: true }
+        _ => if id.starts_with("A_AAC/") { .Aac { config: if private.is_empty() { made_up_config(id, audio) } else { private.to_vec() } } } else { .Other { id: id.clone() } }
+    }
+}
+
+const AAC_RATES: [f64; 13] = [96000.0, 88200.0, 64000.0, 48000.0, 44100.0, 32000.0, 24000.0, 22050.0, 16000.0, 12000.0, 11025.0, 8000.0, 7350.0]
+
+fn aac_rate(rate: f64) -> u8 {
+    for i in 0..13 { if AAC_RATES[i] == rate { return i.to_u8() } }
+    4
+}
+
+/// Old files say the kind of AAC in the name of the codec, and nothing else.
+fn made_up_config(id: str, audio: Option<Audio>) -> Vec<u8> {
+    let a = audio ?? Audio { rate: 48000.0, channels: 2 }
+    let object: u8 = if id.ends_with("/MAIN") { 1 } else if id.ends_with("/SSR") { 3 } else if id.ends_with("/LTP") { 4 } else { 2 }
+    let rate = aac_rate(a.rate)
+    let config: Vec<u8> = [object << 3 | rate >> 1, (rate & 1) << 7 | std.num.min<u64>(a.channels, 7).to_u8() << 3]
+    if id.ends_with("/SBR") {
+        // Says that the upper half of the sound is made from the lower one, and the rate that gives.
+        for b in [0x56u8, 0xE5, 0x80 | aac_rate(a.output_rate ?? a.rate * 2.0) << 3] { config.push(b) }
+    }
+    config
+}
+
+/// The headers of Vorbis, which are packed as frames in a block are.
+fn split_headers(d: [u8]) -> Vec<Vec<u8>> {
+    let frames: Vec<Frame> = []
+    if !split_frames(1, d, 0, mut frames) { return [] }
+    [d[f.offset..f.offset + f.size.to_u64()].to_vec() for f in frames]
+}

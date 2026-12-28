@@ -1,0 +1,856 @@
+/// Ported from the tests in `crates/container/src/matroska` and `crates/container/tests/fuzz_matroska.rs`.
+namespace container.mkv
+
+// ---------------------------------------------------------------- elements
+
+fn sized(size: u64, least: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_size(mut b, size, least)
+    b.into_vec()
+}
+
+test "numbers that say their length" {
+    for v in [0u64, 1, 126, 127, 128, 16382, 16383, 16384, 1u64 << 20, (1u64 << 56) - 2] {
+        let d = sized(v, 1)
+        assert read_number(d) == .Some(Number { value: v, length: d.len(), full: false })
+    }
+    // 127 takes two bytes, as one with all bits set means unknown.
+    assert sized(127, 1) == [0x40u8, 0x7F]
+    assert sized(5, 8) == [1u8, 0, 0, 0, 0, 0, 0, 5]
+    for n in 1..9 {
+        let b = std.bytes.Bytes.new()
+        put_bytes(mut b, (1u64 << 7 * n) - 1 | 1u64 << 7 * n, n)
+        assert read_number(b) is .Some(x) && x.full && x.length == n
+    }
+    assert read_number([0u8, 1, 2]).is_none()
+    assert read_number([0x40u8]).is_none()
+    assert read_number([]).is_none()
+    assert read_number([0x10u8, 0, 0, 1]) == .Some(Number { value: 1, length: 4, full: false })
+}
+
+test "kinds of elements" {
+    assert read_id([0x1Au8, 0x45, 0xDF, 0xA3, 0x99]) == .Some((EBML, 4))
+    assert read_id([0x42u8, 0x86]) == .Some((0x4286, 2))
+    // Reserved, though a chapter's name uses the second one.
+    assert read_id([0xFFu8]).is_none()
+    assert read_id([0x80u8]) == .Some((0x80, 1))
+    assert read_id([0x40u8, 0]).is_none()
+    assert read_id([8u8, 0, 0, 0, 1]).is_none()
+    for id in [0xA3u32, 0x4286, 0x2A_D7B1, 0x1F43_B675] {
+        let b = std.bytes.Bytes.new()
+        put_id(mut b, id)
+        assert read_id(b) == .Some((id, b.len()))
+    }
+}
+
+test "values" {
+    assert uint([]) == 0 && uint([1u8, 0]) == 256
+    assert int([]) == 0 && int([0xFFu8]) == -1 && int([0xFFu8, 0xFE]) == -2 && int([0x7Fu8]) == 127
+    assert int([0x80u8, 0, 0, 0, 0, 0, 0, 0]) == std.i64.MIN
+    assert float([0x3Fu8, 0xC0, 0, 0]) == 1.5 && float([0x40u8, 2, 0, 0, 0, 0, 0, 0]) == 2.25 && float([1u8]) == 0.0
+    assert text(b"abc\0\0") == "abc"
+    assert text([0x61u8, 0xFF, 0x62]) == "a\u{FFFD}b"
+}
+
+test "checksums" {
+    let d: Vec<u8> = [0xBF, 0x84, 0, 0, 0, 0, 0x42, 0x86, 0x81, 1]
+    let sum = std.hash.crc32(d[6..])
+    for i in 0..4 { d[2 + i] = (sum >> 8 * i.to_u32()).to_u8() }
+    assert checksum_fits(d) == .Some(true)
+    d[9] = 0
+    assert checksum_fits(d) == .Some(false)
+    assert checksum_fits(d[6..]).is_none()
+}
+
+test "elements beside each other" {
+    // The last one is longer than what is left.
+    let all = Elements.of([0x42u8, 0x86, 0x81, 1, 0xEC, 0x82, 0, 0, 0xA3, 0x85, 1, 2])
+    assert all.next() is .Some(a) && a.id == 0x4286 && a.data == [1u8]
+    assert all.next() is .Some(b) && b.id == 0xEC && b.data.len() == 2
+    assert all.next() is .Some(c) && c.data == [1u8, 2]
+    assert all.next().is_none()
+    let bad = Elements.of([0u8, 1])
+    assert bad.next().is_none()
+}
+
+fn sizes(way: u8, d: [u8]) -> Option<Vec<u64>> {
+    let frames: Vec<Frame> = []
+    if !split_frames(way, d, 1000, mut frames) { return .None }
+    let at = 1000 + d.len()
+    for i in 0..frames.len() {
+        let f = frames[frames.len() - 1 - i]
+        at -= f.size.to_u64()
+        assert f.offset == at
+    }
+    .Some([f.size.to_u64() for f in frames])
+}
+
+fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+fn repeated(b: u8, n: u64) -> Vec<u8> { [b for _ in 0..n] }
+
+test "several frames in a block" {
+    assert sizes(1, joined([[2u8, 255, 45, 2], repeated(7, 300), [1u8, 2, 3, 4, 5]])) == .Some([300u64, 2, 3])
+    // A multiple of 255 ends with a zero.
+    assert sizes(1, joined([[1u8, 255, 0], repeated(1, 255), [9u8]])) == .Some([255u64, 1])
+    assert sizes(1, [1u8, 200, 1]).is_none()
+    assert sizes(1, [1u8, 255]).is_none()
+    assert sizes(3, joined([[3u8, 0x85, 0xBD, 0xC0], repeated(0, 14)])) == .Some([5u64, 3, 4, 2])
+    assert sizes(3, [1u8, 0x90]).is_none()
+    // One less than nothing.
+    assert sizes(3, [2u8, 0x81, 0x80, 0, 0, 0]).is_none()
+    assert sizes(2, [2u8, 1, 1, 2, 2, 3, 3]) == .Some([2u64, 2, 2])
+    assert sizes(2, [2u8, 1, 1]).is_none()
+    for way in 1..4 { assert sizes(way.to_u8(), []).is_none() }
+}
+
+// ---------------------------------------------------------------- codecs and tracks
+
+test "codecs by name" {
+    assert Codec.of("V_MPEG4/ISO/AVC", [1u8, 2], .None) == .Avc { avcc: [1u8, 2] }
+    assert Codec.of("V_APV", [], .None).name() == "apv"
+    assert Codec.of("V_PRORES", b"apcn", .None) == .ProRes { kind: .Some(['a', 'p', 'c', 'n']) }
+    let header = repeated(0, 40)
+    for x in [("MJPG", "mjpeg"), ("x264", "h264"), ("apch", "prores"), ("APV1", "apv"), ("FFV1", "ffv1")] {
+        for i in 0..4 { header[16 + i] = x.0.byte(i) }
+        assert Codec.of("V_MS/VFW/FOURCC", header, .None).name() == x.1
+    }
+    let a = Audio { rate: 44100.0, channels: 2, bits: .Some(24) }
+    assert Codec.of("A_PCM/INT/LIT", [], .Some(a)).name() == "pcm_s24le"
+    assert Codec.of("A_PCM/FLOAT/IEEE", [], .Some(a)) == .Pcm { float: true, big_endian: false, bits: 24 }
+    assert Codec.of("A_AAC/MPEG4/LC", [], .Some(a)) == .Aac { config: [0x12u8, 0x10] }
+    assert Codec.of("S_TEXT/UTF8", [], .None).name() == "subrip"
+    assert Codec.of("X_WHATEVER", [], .None) == .Other { id: "X_WHATEVER" }
+    assert split_headers([2u8, 3, 2, 1, 1, 1, 2, 2, 3, 3, 3, 3]) == [[1u8, 1, 1], [2u8, 2], [3u8, 3, 3, 3]]
+}
+
+test "how a picture is turned" {
+    assert Video {}.turns() == .Some(0)
+    for x in [(0.0f64, 0u8), (-90.0, 1), (180.0, 2), (-180.0, 2), (90.0, 3), (-270.0, 3), (270.0, 1), (360.0, 0)] { assert Video { projection: .Some(Projection { roll: x.0 }) }.turns() == .Some(x.1) }
+    for p in [Projection { kind: 1, roll: -90.0 }, Projection { yaw: 180.0 }, Projection { pitch: 180.0 }, Projection { roll: 45.0 }, Projection { roll: std.f64.NAN }] { assert Video { projection: .Some(p) }.turns().is_none() }
+}
+
+test "how wide a pixel is" {
+    assert Video { width: 1920, height: 1080, shown_width: .Some(1440), shown_height: .Some(1080) }.pixel_aspect() == (3, 4)
+    let cut = Crop { top: std.u32.MAX, bottom: 1, left: std.u32.MAX, right: 1 }
+    assert Video { width: 640, height: 480, shown_width: .Some(640), shown_height: .Some(480), crop: cut }.pixel_aspect() == (1, 1)
+}
+
+/// An element with others in it.
+fn around(id: u32, parts: Vec<Vec<u8>>) -> Vec<u8> { element(id, joined(parts)) }
+
+fn element(id: u32, d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put(mut b, id, d)
+    b.into_vec()
+}
+
+fn number(id: u32, v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_uint(mut b, id, v)
+    b.into_vec()
+}
+
+fn real(id: u32, v: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_float(mut b, id, v)
+    b.into_vec()
+}
+
+fn words(id: u32, s: str) -> Vec<u8> { element(id, std.bytes.of_str(s)) }
+
+fn big_endian(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(v)
+    b.into_vec()
+}
+
+fn many(d: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push_bytes(d) }
+    out
+}
+
+test "cues are limited in all" {
+    let position = around(0xB7, [number(0xF7, 1), number(0xF1, 0)])
+    let one = around(0xBB, [number(0xB3, 42), many(position, MOST_CUES + 1)])
+    let out: Vec<Cue> = []
+    parse_cues(one, mut out)
+    assert out.len() == 1 && out[0].time == 42 && out[0].positions.len() == MOST_CUES
+    parse_cues(one, mut out)
+    assert out.len() == 1
+    out.clear()
+    parse_cues(many(around(0xBB, [number(0xB3, 7), position]), MOST_CUES + 1), mut out)
+    assert out.len() == MOST_CUES
+}
+
+fn stripping(d: [u8], scope: u64) -> Vec<u8> { around(0x6240, [number(0x5032, scope), around(0x5034, [number(0x4254, 3), element(0x4255, d)])]) }
+
+test "what was cut from the start of frames" {
+    assert parse_encodings(stripping(repeated(7, MOST_STRIPPED), 1))[0] is .Stripped { bytes, .. } && bytes.len() == MOST_STRIPPED
+    assert parse_encodings(stripping(repeated(7, MOST_STRIPPED + 1), 1))[0] is .Compressed { way, .. } && way == 3
+    let track = around(TRACK, [number(0xD7, 1), words(0x86, "V_TEST"), words(0x63A2, "private"), around(0x6D80, [stripping(b"first", 2), stripping([], 2), stripping(b"second", 2), stripping(b"frame", 1)])])
+    let t = parse_tracks(track, 1000)
+    assert t.len() == 1 && t[0].private == std.bytes.of_str("secondfirstprivate") && t[0].prefix(9) == std.bytes.of_str("frame")
+}
+
+test "chapters and tags in each other" {
+    // Of unknown size, so that each one is in the one before.
+    let chapter = Chapter.parse(many([0xB6u8, 0xFF], 100_000), 0)
+    let tag = SimpleTag.parse(many([0x67u8, 0xC8, 0xFF], 100_000), 0)
+    let (chapters, tags) = (0u64, 0u64)
+    while !chapter.chapters.is_empty() {
+        let inner = chapter.chapters[0].clone()
+        chapter = move inner
+        chapters += 1
+    }
+    while !tag.tags.is_empty() {
+        let inner = tag.tags[0].clone()
+        tag = move inner
+        tags += 1
+    }
+    assert chapters == MOST_DEPTH && tags == MOST_DEPTH
+}
+
+// ---------------------------------------------------------------- times
+
+test "times that don't fit stop at the limit" {
+    let (most, least) = (std.i64.MAX, std.i64.MIN)
+    assert later(-5, 3) == -2 && later(most - 1, 5) == most && later(-32768, std.u64.MAX) == most && later(-1, 1u64 << 63) == most
+    assert earlier(5, 7) == -2 && earlier(-1, std.u64.MAX) == least && earlier(0, 1u64 << 63) == least
+    assert nearest(3, 5, 10) == 4 && nearest(3, 4, 10) == 3 && nearest(-3, 5, 10) == -3 && nearest(-3, 6, 10) == -2 && nearest(most, 9, 10) == most
+    // 7 ticks of 10 and 3, less 25, and less than nothing.
+    assert nanos(7, 0, 3, 25, 10) == 48 && nanos(1, 0, 3, 25, 10) == -12 && nanos(0, 0, 0, std.u64.MAX, 10) == least
+    // The delay brings back what would have been too large.
+    assert nanos(most, 0, 0, 10, 1) == most - 10 && nanos(most, 100, 0, 100, 1) == most
+    assert shows_by(5, 10, 10, 40) && !shows_by(5, 10, 10, 39) && shows_by(1, 20, 10, -10) && !shows_by(1, 20, 10, -11) && !shows_by(std.u64.MAX, 0, 0x1_0000_0000, most) && shows_by(std.u64.MAX, std.u64.MAX, 1, 0)
+}
+
+test "frames share the time of their block" {
+    let b = Block { time: 100, duration: .Some(10) }
+    for _ in 0..3 { b.frames.push(Frame { offset: 0, size: 1 }) }
+    let t = Pace { delay: 1_600_000 }
+    // A third of 10 each, less 2 for the delay.
+    assert [b.timing(i, t) for i in 0..3] == [(98i64, 3u64), (101, 4), (105, 3)]
+    assert b.timing_nanos(1, t) == (101_733_333, 3_333_333)
+    b.duration = .None
+    t.usual = .Some(2_500_000)
+    assert [b.timing(i, t) for i in 0..3] == [(98i64, 3u64), (101, 2), (103, 3)]
+    assert b.timing_nanos(2, t) == (103_400_000, 2_500_000)
+}
+
+test "frames of a film are limited by its length" {
+    assert Budget.new(1000).frames == FRAMES_ALWAYS && Budget.new(std.u64.MAX).frames == MOST_FRAMES
+    let b = Budget.new(64u64 << 20)
+    let laced: Vec<Frame> = [Frame { offset: 0, size: 0 } for _ in 0..256]
+    let taken: u64 = 0
+    while (try b.take(laced)).is_ok() { taken += 256 }
+    assert taken == 8u64 << 20
+}
+
+// ---------------------------------------------------------------- films made by hand
+
+fn block(track: u8, after: i16, flags: u8, d: [u8]) -> Vec<u8> { joined([[0x80 | track, (after >> 8).to_u8(), after.to_u8(), flags], d.to_vec()]) }
+
+fn simple(after: i16, flags: u8, d: [u8]) -> Vec<u8> { element(SIMPLE_BLOCK, block(1, after, flags, d)) }
+
+/// The start of an element that doesn't know its size.
+fn endless(id: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_id(mut b, id)
+    b.push_bytes([1u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    b.into_vec()
+}
+
+/// The elements in the first cluster are at `inner`, the segment starts at `start`, and the cluster at `at`.
+struct Made { d: Vec<u8>, start: u64, at: u64 }
+
+/// A film with one track and one cluster.
+fn one_cluster(tick: u64, time: u64, content: [u8]) -> Made {
+    let head = joined([around(EBML, [words(0x4282, "matroska")]), endless(SEGMENT)])
+    let track = around(TRACKS, [around(TRACK, [number(0xD7, 1), number(0x73C5, 1), number(0x83, 1), words(0x86, "V_VP9")])])
+    let start = head.len()
+    let before = joined([head, around(INFO, [number(0x2A_D7B1, tick)]), track])
+    let at = before.len()
+    Made { d: joined([before, endless(CLUSTER), number(TIME, time), content.to_vec()]), start, at }
+}
+
+fn whole(d: [u8]) -> Film fails { container.Error } { provide { container.Source.Memory(d) } { open_with(Options { index: true, checksums: true })? } }
+
+fn packets(d: [u8]) -> Vec<Packet> fails { container.Error } {
+    provide { container.Source.Memory(d) } {
+        let x = Demuxer.open(Options {})?
+        let out: Vec<Packet> = []
+        while x.next()? is .Some(p) { out.push(move p) }
+        out
+    }
+}
+
+/// With all that ffmpeg doesn't write: sizes that aren't known, frames that are cut, groups, checksums and more.
+fn synthetic() -> Vec<u8> {
+    let info = joined([number(0x2A_D7B1, 1_000_000), words(0x7BA9, "Synthetic"), element(VOID, [0u8, 0, 0])])
+    let sum = std.bytes.Bytes.new()
+    sum.push_u32_le(std.hash.crc32(info))
+    let screen: Vec<Vec<u8>> = []
+    let values: [f64; 10] = [0.708, 0.292, 0.17, 0.797, 0.131, 0.046, 0.3127, 0.329, 1000.0, 0.0001]
+    for i in 0..10 { screen.push(real(0x55D1 + i.to_u32(), values[i])) }
+    let color = around(0x55B0, [number(0x55B1, 9), number(0x55B9, 2), number(0x55BA, 16), number(0x55BB, 9), number(0x55BC, 1000), number(0x55BD, 400), around(0x55D0, screen)])
+    let turned = around(0x7670, [number(0x7671, 0), real(0x7675, -90.0)])
+    let video = around(0xE0, [number(0xB0, 1440), number(0xBA, 1080), number(0x54B0, 1920), number(0x54BA, 1080), color, turned])
+    let first = around(TRACK, [number(0xD7, 1), number(0x73C5, 11), number(0x83, 1), words(0x86, "V_MPEG4/ISO/AVC"), element(0x63A2, [1u8, 0x64, 0, 0x1F]), number(0x23_E383, 40_000_000), video, around(0x6D80, [stripping([0u8, 0, 0, 1], 1)])])
+    let second = around(TRACK, [number(0xD7, 2), number(0x83, 2), words(0x86, "A_AAC/MPEG4/LC/SBR"), words(0x22_B59C, "ger"), around(0xE1, [real(0xB5, 24000.0), real(0x78B5, 48000.0), number(0x9F, 2)])])
+    joined([
+        around(EBML, [words(0x4282, "matroska"), number(0x4287, 4)])
+        endless(SEGMENT)
+        around(INFO, [element(CRC, sum), info])
+        around(TRACKS, [first, second])
+        around(CHAPTERS, [around(0x45B9, [around(0xB6, [number(0x73C4, 5), number(0x91, 0), number(0x92, 40_000_000), around(0x80, [words(0x85, "Intro")])])])])
+        around(ATTACHMENTS, [around(0x61A7, [words(0x466E, "font.ttf"), words(0x4660, "font/ttf"), number(0x46AE, 77), element(0x465C, repeated(9, 100))])])
+        endless(CLUSTER)
+        number(TIME, 1000)
+        simple(0, 0x80, [0x65u8, 1, 2])
+        element(SIMPLE_BLOCK, block(2, 5, 0x80, repeated(0xAA, 10)))
+        around(BLOCK_GROUP, [element(BLOCK, block(1, 40, 0, [0x41u8, 3])), element(0xFB, [0xD8u8]), number(0x9B, 80)])
+        // No such track.
+        element(SIMPLE_BLOCK, block(9, 0, 0x80, [1u8]))
+        endless(CLUSTER)
+        number(TIME, 1120)
+        simple(0, 0x80, [0x65u8, 4])
+        around(TAGS, [around(0x7373, [around(0x63C0, [number(0x63C5, 11)]), around(0x67C8, [words(0x45A3, "ARTIST"), words(0x4487, "Nobody")])])])
+    ])
+}
+
+test "a film with everything in it" {
+    let d = synthetic()
+    let f = whole(d)?
+    assert f.live && f.warnings.is_empty() && f.checksums == 1 && f.bad_checksums.is_empty()
+    assert f.info.title == .Some("Synthetic")
+    let v = f.tracks[0]
+    assert v.codec is .Avc { avcc } && avcc[1] == 0x64
+    let .Some(picture) = v.video else { fail container.Error.NoSuchTrack { index: 0 } }
+    assert picture.pixel_aspect() == (4, 3) && picture.turns() == .Some(1)
+    let .Some(c) = picture.color else { fail container.Error.NoSuchTrack { index: 0 } }
+    assert c.matrix == .Some(9) && c.transfer == .Some(16) && c.primaries == .Some(9) && c.range == .Some(2) && c.most_light == .Some(1000) && c.most_average_light == .Some(400)
+    assert c.mastering is .Some(m) && m.green == Point { x: 0.17, y: 0.797 } && m.white == Point { x: 0.3127, y: 0.329 } && m.brightest == 1000.0 && m.darkest == 0.0001
+    assert v.encodings == [Encoding.Stripped { bytes: [0u8, 0, 0, 1], scope: 1 }]
+    // An old name for AAC: 24 kHz, and 48 with the upper half.
+    assert f.tracks[1].codec == .Aac { config: [0x13u8, 0x10, 0x56, 0xE5, 0x98] } && f.tracks[1].language == "ger"
+    let chapter = f.editions[0].chapters[0]
+    assert chapter.names[0].name == "Intro" && chapter.names[0].languages == ["eng"] && chapter.end == .Some(40_000_000)
+    let a = f.attachments[0]
+    assert f.attachments.len() == 1 && a.name == "font.ttf" && a.media_type == "font/ttf" && a.uid == 77 && d[a.offset..a.offset + a.size] == repeated(9, 100)[..]
+    assert f.tags[0].tracks == [11u64] && f.tags[0].tags[0].text == .Some("Nobody")
+    assert f.clusters.len() == 2 && v.samples.len() == 3 && v.sync == [0u32, 2]
+    let p = packets(d)?
+    assert p.len() == 4
+    assert p[0].track == 0 && p[0].pts == 1000 && p[0].is_sync && p[0].duration == 40 && p[0].data == [0u8, 0, 0, 1, 0x65, 1, 2]
+    assert p[1].track == 1 && p[1].pts == 1005 && p[1].data.len() == 10
+    assert p[2].pts == 1040 && !p[2].is_sync && p[2].duration == 80 && p[2].data == [0u8, 0, 0, 1, 0x41, 3]
+    assert p[3].pts == 1120 && p[3].pts_nanos == 1_120_000_000
+    provide { container.Source.Memory(d) } {
+        assert f.read_sample(0, 1)? == p[2].data
+        // Without cues, the first jump finds all frames.
+        let x = Demuxer.open(Options {})?
+        assert x.film.tracks.len() == 2 && !x.film.indexed
+        assert x.film.cue_keyframes(0).is_empty() && x.film.cue_keyframes(std.u64.MAX).is_empty()
+        assert x.seek_cue(0, 40_000_000, 32)?.is_none() && !x.film.indexed
+        assert x.seek(0, 1_100_000_000)?.pts == 1000
+        assert x.seek(0, 1_130_000_000)?.pts == 1120
+        assert x.next()? is .Some(n) && n.pts == 1120
+        assert x.film.indexed && x.keyframes(0)?.len() == 2
+        x.rewind()
+        assert x.next()? is .Some(n) && n.pts == 1000
+    }
+    // One wrong letter is noticed, and no more than that.
+    let at: u64 = 0
+    while d[at..at + 9] != b"Synthetic" { at += 1 }
+    d[at] = 's'
+    assert whole(d)?.bad_checksums.len() == 1
+}
+
+fn extra(id: Option<u64>, d: [u8]) -> Vec<u8> { around(0xA6, [if id is .Some(n) { number(0xEE, n) } else { [] }, element(0xA5, d)]) }
+
+test "what a block has besides" {
+    let content = joined([
+        around(BLOCK_GROUP, [element(BLOCK, block(1, 0, 0, b"frame")), around(0x75A1, [extra(.Some(2), b"other"), extra(.None, b"alpha")])])
+        around(BLOCK_GROUP, [element(BLOCK, block(1, 40, 0, b"next")), around(0x75A1, [extra(.Some(2), b"other")])])
+        // It belongs to the block, not to one of its two frames.
+        around(BLOCK_GROUP, [element(BLOCK, block(1, 80, 2, [1u8, 2, 'a', 'b', 'c'])), around(0x75A1, [extra(.Some(1), b"laced")])])
+    ])
+    let made = one_cluster(1_000_000, 0, content)
+    let f = whole(made.d)?
+    assert f.tracks[0].samples.len() == 4
+    provide { container.Source.Memory(made.d) } {
+        assert f.read_addition(0, 0)? == .Some(std.bytes.of_str("alpha"))
+        for i in 1..4 { assert f.read_addition(0, i)?.is_none() }
+        assert f.read_sample(0, 0)? == std.bytes.of_str("frame")
+        assert (try f.read_addition(0, 9)) == .Err(container.Error.NoSuchSample { index: 9 })
+    }
+}
+
+/// Three frames that last `d` ticks.
+fn group(d: u64) -> Vec<u8> { around(BLOCK_GROUP, [element(BLOCK, block(1, 0, 2, [2u8, 1, 1, 'a', 'b', 'c'])), number(0x9B, d)]) }
+
+test "times no film has" {
+    let most = std.i64.MAX
+    for x in [(1000u64, 5i16, 1005i64), (most.to_u64(), 0, most), (most.to_u64(), 1, most), (std.u64.MAX, -3, most - 3)] {
+        let made = one_cluster(1_000_000, x.0, simple(x.1, 0x80, [0u8]))
+        assert packets(made.d)?[0].pts == x.2 && whole(made.d)?.tracks[0].samples[0].pts == x.2
+    }
+    // A tick that is too long isn't taken.
+    let long = whole(one_cluster(std.u64.MAX, most.to_u64(), group(std.u64.MAX)).d)?
+    assert long.info.tick == 1_000_000 && long.tracks[0].samples.len() == 3
+    assert whole(one_cluster(0x1_0000_0000, 0, group(std.u64.MAX)).d)?.info.tick == 0x1_0000_0000
+    for d in [80u64, std.u64.MAX] { assert whole(one_cluster(1_000_000, most.to_u64(), group(d)).d)?.duration_nanos() == .Some(std.u64.MAX) }
+}
+
+fn with_tracks(n: u64) -> Vec<u8> { joined([around(EBML, [words(0x4282, "matroska")]), endless(SEGMENT), element(TRACKS, many(element(TRACK, [0xD7u8, 0x81, 2]), n))]) }
+
+test "frames and tracks that take no room" {
+    // 256 empty frames in 7 bytes.
+    let empty = one_cluster(1_000_000, 0, many(simple(0, 4, [0xFFu8]), 100))
+    assert (try whole(empty.d)) == .Err(container.Error.TooLarge { what: "frame count" })
+    let full = one_cluster(1_000_000, 0, many(simple(0, 4, joined([[0xFFu8], repeated(0, 256)])), 4))
+    assert whole(full.d)?.tracks[0].samples.len() == 1024
+    assert whole(with_tracks(3))?.tracks.len() == 3
+    assert (try whole(with_tracks(MOST_TRACKS + 1))) == .Err(container.Error.TooLarge { what: "track count" })
+}
+
+test "not a film" {
+    assert (try whole(b"hello world")) is .Err(.NotMatroska { .. })
+    assert (try whole(joined([around(EBML, [words(0x4282, "x")]), repeated(0, 8)]))) is .Err(.NotMatroska { .. })
+    assert (try whole(around(EBML, [words(0x4282, "webm")]))) == .Err(container.Error.Invalid { message: "no Segment" })
+}
+
+test "a damaged cluster is left at the next one" {
+    let made = one_cluster(1_000_000, 0, joined([simple(0, 0x80, b"one"), repeated(0, 50), around(CLUSTER, [number(TIME, 500), simple(0, 0x80, b"two")])]))
+    let f = whole(made.d)?
+    assert f.warnings.len() == 1 && f.clusters.len() == 2
+    assert [p.pts for p in packets(made.d)?] == [0i64, 500]
+    // The last block is cut off.
+    let cut = packets(made.d[..made.d.len() - 1])?
+    assert cut.len() == 1
+}
+
+// ---------------------------------------------------------------- how much is read
+
+/// Memory that says how much was read from it.
+layer Counted(d: [u8], reads: std.sync.Atomic<u64>): container.Source {
+    fn size() -> u64 { d.len() }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+        if at > d.len() || count > d.len() - at { fail container.Error.Io { message: "read past the end" } }
+        reads.fetch_add(count, .Relaxed)
+        d[at..at + count].to_vec()
+    }
+}
+
+fn cue(time: u64, cluster: u64, inside: Option<u64>) -> Vec<u8> {
+    let position = joined([number(0xF7, 1), element(0xF1, big_endian(cluster))])
+    if inside is .Some(n) { position.push_bytes(element(0xF0, big_endian(n))) }
+    around(0xBB, [number(0xB3, time), element(0xB7, position)])
+}
+
+/// Puts a cue for the cluster before it.
+fn with_cue(m: Made, time: u64, inside: Option<u64>) -> Vec<u8> {
+    let length = element(CUES, cue(time, 0, inside)).len()
+    joined([m.d[..m.at].to_vec(), element(CUES, cue(time, m.at + length - m.start, inside)), m.d[m.at..].to_vec()])
+}
+
+test "a cue past the end of the film" {
+    for position in [1u64 << 40, std.u64.MAX - 1] {
+        let m = one_cluster(1_000_000, 1000, simple(0, 0x80, [0u8]))
+        let d = joined([m.d[..m.at].to_vec(), element(CUES, cue(0, position, .None)), m.d[m.at..].to_vec()])
+        provide { container.Source.Memory(d) } {
+            let x = Demuxer.open(Options {})?
+            assert x.film.cues.len() == 1
+            assert x.seek(0, 0)?.pts == 1000 && x.film.indexed
+        }
+    }
+}
+
+/// Says that there is an element `id` every 12 bytes.
+fn table(id: u32, n: u64, first: u64) -> Vec<u8> {
+    let entries: Vec<u8> = []
+    for i in 0..n { entries.push_bytes(around(0x4DBB, [element(0x53AB, big_endian(id.to_u64())[4..]), element(0x53AC, big_endian(first + i * 12))])) }
+    element(SEEK_HEAD, entries)
+}
+
+/// How many entries the table of a film has.
+fn count_seeks(d: [u8], reads: std.sync.Atomic<u64>) -> u64 fails { container.Error } { provide { Counted(d, reads) } { open()?.seeks.len() } }
+
+test "elements in each other are read once" {
+    let (n, room) = (64u64, 131072u64)
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(joined([around(EBML, [words(0x4282, "matroska")]), endless(SEGMENT), table(TAGS, n, table(TAGS, n, 0).len())]))
+    for i in 0..n {
+        put_id(mut d, TAGS)
+        put_size(mut d, (n - i - 1) * 12 + room, 8)
+    }
+    d.push_bytes(repeated(0xEC, room))
+    let reads = std.sync.Atomic.new(0u64)
+    assert count_seeks(d, reads)? == n
+    assert reads.load(.Relaxed) <= 4 * d.len()
+}
+
+/// How much is read to find the frame `key` one second into a film whose only cue says `inside`.
+fn find_key(d: [u8], inside: Option<u64>, reads: std.sync.Atomic<u64>) -> u64 fails { container.Error } {
+    provide { Counted(d, reads) } {
+        let r = Demuxer.open(Options {})?
+        let opened = reads.load(.Relaxed)
+        let keys = r.keyframes(0)?
+        assert keys.len() == 1 && keys[0].in_cluster == inside && reads.load(.Relaxed) == opened
+        assert r.seek(0, 1_000_000_000)?.pts == 1000
+        let more = reads.load(.Relaxed) - opened
+        assert r.next()? is .Some(p) && p.pts == 1000 && p.data == std.bytes.of_str("key")
+        assert !r.film.indexed
+        more
+    }
+}
+
+test "a cue goes right to its block" {
+    for endless_cluster in [false, true] {
+        for x in [(999u64, false), (1000, false), (1001, false), (1000, true)] {
+            let before: Vec<u8> = []
+            for i in 0..48 { before.push_bytes(simple((i * 20).to_i16(), 0, repeated(0, 70_000))) }
+            let content = joined([before.clone(), simple(1000, 0x80, b"key")])
+            // The time of the cluster takes 3 bytes.
+            let inside = if x.1 { content.len() } else { before.len() } + 3
+            content.push_bytes(simple(2000, 0x80, b"wrong key"))
+            let m = one_cluster(1_000_000, 0, content)
+            if !endless_cluster { for i in 0..8 { m.d[m.at + 4 + i] = big_endian(content.len() + 3 | 1u64 << 56)[i] } }
+            let d = with_cue(m, x.0, .Some(inside))
+            let reads = std.sync.Atomic.new(0u64)
+            // A wrong one makes it go through the cluster.
+            assert find_key(d, .Some(inside), reads)? < 131_072 || x.1
+        }
+    }
+}
+
+test "looking for the time of a cluster ends" {
+    let before = many(element(VOID, repeated(0, 70_000)), 128)
+    let m = one_cluster(1_000_000, 0, joined([before.clone(), simple(1000, 0x80, b"key")]))
+    // Without the time.
+    m.d[m.at + 12] = 0xEC
+    let scan: u64 = 0
+    for x in [(Option<u64>.None, 0u64), (.Some(before.len() + 3), 8 * WINDOW), (.Some(3), WINDOW)] {
+        let d = with_cue(m, 1000, x.0)
+        let reads = std.sync.Atomic.new(0u64)
+        let more = find_key(d, x.0, reads)?
+        if x.0.is_none() { scan = more }
+        assert more <= scan + x.1
+    }
+}
+
+const CLUSTERS: u64 = 12500
+const STRIDE: u64 = 4_000_000
+
+/// A film of 50 GB: 12,500 clusters with a frame of 4 MB each, whose bytes are zeros, and the cues after them.
+layer Huge(head: [u8], cluster: [u8], cues: [u8], reads: std.sync.Atomic<u64>): container.Source {
+    fn size() -> u64 { head.len() + CLUSTERS * STRIDE + cues.len() }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+        reads.fetch_add(count, .Relaxed)
+        let out = repeated(0, count)
+        overlay(mut out, at, 0, head)
+        if at + count > head.len() {
+            let first = at.saturating_sub(head.len()) / STRIDE
+            for i in first..std.num.min<u64>(first + 2, CLUSTERS) {
+                overlay(mut out, at, head.len() + i * STRIDE, cluster)
+                overlay(mut out, at, head.len() + i * STRIDE + 14, big_endian(i * 1000))
+            }
+        }
+        overlay(mut out, at, head.len() + CLUSTERS * STRIDE, cues)
+        out
+    }
+}
+
+/// Puts what of `d`, which starts at `start`, is in `out`, which starts at `at`.
+fn overlay(mut out: Vec<u8>, at: u64, start: u64, d: [u8]) { for i in at.saturating_sub(start)..d.len() {
+    if start + i >= at + out.len() { break }
+    out[start + i - at] = d[i]
+} }
+
+test "a film of 50 GB opens without its clusters" {
+    let m = one_cluster(1_000_000, 0, [])
+    let first = m.at + table(CUES, 1, 0).len() - m.start
+    let head = joined([m.d[..m.at].to_vec(), table(CUES, 1, first + CLUSTERS * STRIDE)])
+    let cluster = std.bytes.Bytes.new()
+    put_id(mut cluster, CLUSTER)
+    put_size(mut cluster, STRIDE - 12, 8)
+    put(mut cluster, TIME, big_endian(0))
+    put_id(mut cluster, SIMPLE_BLOCK)
+    put_size(mut cluster, STRIDE - cluster.len() - 8, 8)
+    cluster.push_bytes(block(1, 0, 0x80, []))
+    let points: Vec<u8> = []
+    for i in 0..CLUSTERS { points.push_bytes(cue(i * 1000, first + i * STRIDE, .Some(10))) }
+    open_huge(head, cluster, element(CUES, points), std.sync.Atomic.new(0u64))?
+}
+
+fn open_huge(head: [u8], cluster: [u8], cues: [u8], reads: std.sync.Atomic<u64>) fails { container.Error } {
+    provide { Huge(head, cluster, cues, reads) } {
+        let x = Demuxer.open(Options {})?
+        let opened = reads.load(.Relaxed)
+        assert opened < 1_000_000
+        assert x.keyframes(0)?.len() == CLUSTERS && reads.load(.Relaxed) == opened
+        assert !x.film.indexed && x.film.tracks[0].samples.is_empty()
+        assert x.seek(0, 7_000_500_000_000)?.pts == 7_000_000
+        assert reads.load(.Relaxed) - opened < 200_000
+        assert x.next()? is .Some(p) && p.pts == 7_000_000 && p.data.len() > 3_900_000
+    }
+}
+
+test "no more is read at once than allowed" {
+    let d = synthetic()
+    provide { container.Source.Memory(d) } {
+        assert (try Demuxer.open(Options { most_read: 1 })) is .Err(.TooLarge { .. })
+        let x = Demuxer.open(Options { most_read: 1000 })?
+        x.window.most = 1
+        assert (try x.next()) == .Err(container.Error.TooLarge { what: "packet size" })
+    }
+}
+
+// ---------------------------------------------------------------- writing
+
+fn sound(duration: Option<u64>) -> TrackPlan { TrackPlan { kind: .Audio, codec_id: "A_PCM/INT/LIT", audio: .Some(Audio { rate: 48000.0, channels: 1, bits: .Some(16) }), default_duration: duration } }
+
+fn picture() -> TrackPlan { TrackPlan { kind: .Video, codec_id: "V_MJPEG", size: .Some((16, 16)) } }
+
+test "a film written and read again" {
+    for lacing in [Lacing.None, .Xiph, .Ebml, .Fixed] {
+        let v = picture()
+        v.default_duration = .Some(40_000_000)
+        let w = FilmWriter.new([v, sound(.Some(10_000_000)), TrackPlan { kind: .Subtitle, codec_id: "S_TEXT/UTF8", language: .Some("fre") }], Plan { lacing })?
+        let wanted: Vec<(u64, i64, Vec<u8>, bool)> = []
+        for i in 0..50 {
+            let frame = repeated(i.to_u8(), 100 + i)
+            w.write(0, i.to_i64() * 40_000_000, i % 10 == 0, frame, .None)?
+            wanted.push((0, i.to_i64() * 40, move frame, i % 10 == 0))
+            for k in 0..4 {
+                let more = repeated((i * 4 + k).to_u8(), if lacing == .Fixed { 960 } else { 900 + (i * 7 + k * 13) % 300 })
+                let time = (i * 40 + k * 10).to_i64()
+                w.write(1, time * 1_000_000, true, more, .None)?
+                wanted.push((1, time, move more, true))
+            }
+            if i % 20 == 5 {
+                w.write(2, i.to_i64() * 40_000_000, true, b"hello", .Some(500_000_000))?
+                wanted.push((2, i.to_i64() * 40, std.bytes.of_str("hello"), true))
+            }
+        }
+        let d = w.finish()
+        let f = whole(d)?
+        assert f.warnings.is_empty() && f.tracks[2].language == "fre" && !f.cues.is_empty() && f.duration_nanos() == .Some(2_300_000_000)
+        let got = packets(d)?
+        assert got.len() == wanted.len()
+        let seen: Vec<u64> = [0, 0, 0]
+        for i in 0..got.len() {
+            let p = got[i]
+            assert p.track == wanted[i].0 && p.pts == wanted[i].1 && p.data == wanted[i].2 && p.is_sync == wanted[i].3
+            assert p.track != 2 || p.duration == 500
+            // The index says the same.
+            let s = f.tracks[p.track].samples[seen[p.track]]
+            assert s.pts == p.pts && s.offset == p.offset && s.lace == p.lace && s.duration == p.duration
+            seen[p.track] += 1
+        }
+        for t in 0..3 { assert f.tracks[t].samples.len() == seen[t] }
+        assert (f.tracks[1].samples.find_index { s => s.lace > 0 }).is_some() == (lacing != .None)
+        provide { container.Source.Memory(d) } {
+            let x = Demuxer.open(Options {})?
+            for indexed in [false, true] {
+                if indexed { x.build_index()? }
+                assert x.seek(0, 1_230_000_000)?.pts == 1200
+                assert x.next()? is .Some(p) && p.track == 0 && p.pts == 1200 && p.is_sync
+            }
+            assert x.seek(1, 1_235_000_000)?.pts == 1230
+            assert x.next()? is .Some(p) && p.track == 1 && p.pts == 1230
+        }
+    }
+}
+
+test "laced frames keep their times" {
+    let w = FilmWriter.new([sound(.Some(10_000_000)), sound(.None)], Plan { lacing: .Xiph })?
+    for ms in [0i64, 100, 110, 120, 200] { w.write(0, ms * 1_000_000, true, repeated(1, 64), .None)? }
+    for ms in [300i64, 310] { w.write(1, ms * 1_000_000, true, repeated(2, 64), .None)? }
+    assert [(p.track, p.pts, p.lace) for p in packets(w.finish())?] == [(0u64, 0i64, 0u16), (0, 100, 0), (0, 110, 1), (0, 120, 2), (0, 200, 0), (1, 300, 0), (1, 310, 0)]
+}
+
+test "no more than 256 frames in a block" {
+    for lacing in [Lacing.Xiph, .Ebml, .Fixed] {
+        let w = FilmWriter.new([sound(.Some(1_000_000))], Plan { lacing, most_laced: 300 })?
+        for i in 0..300 { w.write(0, i.to_i64() * 1_000_000, true, repeated(i.to_u8(), 4), .None)? }
+        let got = packets(w.finish())?
+        assert got.len() == 300
+        for i in 0..300 { assert got[i].pts == i.to_i64() && got[i].lace == (i % 256).to_u16() && got[i].data == repeated(i.to_u8(), 4) }
+    }
+}
+
+test "a duration to the nearest tick" {
+    let w = FilmWriter.new([picture()], Plan {})?
+    w.write(0, 0, true, [0u8, 0, 0, 0], .Some(41_700_000))?
+    assert packets(w.finish())?[0].duration == 42
+}
+
+test "a film of sound has a cue for each track and cluster" {
+    let w = FilmWriter.new([sound(.None), sound(.None)], Plan { cluster_duration: 1 })?
+    for i in 0i64..4 {
+        w.write(0, i * 10, true, repeated(1, 4), .None)?
+        w.write(1, i * 10, true, repeated(2, 4), .None)?
+        w.write(0, i * 10 + 1, true, repeated(3, 4), .None)?
+    }
+    let seen: Vec<(u64, u64)> = []
+    for c in w.cues {
+        assert !seen.contains((c.1, c.2))
+        seen.push((c.1, c.2))
+    }
+    assert seen.len() == 12
+}
+
+test "what can't be written" {
+    assert (try FilmWriter.new([], Plan {})).is_err()
+    assert (try FilmWriter.new([picture()], Plan { tick: 0 })).is_err()
+    let w = FilmWriter.new([picture()], Plan {})?
+    assert (try w.write(1, 0, true, [], .None)) == .Err(container.Error.NoSuchTrack { index: 1 })
+    assert (try w.write(0, -1, true, [], .None)).is_err()
+    // Later than there is time for.
+    w.write(0, std.i64.MAX, true, [1u8], .Some(std.u64.MAX))?
+    assert packets(w.finish())?.len() == 1
+    let l = FilmWriter.new([sound(.Some(10))], Plan { tick: 1, lacing: .Xiph })?
+    for time in [0i64, 5, std.i64.MAX] { l.write(0, time, true, [1u8], .None)? }
+    assert [p.pts for p in packets(l.finish())?] == [0i64, 5, std.i64.MAX]
+}
+
+/// A film as long as a file can say it is, with `far` at its end.
+layer Endless(near: [u8], far: [u8]): container.Source {
+    fn size() -> u64 { std.u64.MAX }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+        let out = repeated(0, count)
+        overlay(mut out, at, 0, near)
+        for i in 0..far.len() {
+            let place = std.u64.MAX - far.len() + i
+            if place >= at && place - at < count { out[place - at] = far[i] }
+        }
+        out
+    }
+}
+
+fn seek_far(near: [u8], far: [u8]) -> Option<Place> fails { container.Error } {
+    provide { Endless(near, far) } {
+        let x = Demuxer.open(Options {})?
+        x.seek_cue(0, 0, 100)?
+    }
+}
+
+test "the end of all that can be counted" {
+    let m = one_cluster(1_000_000, 0, [])
+    for rest in [joined([[0xA3u8, 1], repeated(0xFF, 6), [0xFEu8, 0, 0]]), repeated(0, 20)] {
+        let far = joined([endless(CLUSTER), rest.clone()])
+        let near = joined([m.d[..m.at].to_vec(), element(CUES, cue(0, std.u64.MAX - far.len() - m.start, .None)), endless(CLUSTER), number(TIME, 0)])
+        assert seek_far(near, far)?.is_none()
+    }
+    assert Track { codec: .ProRes { kind: .None } }.prefix(std.u64.MAX).len() == 8
+}
+
+test "an index doesn't change frames that were read" {
+    let head = joined([around(EBML, [words(0x4282, "matroska")]), endless(SEGMENT)])
+    let track = around(TRACKS, [around(TRACK, [number(0xD7, 1), number(0x23_E383, 10_000_000)])])
+    let cluster = around(CLUSTER, [number(TIME, 100), simple(0, 4, [2u8, 1, 2, 3])])
+    let d = joined([head, around(INFO, [number(0x2A_D7B1, 1_000_000)]), track, cluster, around(INFO, [number(0x2A_D7B1, 1000)])])
+    provide { container.Source.Memory(d) } {
+        let x = Demuxer.open(Options {})?
+        assert x.next()? is .Some(p) && p.pts == 100
+        x.build_index()?
+        assert x.film.info.tick == 1000
+        assert x.next()? is .Some(p) && p.pts == 110
+    }
+}
+
+// ---------------------------------------------------------------- damage
+
+fn small_film(lacing: Lacing) -> Vec<u8> fails { container.Error } {
+    let v = picture()
+    v.default_duration = .Some(40_000_000)
+    let w = FilmWriter.new([v, sound(.Some(10_000_000)), TrackPlan { kind: .Subtitle, codec_id: "S_TEXT/UTF8", language: .Some("ger") }], Plan { lacing, cluster_duration: 200_000_000, title: .Some("damage") })?
+    for i in 0..20 {
+        let time = i.to_i64() * 40_000_000
+        w.write(0, time, i % 5 == 0, repeated(i.to_u8(), 24), .None)?
+        for k in 0..4 { w.write(1, time + k.to_i64() * 10_000_000, true, repeated(k.to_u8(), if k == 3 { 7 } else { 40 }), .None)? }
+        if i % 7 == 0 { w.write(2, time, true, b"text", .Some(120_000_000))? }
+    }
+    w.finish()
+}
+
+/// Does all that can be done with a film, and says whether it opened.
+fn exercise(d: [u8]) -> bool {
+    let good = false
+    provide { container.Source.Memory(d) } {
+        for index in [true, false] {
+            let options = Options { index, checksums: index }
+            let .Ok(x) = try Demuxer.open(options) else { continue }
+            good = true
+            let _ = x.film.duration_nanos()
+            for t in 0..x.film.tracks.len() {
+                let n = x.film.tracks[t].samples.len()
+                if x.film.tracks[t].video is .Some(v) {
+                    let _ = v.pixel_aspect()
+                    let _ = v.turns()
+                }
+                for i in [0u64, n / 2, n] {
+                    try x.film.read_sample(t, i)
+                    try x.film.read_addition(t, i)
+                    assert x.film.tracks[t].sync_before(i) <= i
+                }
+                for time in [std.i64.MIN, -1i64, 0, 500_000_000, std.i64.MAX] {
+                    let _ = x.film.sync_at(t, time)
+                    assert x.film.tracks[t].at_pts(x.film.tracks[t].to_ticks(time)).is_some() == (n > 0)
+                }
+            }
+            for _ in 0..10_000 { if !((try x.next()) is .Ok(.Some(_))) { break } }
+            for t in 0..x.film.tracks.len() {
+                for time in [std.i64.MIN, 0i64, 300_000_000, std.i64.MAX] {
+                    if t < x.film.tracks.len() && (try x.seek(t, time)).is_ok() { try x.next() }
+                }
+                try x.keyframes(t)
+            }
+        }
+    }
+    good
+}
+
+test "damaged films never end the program" {
+    let state = 0x4D4B_0001u64
+    let good: u64 = 0
+    for lacing in [Lacing.None, .Xiph, .Ebml, .Fixed] {
+        let d = small_film(lacing)?
+        assert exercise(d)
+        for _ in 0..1000 {
+            let x = d.clone()
+            for _ in 0..1 + below(mut state, 4) {
+                let at = below(mut state, x.len())
+                match below(mut state, 5) {
+                    0 => x[at] = x[at] ^ 1u8 << below(mut state, 8).to_u8()
+                    1 => x[at] = below(mut state, 256).to_u8()
+                    // Often the size of an element, or a time.
+                    2 | 3 => {
+                        let v = big_endian([0u64, 0x01FF_FFFF_FFFF_FFFF, std.u64.MAX, 1u64 << 56 | below(mut state, 1u64 << 56), below(mut state, std.u64.MAX)][below(mut state, 5)])
+                        for i in 0..std.num.min<u64>(8, x.len() - at) { x[at + i] = v[i] }
+                    }
+                    _ => x.truncate(std.num.max<u64>(at, 4))
+                }
+            }
+            if exercise(x) { good += 1 }
+        }
+    }
+    assert good > 1000
+    let d = small_film(.None)?
+    for n in 0..d.len() { exercise(d[..n]) }
+}
+
+/// The next number below `n` of a row that is the same each time.
+fn below(mut state: u64, n: u64) -> u64 {
+    state = state ^ state >> 12
+    state = state ^ state << 25
+    state = state ^ state >> 27
+    state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+}
