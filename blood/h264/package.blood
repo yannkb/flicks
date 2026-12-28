@@ -1,0 +1,8 @@
+/// Decodes H.264 video (ITU-T H.264, ISO/IEC 14496-10): whole pictures (not interlaced), 8 bits, 4:2:0. Ported from
+/// `crates/h264` (FilmCraft, MIT OR Apache-2.0).
+Package {
+    name: "h264"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }]
+}

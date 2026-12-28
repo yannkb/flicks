@@ -1,0 +1,242 @@
+/// The pictures that are kept, because others are predicted from them or because they aren't shown yet (ITU-T H.264,
+/// 8.2.4, 8.2.5 and C.4).
+///
+/// Ported from `crates/h264/src/dpb.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// What a player gets with a picture besides its samples.
+@derive(Copy)
+struct About {
+    pts: i64
+    key: bool
+    shown: (u32, u32, u32, u32)
+    vui: Vui
+}
+
+@derive(Copy, Eq)
+enum Mark { None, Short, Long }
+
+@derive(Copy)
+struct Kept {
+    /// Its place among the frames, and its id.
+    at: u64
+    id: u32
+    order: i32
+    number: u32
+    long: u32 = 0
+    mark: Mark
+    /// It wasn't shown yet.
+    waits: bool
+    /// It didn't come, and another stands in for it.
+    missing: bool = false
+    about: About
+}
+
+/// Its number, less than that of the current picture if it is older.
+fn Kept.age(k: Kept, now: u32, numbers: u32) -> i32 { if k.number > now { k.number.to_i32() - numbers.to_i32() } else { k.number.to_i32() } }
+
+/// A picture that can be predicted from.
+@derive(Copy)
+struct Ref { at: u64, id: u32, order: i32, long: bool }
+
+/// A picture to show.
+@derive(Copy)
+struct Shown { at: u64, order: i32, about: About }
+
+struct Store {
+    all: Vec<Kept> = []
+    /// The highest place that is free for pictures kept for long, if any.
+    most_long: Option<u32> = .None
+    size: u64 = 16
+    /// How many can wait to be shown.
+    waiting: u64 = 16
+    /// In the order they are shown.
+    out: std.VecDeque<Shown> = std.VecDeque.new()
+}
+
+fn Store.refs(s: Store) -> u64 { s.all.count { k => k.mark != .None } }
+
+fn Store.clean(mut s: Store) { s.all.retain { k => k.waits || k.mark != .None } }
+
+/// Shows the first of those that wait. No if none does.
+fn Store.show(mut s: Store) -> bool {
+    let first: Option<u64> = .None
+    for i in 0..s.all.len() {
+        if !s.all[i].waits { continue }
+        if first is .Some(f) && s.all[i].order >= s.all[f].order { continue }
+        first = .Some(i)
+    }
+    let .Some(i) = first else { return false }
+    s.all[i].waits = false
+    s.out.push_back(Shown { at: s.all[i].at, order: s.all[i].order, about: s.all[i].about })
+    s.clean()
+    true
+}
+
+fn Store.show_all(mut s: Store) {
+    while s.show() {}
+    s.clean()
+}
+
+/// A picture that nothing before is needed for.
+fn Store.restart(mut s: Store, drop_others: bool) {
+    for k in mut s.all { k.mark = .None }
+    if drop_others { s.all.clear() } else { s.show_all() }
+    s.most_long = .None
+}
+
+/// Forgets the oldest until there is room for another (8.2.5.3).
+fn Store.slide(mut s: Store, now: u32, numbers: u32, most: u64) {
+    while s.refs() >= std.num.max<u64>(most, 1) {
+        let oldest: Option<u64> = .None
+        for i in 0..s.all.len() {
+            if s.all[i].mark != .Short { continue }
+            if oldest is .Some(o) && s.all[i].age(now, numbers) >= s.all[o].age(now, numbers) { continue }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { break }
+        s.all[i].mark = .None
+    }
+    s.clean()
+}
+
+// ---------------------------------------------------------------- lists
+
+fn sorted(all: Vec<Kept>, pick: |Kept| -> bool, by: |Kept| -> i64) -> Vec<u64> {
+    let out = [i for i in 0..all.len() if pick(all[i])]
+    out.sort_by_key { i => by(all[i]) * 1024 + i.to_i64() }
+    out
+}
+
+/// The pictures of each list for a slice (8.2.4). What is missing is taken by another.
+fn Store.lists(s: Store, h: Head, order: i32, numbers: u32) -> [Vec<Ref>; 2] fails { Error } {
+    let lists: [Vec<Ref>; 2] = [[], []]
+    if h.kind.inside() { return lists }
+    let long = sorted(s.all, { k => k.mark == .Long }, { k => k.long.to_i64() })
+    let start: Vec<Vec<u64>> = if h.kind != .B { [sorted(s.all, { k => k.mark == .Short }, { k => -k.age(h.frame, numbers).to_i64() })] } else {
+        let before = sorted(s.all, { k => k.mark == .Short && k.order < order }, { k => -k.order.to_i64() })
+        let after = sorted(s.all, { k => k.mark == .Short && k.order > order }, { k => k.order.to_i64() })
+        let (a, b) = (before.clone(), after.clone())
+        a.append_copy(after)
+        b.append_copy(before)
+        [a, b]
+    }
+    for l in 0..start.len() {
+        start[l].append_copy(long)
+        if l == 1 && start[1].len() > 1 && start[0] == start[1] {
+            let first = start[1][0]
+            start[1][0] = start[1][1]
+            start[1][1] = first
+        }
+    }
+    for l in 0..start.len() {
+        let n = h.refs[l].to_u64()
+        let list: Vec<Option<u64>> = [if i < start[l].len() { Option.Some(start[l][i]) } else { .None } for i in 0..n]
+        s.reorder(mut list, h, l, numbers)?
+        let first: Option<u64> = if s.all.is_empty() { .None } else { .Some(s.all.len() - 1) }
+        for x in list { if x is .Some(_) { first = x; break } }
+        for x in list {
+            if (if x is .Some(_) { x } else { first }) is .Some(i) { lists[l].push(Ref { at: s.all[i].at, id: s.all[i].id, order: s.all[i].order, long: s.all[i].mark == .Long }) }
+        }
+    }
+    lists
+}
+
+/// Changes a list as the head of the slice says (8.2.4.3).
+@overflow(wrap)
+fn Store.reorder(s: Store, mut list: Vec<Option<u64>>, h: Head, l: u64, numbers: u32) fails { Error } {
+    let (n, at) = (list.len(), 0u64)
+    let (now, all) = (h.frame.to_i32(), numbers.to_i32())
+    let last = now
+    for c in h.changes[l] {
+        if at >= n { fail invalid("too many ref_pic_list_modification entries") }
+        // As in the original, the list keeps this place for good after a change of a kind that can't be.
+        list.push(.None)
+        if c.op > 2 { continue }
+        let far = c.by.to_i32() + 1
+        if c.op == 0 { last = if last - far < 0 { last - far + all } else { last - far } } else if c.op == 1 { last = if last + far >= all { last + far - all } else { last + far } }
+        let age = if last > now { last - all } else { last }
+        let found: Option<u64> = if c.op == 2 { s.all.find_index { k => k.mark == .Long && k.long == c.by } } else { s.all.find_index { k => k.mark == .Short && k.age(h.frame, numbers) == age } }
+        let .Some(target) = found else {
+            // It didn't come: the list stays as it is.
+            list.truncate(list.len() - 1)
+            at += 1
+            continue
+        }
+        for i in 0..n - at { list[n - i] = list[n - i - 1] }
+        list[at] = .Some(target)
+        at += 1
+        let to = at
+        for i in at..n + 1 {
+            if list[i] is .Some(x) && (x == target || (c.op == 2 && s.all[x].mark == .Long && s.all[x].long == c.by)) { continue }
+            list[to] = list[i]
+            to += 1
+        }
+        list.truncate(n)
+    }
+}
+
+// ---------------------------------------------------------------- after a picture
+
+/// Does what the head of a picture says about which others to keep (8.2.5.4). Gives the place of the picture itself, if it
+/// is kept for long.
+@overflow(wrap)
+fn Store.mark(mut s: Store, h: Head, numbers: u32) -> Option<u32> fails { Error } {
+    let own: Option<u32> = .None
+    for m in h.marks {
+        let age = h.frame.to_i32() - (m.by.to_i32() + 1)
+        if m.op is 3 | 6 {
+            let free = s.most_long is .Some(most) && m.long <= most
+            if !free { fail invalid("MMCO long-term index exceeds the configured limit") }
+        }
+        if m.op is 2 | 3 | 6 { for k in mut s.all { if k.mark == .Long && k.long == m.long { k.mark = .None } } }
+        if m.op is 1 | 3 {
+            for k in mut s.all {
+                if k.mark != .Short || k.age(h.frame, numbers) != age { continue }
+                k.mark = if m.op == 1 { .None } else { .Long }
+                if m.op == 3 { k.long = m.long }
+            }
+        }
+        if m.op == 4 {
+            for k in mut s.all { if k.mark == .Long && k.long >= m.long { k.mark = .None } }
+            s.most_long = if m.long == 0 { .None } else { .Some(m.long - 1) }
+        }
+        if m.op == 5 {
+            for k in mut s.all { k.mark = .None }
+            s.most_long = .None
+        }
+        if m.op == 6 { own = .Some(m.long) }
+    }
+    s.clean()
+    own
+}
+
+/// Keeps a picture, and shows those whose turn it is (C.4.5).
+fn Store.add(mut s: Store, h: Head, at: u64, id: u32, order: i32, numbers: u32, most: u64, about: About) fails { Error } {
+    let k = Kept { at, id, order, number: if h.resets() { 0 } else { h.frame }, mark: .None, waits: true, about }
+    let most = std.num.max<u64>(most, 1)
+    if h.ref {
+        k.mark = .Short
+        if h.idr {
+            if h.long { k.mark = .Long }
+            s.most_long = if h.long { .Some(0) } else { .None }
+        } else if h.marked {
+            if s.mark(h, numbers)? is .Some(place) {
+                k.mark = .Long
+                k.long = place
+            } else if s.refs() >= most { s.slide(h.frame, numbers, most) }
+        } else { s.slide(h.frame, numbers, most) }
+    }
+    if k.mark == .Long && s.refs() >= most { fail invalid("long-term reference exceeds max_num_ref_frames") }
+    if h.resets() { s.show_all() }
+    while s.all.len() >= s.size {
+        // One that nothing is predicted from needn't be kept if it is the next to be shown.
+        if k.mark == .None && (s.all.all { o => !o.waits || order < o.order }) {
+            s.out.push_back(Shown { at, order, about })
+            return
+        }
+        if !s.show() { break }
+    }
+    s.all.push(k)
+    while (s.all.count { k => k.waits }) > s.waiting { if !s.show() { break } }
+}

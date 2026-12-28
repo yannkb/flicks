@@ -1,0 +1,163 @@
+/// Decoded pictures, and reading from one that another worker is still decoding.
+///
+/// Ported from `crates/h264/src/picture.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Where a block comes from in another picture, in quarters of a sample.
+@derive(Copy, Eq)
+struct Move { x: i16 = 0, y: i16 = 0 }
+
+/// The id of no picture.
+const NOBODY: u32 = 0xFFFF_FFFF
+
+/// A finished row of macroblocks, which nobody changes any more.
+struct Row {
+    /// 16 lines of brightness, and 8 of each colour.
+    planes: Vec<Vec<u8>>
+    /// 32 for each macroblock: the 16 blocks of 4x4 for the first list, then for the second.
+    moves: Vec<Move>
+    /// 8 for each macroblock: the 4 blocks of 8x8 for each list. Which picture of the list, or -1 as always for what is
+    /// predicted from the same picture, and its id.
+    refs: Vec<i8>
+    ids: Vec<u32>
+    /// In macroblocks.
+    wide: u64
+}
+
+struct Frame {
+    id: u32
+    order: i32
+    /// Empty until the picture is decoded. Until then, `job` tells where its rows will be.
+    rows: Vec<Row> = []
+    job: u64 = 0
+    /// In macroblocks.
+    wide: u64
+    high: u64
+}
+
+/// A picture of one brightness, for when there is nothing better.
+fn Frame.grey(id: u32, wide: u64, high: u64) -> Frame { Frame { id, order: 0, wide, high, rows: [Row.grey(wide) for _ in 0..high] } }
+
+fn Row.grey(wide: u64) -> Row {
+    Row {
+        planes: [std.Vec.filled(wide * 256, 128u8), std.Vec.filled(wide * 64, 128u8), std.Vec.filled(wide * 64, 128u8)]
+        moves: std.Vec.filled(wide * 32, Move {}), refs: std.Vec.filled(wide * 8, -1i8), ids: std.Vec.filled(wide * 8, NOBODY)
+        wide
+    }
+}
+
+/// The same samples without where they came from, for a picture that didn't come.
+fn Frame.stand_in(f: Frame, id: u32) -> Frame {
+    let rows: Vec<Row> = []
+    for r in f.rows {
+        let row = Row.grey(f.wide)
+        row.planes = r.planes.clone()
+        rows.push(move row)
+    }
+    Frame { id, order: 0, wide: f.wide, high: f.high, rows }
+}
+
+// ---------------------------------------------------------------- pictures still being decoded
+
+/// Where a row will be. Who needs it waits.
+linear struct Slot { ready: std.sync.Latch, row: std.sync.Mutex<Option<std.sync.Shared<Row>>> }
+
+fn Slot.new() -> Slot { Slot { ready: std.sync.Latch.new(1), row: std.sync.Mutex.new(Option.None) } }
+
+fn drop_row(move row: Option<std.sync.Shared<Row>>) { match move row { .Some(r) => std.sync.Shared.release(move r), .None => {} } }
+
+/// Once for each slot.
+fn Slot.put(s: Slot, move row: Row) {
+    let shared = std.sync.Shared.new(move row)
+    s.row.with { mut old => drop_row(std.mem.replace(mut old, .Some(move shared))) }
+    s.ready.count_down()
+}
+
+fn Slot.get(s: Slot) -> Option<std.sync.Shared<Row>> {
+    s.ready.wait()
+    s.row.with { mut row => match row { .Some(r) => Option.Some(r.share()), .None => Option.None } }
+}
+
+/// Takes the row out, once nobody reads it any more.
+fn Slot.open(move s: Slot, wide: u64) -> Row {
+    let Slot { row, .. } = move s
+    match move std.sync.Mutex.into_inner(move row) {
+        .Some(r) => match std.sync.Shared.try_unwrap(move r) {
+            .Ok(r) => r
+            .Err(r) => {
+                std.sync.Shared.release(move r)
+                Row.grey(wide)
+            }
+        }
+        .None => Row.grey(wide)
+    }
+}
+
+/// The pictures that one is predicted from.
+linear struct Near {
+    frames: [Frame]
+    /// The rows of each picture that is being decoded.
+    live: [Vec<Slot>]
+    /// Those of them that were needed already.
+    seen: Vec<Option<std.sync.Shared<Row>>>
+    high: u64
+}
+
+fn Near.new(frames: [Frame], live: [Vec<Slot>], high: u64) -> Near {
+    let seen: Vec<Option<std.sync.Shared<Row>>> = Vec.new_linear()
+    for _ in 0..live.len() * high { seen.push_linear(Option.None) }
+    Near { frames, live, seen, high }
+}
+
+fn Near.close(move n: Near) {
+    let Near { seen, .. } = move n
+    std.Vec.drain_with(move seen) { move r => drop_row(move r) }
+}
+
+/// Waits for row `r` of picture `f`.
+@inline
+fn Near.need(mut n: Near, f: u64, r: u64) {
+    if n.frames[f].rows.len() > 0 { return }
+    let at = n.frames[f].job * n.high + r
+    if n.seen[at] is .None { drop_row(std.mem.replace(mut n.seen[at], n.live[n.frames[f].job][r].get())) }
+}
+
+/// Gives `wide` x `high` samples of a plane from (`x`, `y`) on, where the edges go on outside of the picture. `out` has
+/// lines of `step` (16 or 24), and room for `step` in each, more than `wide` of which may be written.
+fn Near.window(mut n: Near, f: u64, plane: u64, x: i32, y: i32, wide: u64, high: u64, mut out: [u8], step: u64) {
+    let shift: u32 = if plane == 0 { 4 } else { 3 }
+    let last = (n.high << shift).to_i32() - 1
+    let i: u64 = 0
+    while i < high {
+        let row = (std.num.clamp<i32>(y + i.to_i32(), 0, last) >> shift.to_i32()).to_u64()
+        // Those that are in the same row.
+        let to = if row + 1 == n.high { high } else { std.num.min<u64>(high, ((row + 1).to_i32() << shift.to_i32()).wrapping_sub(y).to_u64()) }
+        n.need(f, row)
+        let part = Part { plane, first: y - (row << shift).to_i32(), last: (1i32 << shift.to_i32()) - 1, x, wide, from: i, to, step }
+        let at = n.frames[f].job * n.high + row
+        if n.frames[f].rows.len() > 0 { n.frames[f].rows[row].copy_lines(part, mut out) } else if n.seen[at] is .Some(r) { r.with { r => r.copy_lines(part, mut out) } }
+        i = to
+    }
+}
+
+/// Lines `from` to `to` of a block, all in one row. Line 0 is line `first` of the row.
+@derive(Copy)
+struct Part { plane: u64, first: i32, last: i32, x: i32, wide: u64, from: u64, to: u64, step: u64 }
+
+@overflow(wrap)
+fn Row.copy_lines(r: Row, p: Part, mut out: [u8]) {
+    let size = r.wide * (if p.plane == 0 { 16 } else { 8 })
+    let d: [u8] = r.planes[p.plane]
+    // As much as there is room for is faster than exactly `wide`.
+    let all = p.x >= 0 && p.x.to_u64() + p.step <= size
+    let at = p.from * p.step
+    for k in p.from..p.to {
+        let from = std.num.clamp<i32>(p.first + k.to_i32(), 0, p.last).to_u64() * size
+        if all {
+            let from = from + p.x.to_u64()
+            std.simd.u8x16.store(std.simd.u8x16.load(d, from), mut out, at)
+            if p.step > 16 { std.simd.u8x16.store(std.simd.u8x16.load(d, from + 8), mut out, at + 8) }
+        } else { for i in 0..p.wide { out[at + i] = d[from + std.num.clamp<i32>(p.x + i.to_i32(), 0, size.to_i32() - 1).to_u64()] } }
+        at = at + p.step
+    }
+}

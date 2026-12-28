@@ -1,0 +1,250 @@
+/// Smooths the edges between blocks (ITU-T H.264, 8.7), and gives away rows that are done.
+///
+/// Ported from `crates/h264/src/{deblock,slicedec}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// What a block of 4x4 is predicted from: the ids of its pictures, or `NOBODY`, and its moves.
+@derive(Copy, Eq)
+struct Source { ids: [u32; 2], moves: [Move; 2] }
+
+@inline
+fn Work.source(w: Work, m: u64, block: u64) -> Source {
+    let s = Source { ids: [NOBODY, NOBODY], moves: [w.mbs[m].moves[block], w.mbs[m].moves[16 + block]] }
+    let trace = w.mbs[m].slice.to_u64()
+    for l in 0..2u64 {
+        let ref = w.mbs[m].refs[l * 4 + block / 8 * 2 + block % 4 / 2]
+        if ref < 0 { continue }
+        s.ids[l] = if ref.to_u64() < w.slices[trace].ids[l].len() { w.slices[trace].ids[l][ref.to_u64()] } else { NOBODY - 1 }
+    }
+    s
+}
+
+@inline
+@overflow(wrap)
+fn Move.is_far(a: Move, b: Move) -> bool { (a.x.to_i32() - b.x.to_i32()).abs() >= 4 || (a.y.to_i32() - b.y.to_i32()).abs() >= 4 }
+
+/// Whether an edge between two blocks without numbers has to be smoothed.
+fn Source.differs(p: Source, q: Source) -> bool {
+    if p == q { return false }
+    let (two, too) = (p.ids[0] != NOBODY && p.ids[1] != NOBODY, q.ids[0] != NOBODY && q.ids[1] != NOBODY)
+    if two != too { return true }
+    if !two {
+        let (a, b): (u64, u64) = (if p.ids[0] != NOBODY { 0 } else { 1 }, if q.ids[0] != NOBODY { 0 } else { 1 })
+        return p.ids[a] != q.ids[b] || p.moves[a].is_far(q.moves[b])
+    }
+    let straight = p.moves[0].is_far(q.moves[0]) || p.moves[1].is_far(q.moves[1])
+    let crossed = p.moves[0].is_far(q.moves[1]) || p.moves[1].is_far(q.moves[0])
+    let (same, turned) = (p.ids[0] == q.ids[0] && p.ids[1] == q.ids[1], p.ids[0] == q.ids[1] && p.ids[1] == q.ids[0])
+    if same && turned { return straight && crossed }
+    if same { straight } else if turned { crossed } else { true }
+}
+
+/// How much each quarter of an edge is smoothed: 0 not at all, 4 the most (8.7.2.1). First the four edges from left to
+/// right, then those from top to bottom.
+fn Work.strengths(w: Work, m: u64, near: [Option<u64>; 2]) -> [[u8; 4]; 8] {
+    let out: [[u8; 4]; 8] = [[0; 4]; 8]
+    let (inside, large, filled) = (w.mbs[m].type.inside(), w.mbs[m].large, w.mbs[m].filled)
+    let one = !inside && filled == 0 && w.is_same(m)
+    for d in 0..2u64 {
+        for e in 0..4u64 {
+            if e == 0 && near[d] is .None { continue }
+            if e % 2 == 1 && large { continue }
+            if inside {
+                out[d * 4 + e] = if e == 0 { [4; 4] } else { [3; 4] }
+                continue
+            }
+            if e > 0 && one { continue }
+            let p = if e == 0 { near[d] ?? m } else { m }
+            if e == 0 && w.mbs[p].type.inside() {
+                out[d * 4] = [4; 4]
+                continue
+            }
+            let before = w.mbs[p].filled
+            for k in 0..4u64 {
+                let q = if d == 0 { k * 4 + e } else { e * 4 + k }
+                let other = if e > 0 { q - (if d == 0 { 1 } else { 4 }) } else { q + (if d == 0 { 3 } else { 12 }) }
+                out[d * 4 + e][k] = if (filled >> q.to_u16() | before >> other.to_u16()) & 1 == 1 { 2 } else if w.source(p, other).differs(w.source(m, q)) { 1 } else { 0 }
+            }
+        }
+    }
+    out
+}
+
+/// Whether all blocks have the same pictures and moves.
+fn Work.is_same(w: Work, m: u64) -> bool {
+    for l in 0..2u64 {
+        for i in 1..4u64 { if w.mbs[m].refs[l * 4 + i] != w.mbs[m].refs[l * 4] { return false } }
+        for i in 1..16u64 { if w.mbs[m].moves[l * 16 + i] != w.mbs[m].moves[l * 16] { return false } }
+    }
+    true
+}
+
+/// How to smooth one edge: up to which difference, and how much each line may change, or -1 for not at all.
+struct Smooth { alpha: i16, beta: i16, most: [i16; 16], strong: bool }
+
+/// Nothing if no sample can change. A quarter of the edge has `each` lines.
+fn Smooth.new(p: u8, q: u8, strengths: [u8; 4], t: Trace, each: u64) -> Option<Smooth> {
+    let qp = (p.to_i32() + q.to_i32() + 1) >> 1
+    let a = std.num.clamp<i32>(qp + t.alpha, 0, 51).to_u64()
+    let b = std.num.clamp<i32>(qp + t.beta, 0, 51).to_u64()
+    if ALPHA[a] == 0 || BETA[b] == 0 { return .None }
+    let s = Smooth { alpha: ALPHA[a].to_i16(), beta: BETA[b].to_i16(), most: [-1; 16], strong: strengths[0] == 4 }
+    for k in 0..4u64 {
+        let most: i16 = match strengths[k] { 0 => -1, 1 => CLIP_1[a].to_i16(), 2 => CLIP_2[a].to_i16(), 3 => CLIP_3[a].to_i16(), _ => 0 }
+        for i in k * each..(k + 1) * each { s.most[i] = most }
+    }
+    .Some(s)
+}
+
+@inline
+@overflow(wrap)
+fn apart(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.max(a, b) - std.simd.i16x16.min(a, b) }
+
+@inline
+@overflow(wrap)
+fn within(v: simd<i16, 16>, most: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0) - most), most) }
+
+/// Changes the samples across an edge: four before it, four after. No if none changed.
+@inline
+@overflow(wrap)
+fn Smooth.run(s: Smooth, mut v: [simd<i16, 16>; 8], colour: bool) -> bool {
+    let (p3, p2, p1, p0) = (v[0], v[1], v[2], v[3])
+    let (q0, q1, q2, q3) = (v[4], v[5], v[6], v[7])
+    let (alpha, beta, most) = (std.simd.i16x16.splat(s.alpha), std.simd.i16x16.splat(s.beta), std.simd.i16x16.from_array(s.most))
+    let (zero, one, two, three, four) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(1), std.simd.i16x16.splat(2), std.simd.i16x16.splat(3), std.simd.i16x16.splat(4))
+    let on = (most >= zero) & (apart(p0, q0) < alpha) & (apart(p1, p0) < beta) & (apart(q1, q0) < beta)
+    if !on.any() { return false }
+    if s.strong {
+        let (weak_p, weak_q) = ((p1 + p1 + p0 + q1 + two) >> two, (q1 + q1 + q0 + p1 + two) >> two)
+        if colour {
+            v[3] = std.simd.i16x16.select(on, weak_p, p0)
+            v[4] = std.simd.i16x16.select(on, weak_q, q0)
+            return true
+        }
+        let near = on & (apart(p0, q0) < (alpha >> two) + two)
+        let (flat_p, flat_q) = (near & (apart(p2, p0) < beta), near & (apart(q2, q0) < beta))
+        let (middle, p, q) = (p0 + q0, p2 + p1 + p0 + q0, q2 + q1 + q0 + p0)
+        v[3] = std.simd.i16x16.select(flat_p, (p + p1 + middle + q1 + four) >> three, std.simd.i16x16.select(on, weak_p, p0))
+        v[2] = std.simd.i16x16.select(flat_p, (p + two) >> two, p1)
+        v[1] = std.simd.i16x16.select(flat_p, (p3 + p3 + p2 + p2 + p + four) >> three, p2)
+        v[4] = std.simd.i16x16.select(flat_q, (q + q1 + middle + p1 + four) >> three, std.simd.i16x16.select(on, weak_q, q0))
+        v[5] = std.simd.i16x16.select(flat_q, (q + two) >> two, q1)
+        v[6] = std.simd.i16x16.select(flat_q, (q3 + q3 + q2 + q2 + q + four) >> three, q2)
+        return true
+    }
+    let (flat_p, flat_q) = (apart(p2, p0) < beta, apart(q2, q0) < beta)
+    let more = if colour { one } else { std.simd.i16x16.select(flat_p, one, zero) + std.simd.i16x16.select(flat_q, one, zero) }
+    let by = within((((q0 - p0) << two) + p1 - q1 + four) >> three, most + more)
+    v[3] = std.simd.i16x16.select(on, clip(p0 + by), p0)
+    v[4] = std.simd.i16x16.select(on, clip(q0 - by), q0)
+    if colour { return true }
+    let middle = (p0 + q0 + one) >> one
+    v[2] = std.simd.i16x16.select(on & flat_p, p1 + within((p2 + middle - p1 - p1) >> one, most), p1)
+    v[5] = std.simd.i16x16.select(on & flat_q, q1 + within((q2 + middle - q1 - q1) >> one, most), q1)
+    true
+}
+
+/// Smooths an edge between two lines. The second starts at `at`.
+fn Smooth.across(s: Smooth, mut d: [u8], at: u64, step: u64, colour: bool) {
+    let from = at - 4 * step
+    let zero = std.simd.i16x16.splat(0)
+    let v = [zero, zero, zero, zero, zero, zero, zero, zero]
+    // A colour is only read two samples deep, and may have no more above.
+    for k in (if colour { 2u64 } else { 0u64 })..(if colour { 6u64 } else { 8u64 }) { v[k] = wide_load(d, from + k * step) }
+    if !s.run(mut v, colour) { return }
+    if colour {
+        put_line(v[3], mut d, from + 3 * step, 8)
+        put_line(v[4], mut d, at, 8)
+        return
+    }
+    for k in (if s.strong { 1u64 } else { 2u64 })..(if s.strong { 7u64 } else { 6u64 }) { put_line(v[k], mut d, from + k * step, 16) }
+}
+
+/// Smooths an edge between two columns. The second starts at `at`.
+@overflow(wrap)
+fn Smooth.along(s: Smooth, mut d: [u8], at: u64, step: u64, colour: bool) {
+    let lines: u64 = if colour { 8 } else { 16 }
+    let t: [u8; 128] = [0; 128]
+    for i in 0..lines { std.bytes.store_u64_le_slice(mut t, i * 8, std.bytes.load_u64_le(d, at + i * step - 4)) }
+    let turned: [u8; 128] = [0; 128]
+    for k in 0..8u64 { for i in 0..16u64 { turned[k * 16 + i] = t[i * 8 + k] } }
+    let zero = std.simd.i16x16.splat(0)
+    let v = [zero, zero, zero, zero, zero, zero, zero, zero]
+    for k in 0..8u64 { v[k] = wide_load(turned, k * 16) }
+    if !s.run(mut v, colour) { return }
+    for k in 1..7u64 { put_line(v[k], mut turned, k * 16, 16) }
+    for i in 0..16u64 { for k in 0..8u64 { t[i * 8 + k] = turned[k * 16 + i] } }
+    for i in 0..lines { std.bytes.store_u64_le_slice(mut d, at + i * step - 4, std.bytes.load_u64_le(t, i * 8)) }
+}
+
+/// Smooths the edges of a macroblock. Those before it must be done.
+fn Work.smooth(mut w: Work, m: u64) {
+    if w.mbs[m].slice == NOBODY { return }
+    let trace = w.mbs[m].slice.to_u64()
+    if w.slices[trace].filter == 1 { return }
+    let (x, y) = (m % w.wide, m / w.wide)
+    let near: [Option<u64>; 2] = [if x > 0 { .Some(m - 1) } else { .None }, if y > 0 { .Some(m - w.wide) } else { .None }]
+    for d in 0..2u64 { if near[d] is .Some(n) && (w.mbs[n].slice == NOBODY || (w.slices[trace].filter == 2 && w.mbs[n].slice != w.mbs[m].slice)) { near[d] = .None } }
+    let all = w.strengths(m, near)
+    let step = w.wide * 16
+    for d in 0..2u64 {
+        for e in 0..4u64 {
+            let strengths = all[d * 4 + e]
+            if strengths == [0u8; 4] { continue }
+            let p = if e == 0 { near[d] ?? m } else { m }
+            if Smooth.new(w.mbs[p].qp, w.mbs[m].qp, strengths, w.slices[trace], 4) is .Some(s) {
+                let at = y * 16 * step + x * 16
+                if d == 0 { s.along(mut w.planes[0], at + e * 4, step, false) } else { s.across(mut w.planes[0], at + e * 4 * step, step, false) }
+            }
+            if e % 2 == 1 { continue }
+            for c in 0..2u64 {
+                let .Some(s) = Smooth.new(w.mbs[p].chroma_qp[c], w.mbs[m].chroma_qp[c], strengths, w.slices[trace], 2) else { continue }
+                let at = y * 8 * (step / 2) + x * 8
+                if d == 0 { s.along(mut w.planes[1 + c], at + e * 2, step / 2, true) } else { s.across(mut w.planes[1 + c], at + e * 2 * (step / 2), step / 2, true) }
+            }
+        }
+    }
+}
+
+/// Counts a macroblock, and gives away what is done.
+fn Work.finish(mut w: Work, at: u64, slots: [Slot]) {
+    let y = at / w.wide
+    w.done[y] += 1
+    if w.done[y] < w.wide || y != w.decoded { return }
+    while w.decoded < w.high && w.done[w.decoded] >= w.wide { w.decoded += 1 }
+    w.give(slots, false)
+}
+
+/// Smooths and gives away the rows that nothing changes any more, or with `all` those that are left. The one after must be
+/// decoded, because it is predicted from samples before they are smoothed, and then smoothed as well.
+fn Work.give(mut w: Work, slots: [Slot], all: bool) {
+    while w.smoothed < (if all { w.high } else { w.decoded.saturating_sub(1) }) {
+        for x in 0..w.wide { w.smooth(w.smoothed * w.wide + x) }
+        w.smoothed += 1
+    }
+    while w.given < (if all { w.high } else { w.smoothed.saturating_sub(1) }) {
+        slots[w.given].put(w.row(w.given))
+        w.given += 1
+    }
+}
+
+fn Work.row(w: Work, y: u64) -> Row {
+    let (luma, chroma) = (w.wide * 256, w.wide * 64)
+    let r = Row {
+        planes: [w.planes[0][y * luma..(y + 1) * luma].to_vec(), w.planes[1][y * chroma..(y + 1) * chroma].to_vec(), w.planes[2][y * chroma..(y + 1) * chroma].to_vec()]
+        moves: std.Vec.filled(w.wide * 32, Move {}), refs: std.Vec.filled(w.wide * 8, -1i8), ids: std.Vec.filled(w.wide * 8, NOBODY)
+        wide: w.wide
+    }
+    for x in 0..w.wide {
+        let m = y * w.wide + x
+        if w.mbs[m].slice == NOBODY { continue }
+        let trace = w.mbs[m].slice.to_u64()
+        for i in 0..32u64 { r.moves[x * 32 + i] = w.mbs[m].moves[i] }
+        for i in 0..8u64 {
+            let ref = w.mbs[m].refs[i]
+            r.refs[x * 8 + i] = ref
+            if ref >= 0 && ref.to_u64() < w.slices[trace].ids[i / 4].len() { r.ids[x * 8 + i] = w.slices[trace].ids[i / 4][ref.to_u64()] }
+        }
+    }
+    r
+}

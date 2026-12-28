@@ -1,0 +1,190 @@
+/// Predicts a block from the samples around it (ITU-T H.264, 8.3).
+///
+/// Ported from `crates/h264/src/intra.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Which samples around a block can be used.
+@derive(Copy)
+struct Around { left: bool, top: bool, corner: bool, right: bool = false }
+
+/// The samples around a block of up to 8x8, in one row: up the left side, the corner, and along the top. The left side
+/// starts next to the corner.
+struct Edge { left: [i32; 9], top: [i32; 17] }
+
+/// The sample above column `x`, from -1 on.
+@inline
+fn Edge.up(e: Edge, x: i32) -> i32 { e.top[(x + 1).to_u64()] }
+
+/// The sample left of row `y`, from -1 on.
+@inline
+fn Edge.side(e: Edge, y: i32) -> i32 { e.left[(y + 1).to_u64()] }
+
+fn Edge.load(p: [u8], at: u64, step: u64, n: u64, a: Around) -> Edge {
+    let e = Edge { left: [128; 9], top: [128; 17] }
+    if a.top {
+        let from = at - step
+        for i in 0..n { e.top[1 + i] = p[from + i].to_i32() }
+        for i in n..2 * n { e.top[1 + i] = if a.right { p[from + i].to_i32() } else { e.top[n] } }
+    }
+    if a.left { for i in 0..n { e.left[1 + i] = p[at + i * step - 1].to_i32() } }
+    if a.corner {
+        e.top[0] = p[at - step - 1].to_i32()
+        e.left[0] = e.top[0]
+    }
+    e
+}
+
+/// Smooths the samples around a block of 8x8 (8.3.2.2.1).
+fn Edge.smooth(e: Edge, a: Around) -> Edge {
+    let f = Edge { left: e.left, top: e.top }
+    if a.top {
+        f.top[1] = (if a.corner { e.top[0] + 2 * e.top[1] + e.top[2] + 2 } else { 3 * e.top[1] + e.top[2] + 2 }) >> 2
+        for i in 2..16u64 { f.top[i] = (e.top[i - 1] + 2 * e.top[i] + e.top[i + 1] + 2) >> 2 }
+        f.top[16] = (e.top[15] + 3 * e.top[16] + 2) >> 2
+    }
+    if a.left {
+        f.left[1] = (if a.corner { e.left[0] + 2 * e.left[1] + e.left[2] + 2 } else { 3 * e.left[1] + e.left[2] + 2 }) >> 2
+        for i in 2..8u64 { f.left[i] = (e.left[i - 1] + 2 * e.left[i] + e.left[i + 1] + 2) >> 2 }
+        f.left[8] = (e.left[7] + 3 * e.left[8] + 2) >> 2
+    }
+    if a.corner {
+        let (c, up, side) = (e.top[0], if a.top { e.top[1] } else { e.top[0] }, if a.left { e.left[1] } else { e.top[0] })
+        f.top[0] = if a.top || a.left { (up + 2 * c + side + 2) >> 2 } else { c }
+        f.left[0] = f.top[0]
+    }
+    f
+}
+
+/// Predicts a block of `n` x `n` in one of the 9 ways (8.3.1.2 and 8.3.2.2).
+fn predict_small(mut p: [u8], at: u64, step: u64, n: u64, way: u8, a: Around) {
+    let e = Edge.load(p, at, step, n, a)
+    if n == 8 { e = e.smooth(a) }
+    let last = n.to_i32() - 1
+    let flat: i32 = 128
+    if way == 2 {
+        let (up, side, half) = (0i32, 0i32, n.to_i32() / 2)
+        for i in 1..n + 1 {
+            up += e.top[i]
+            side += e.left[i]
+        }
+        if a.top && a.left { flat = (up + side + 2 * half) / (4 * half) } else if a.left { flat = (side + half) / (2 * half) } else if a.top { flat = (up + half) / (2 * half) }
+    }
+    for row in 0..n {
+        let y = row.to_i32()
+        for column in 0..n {
+            let x = column.to_i32()
+            let v = match way {
+                0 => e.up(x)
+                1 => e.side(y)
+                2 => flat
+                3 => down_left(e, x, y, last)
+                4 => down_right(e, x, y)
+                5 => right_of_down(e, x, y)
+                6 => below_right(e, x, y)
+                7 => left_of_down(e, x, y)
+                _ => above_right(e, x, y, last)
+            }
+            p[at + row * step + column] = v.to_u8()
+        }
+    }
+}
+
+@inline
+fn two(a: i32, b: i32) -> i32 { (a + b + 1) >> 1 }
+
+@inline
+fn three(a: i32, b: i32, c: i32) -> i32 { (a + 2 * b + c + 2) >> 2 }
+
+@inline
+fn down_left(e: Edge, x: i32, y: i32, last: i32) -> i32 { three(e.up(x + y), e.up(x + y + 1), e.up(if x + y == 2 * last { x + y + 1 } else { x + y + 2 })) }
+
+@inline
+fn down_right(e: Edge, x: i32, y: i32) -> i32 { if x > y { three(e.up(x - y - 2), e.up(x - y - 1), e.up(x - y)) } else if x < y { three(e.side(y - x - 2), e.side(y - x - 1), e.side(y - x)) } else { three(e.up(0), e.up(-1), e.side(0)) } }
+
+@inline
+fn right_of_down(e: Edge, x: i32, y: i32) -> i32 {
+    let (z, i) = (2 * x - y, x - (y >> 1))
+    if z < -1 { three(e.side(y - 2 * x - 1), e.side(y - 2 * x - 2), e.side(y - 2 * x - 3)) } else if z == -1 { three(e.side(0), e.side(-1), e.up(0)) } else if z % 2 == 0 { two(e.up(i - 1), e.up(i)) } else { three(e.up(i - 2), e.up(i - 1), e.up(i)) }
+}
+
+@inline
+fn below_right(e: Edge, x: i32, y: i32) -> i32 {
+    let (z, i) = (2 * y - x, y - (x >> 1))
+    if z < -1 { three(e.up(x - 2 * y - 1), e.up(x - 2 * y - 2), e.up(x - 2 * y - 3)) } else if z == -1 { three(e.side(0), e.side(-1), e.up(0)) } else if z % 2 == 0 { two(e.side(i - 1), e.side(i)) } else { three(e.side(i - 2), e.side(i - 1), e.side(i)) }
+}
+
+@inline
+fn left_of_down(e: Edge, x: i32, y: i32) -> i32 {
+    let i = x + (y >> 1)
+    if y % 2 == 0 { two(e.up(i), e.up(i + 1)) } else { three(e.up(i), e.up(i + 1), e.up(i + 2)) }
+}
+
+@inline
+fn above_right(e: Edge, x: i32, y: i32, last: i32) -> i32 {
+    let (z, i) = (x + 2 * y, y + (x >> 1))
+    if z > 2 * last - 1 { return e.side(last) }
+    if z % 2 == 0 { two(e.side(i), e.side(i + 1)) } else { three(e.side(i), e.side(i + 1), e.side(if z == 2 * last - 1 { last } else { i + 2 })) }
+}
+
+fn fill(mut p: [u8], at: u64, step: u64, wide: u64, high: u64, v: u8) { for y in 0..high { for x in 0..wide { p[at + y * step + x] = v } } }
+
+/// Predicts `n` x `n` samples in one of the ways of whole macroblocks: 0 down, 1 to the right, 2 all the same, 3 a slope
+/// (8.3.3 and 8.3.4). A colour has `n` 8, and all the same for each quarter.
+fn predict_large(mut p: [u8], at: u64, step: u64, n: u64, way: u8, a: Around) {
+    if way == 0 {
+        for y in 0..n { for x in 0..n { p[at + y * step + x] = if a.top { p[at - step + x] } else { 0 } } }
+        return
+    }
+    if way == 1 {
+        for y in 0..n {
+            let v = if a.left { p[at + y * step - 1] } else { 0 }
+            fill(mut p, at + y * step, step, n, 1, v)
+        }
+        return
+    }
+    let (up, side): ([i32; 17], [i32; 17]) = ([0; 17], [0; 17])
+    if a.top { for i in 0..n { up[1 + i] = p[at - step + i].to_i32() } }
+    if a.left { for i in 0..n { side[1 + i] = p[at + i * step - 1].to_i32() } }
+    if way == 2 {
+        if n == 16 {
+            fill(mut p, at, step, 16, 16, mean(up, side, 0, 0, 16, a.top, a.left))
+            return
+        }
+        for y in 0..2u64 {
+            for x in 0..2u64 {
+                // Off the diagonal, one side counts alone if it can.
+                let (top, left) = (a.top && (x >= y || !a.left), a.left && (y >= x || !a.top))
+                fill(mut p, at + y * 4 * step + x * 4, step, 4, 4, mean(up, side, x * 4, y * 4, 4, top, left))
+            }
+        }
+        return
+    }
+    up[0] = if a.corner { p[at - step - 1].to_i32() } else { 128 }
+    side[0] = up[0]
+    let half = n / 2
+    let (across, down) = (0i32, 0i32)
+    for i in 1..half + 1 {
+        across += i.to_i32() * (up[half + i] - up[half - i])
+        down += i.to_i32() * (side[half + i] - side[half - i])
+    }
+    let by: i32 = if n == 16 { 5 } else { 34 }
+    across = (by * across + 32) >> 6
+    down = (by * down + 32) >> 6
+    let middle = half.to_i32() - 1
+    let base = 16 * (side[n] + up[n]) + 16 - middle * (across + down)
+    for y in 0..n { for x in 0..n { p[at + y * step + x] = std.num.clamp<i32>((base + across * x.to_i32() + down * y.to_i32()) >> 5, 0, 255).to_u8() } }
+}
+
+/// The mean of `n` samples above from `x` on and `n` left of the block from `y` on, of those that can be used.
+fn mean(up: [i32; 17], side: [i32; 17], x: u64, y: u64, n: u64, top: bool, left: bool) -> u8 {
+    let (sum, count) = (0i32, 0i32)
+    if top {
+        for i in 1..n + 1 { sum += up[x + i] }
+        count += n.to_i32()
+    }
+    if left {
+        for i in 1..n + 1 { sum += side[y + i] }
+        count += n.to_i32()
+    }
+    (if count == 0 { 128 } else { (sum + count / 2) / count }).to_u8()
+}

@@ -1,0 +1,125 @@
+/// From frequencies to samples (ITU-T H.264, 8.5.10 to 8.5.14). Damaged numbers wrap.
+///
+/// Ported from `crates/h264/src/transform.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Which of the numbers of `NORM_4X4` and `NORM_8X8` counts for a place in a block.
+fn norm_4x4(step: u64, at: u64) -> i32 {
+    let (y, x) = (at / 4 % 2, at % 2)
+    NORM_4X4[step * 3 + (if y == 0 && x == 0 { 0 } else if y == 1 && x == 1 { 1 } else { 2 })]
+}
+
+fn norm_8x8(step: u64, at: u64) -> i32 {
+    let (y, x) = (at / 8 % 4, at % 4)
+    NORM_8X8[step * 6 + (if y == 0 && x == 0 { 0 } else if y % 2 == 1 && x % 2 == 1 { 1 } else if y == 2 && x == 2 { 2 } else if (y == 0 && x % 2 == 1) || (y % 2 == 1 && x == 0) { 3 } else if (y == 0 && x == 2) || (y == 2 && x == 0) { 4 } else { 5 })]
+}
+
+/// What a number of a block of 4x4 stands for, with a step of `qp`. `flat` is 4 for one of the block itself, and 6 for
+/// blocks of 8x8 and for the lowest frequencies.
+@inline
+@overflow(wrap)
+fn scale(v: i32, by: i32, qp: i32, flat: i32) -> i32 {
+    let n = qp / 6
+    if n >= flat { return v * by << (n - flat) }
+    (v * by + (1i32 << (flat - 1 - n))) >> (flat - n)
+}
+
+/// The lowest frequencies of the 16 blocks of a macroblock, which are stored on their own.
+@overflow(wrap)
+fn shape_dc(mut c: [i32; 16], qp: i32, by: i32) {
+    for i in 0..4u64 {
+        let (a, b) = (c[i * 4] + c[i * 4 + 1], c[i * 4] - c[i * 4 + 1])
+        let (d, e) = (c[i * 4 + 2] + c[i * 4 + 3], c[i * 4 + 2] - c[i * 4 + 3])
+        c[i * 4] = a + d
+        c[i * 4 + 1] = a - d
+        c[i * 4 + 2] = b - e
+        c[i * 4 + 3] = b + e
+    }
+    for i in 0..4u64 {
+        let (a, b) = (c[i] + c[4 + i], c[i] - c[4 + i])
+        let (d, e) = (c[8 + i] + c[12 + i], c[8 + i] - c[12 + i])
+        c[i] = scale(a + d, by, qp, 6)
+        c[4 + i] = scale(a - d, by, qp, 6)
+        c[8 + i] = scale(b - e, by, qp, 6)
+        c[12 + i] = scale(b + e, by, qp, 6)
+    }
+}
+
+/// The same for the 4 blocks of a colour.
+@overflow(wrap)
+fn shape_chroma_dc(mut c: [i32; 4], qp: i32, by: i32) {
+    let (a, b, d, e) = (c[0] + c[1], c[0] - c[1], c[2] + c[3], c[2] - c[3])
+    let all = [a + d, b + e, a - d, b - e]
+    for i in 0..4u64 { c[i] = (all[i] * by << (qp / 6)) >> 5 }
+}
+
+@inline
+@overflow(wrap)
+fn put_more(mut out: [u8], at: u64, more: i32) { out[at] = std.num.clamp<i32>(out[at].to_i32() + ((more + 32) >> 6), 0, 255).to_u8() }
+
+/// Adds what the 16 numbers from `at` on stand for to 4x4 samples from `to` on, and makes them zeros.
+@overflow(wrap)
+fn add_4x4(mut c: [i32], at: u64, mut out: [u8], to: u64, step: u64) {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let k = at + i * 4
+        let (e, f) = (c[k] + c[k + 2], c[k] - c[k + 2])
+        let (g, h) = ((c[k + 1] >> 1) - c[k + 3], c[k + 1] + (c[k + 3] >> 1))
+        t[i * 4] = e + h
+        t[i * 4 + 1] = f + g
+        t[i * 4 + 2] = f - g
+        t[i * 4 + 3] = e - h
+    }
+    for i in 0..16u64 { c[at + i] = 0 }
+    for i in 0..4u64 {
+        let (e, f) = (t[i] + t[8 + i], t[i] - t[8 + i])
+        let (g, h) = ((t[4 + i] >> 1) - t[12 + i], t[4 + i] + (t[12 + i] >> 1))
+        put_more(mut out, to + i, e + h)
+        put_more(mut out, to + step + i, f + g)
+        put_more(mut out, to + 2 * step + i, f - g)
+        put_more(mut out, to + 3 * step + i, e - h)
+    }
+}
+
+/// One way through 8 numbers, for 8 rows or columns at once.
+@inline
+@overflow(wrap)
+fn pass_8(d: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let (one, two) = (std.simd.i32x8.splat(1), std.simd.i32x8.splat(2))
+    let (a0, a4) = (d[0] + d[4], d[0] - d[4])
+    let (a2, a6) = ((d[2] >> one) - d[6], d[2] + (d[6] >> one))
+    let (b0, b2, b4, b6) = (a0 + a6, a4 + a2, a4 - a2, a0 - a6)
+    let a1 = d[5] - d[3] - d[7] - (d[7] >> one)
+    let a3 = d[1] + d[7] - d[3] - (d[3] >> one)
+    let a5 = d[7] - d[1] + d[5] + (d[5] >> one)
+    let a7 = d[3] + d[5] + d[1] + (d[1] >> one)
+    let (b1, b7) = (a1 + (a7 >> two), a7 - (a1 >> two))
+    let (b3, b5) = (a3 + (a5 >> two), (a3 >> two) - a5)
+    [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+}
+
+@inline
+fn rows_8(t: [i32; 64]) -> [simd<i32, 8>; 8] {
+    let row = std.simd.i32x8.load_slice(t, 0)
+    let all = [row, row, row, row, row, row, row, row]
+    for i in 1..8u64 { all[i] = std.simd.i32x8.load_slice(t, i * 8) }
+    all
+}
+
+/// The same for 64 numbers and 8x8 samples.
+@overflow(wrap)
+fn add_8x8(mut c: [i32], at: u64, mut out: [u8], to: u64, step: u64) {
+    // Columns first would round differently, so the block is turned, and turned back between the two ways.
+    let t: [i32; 64] = [0; 64]
+    for i in 0..8u64 { for k in 0..8u64 { t[k * 8 + i] = c[at + i * 8 + k] } }
+    for i in 0..64u64 { c[at + i] = 0 }
+    let half = pass_8(rows_8(t))
+    let u: [i32; 64] = [0; 64]
+    for k in 0..8u64 { std.simd.i32x8.store_slice(half[k], mut u, k * 8) }
+    for i in 0..8u64 { for k in 0..8u64 { t[k * 8 + i] = u[i * 8 + k] } }
+    let all = pass_8(rows_8(t))
+    for i in 0..8u64 {
+        std.simd.i32x8.store_slice((all[i] + std.simd.i32x8.splat(32)) >> std.simd.i32x8.splat(6), mut u, 0)
+        for k in 0..8u64 { out[to + i * step + k] = std.num.clamp<i32>(out[to + i * step + k].to_i32() + u[k], 0, 255).to_u8() }
+    }
+}

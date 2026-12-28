@@ -1,0 +1,180 @@
+/// Reads the macroblocks of a slice that is stored with plain codes (ITU-T H.264, 7.3.4 and 7.3.5).
+///
+/// Ported from `crates/h264/src/slicedec.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Reads all macroblocks of a slice, and gives away each row that is done.
+fn Work.read_plain(mut w: Work, mut n: Near, s: Slice, p: Plan, mut room: Room, slots: [Slot]) fails { Error, container.BitError } {
+    let r = container.BitReader.new(s.data)
+    r.seek_bits(s.head.bits)
+    let (at, all, inside) = (s.head.first.to_u64(), w.wide * w.high, s.head.kind.inside())
+    while true {
+        if at >= all { fail invalid("macroblock address $at out of range") }
+        if !inside {
+            let skipped = r.read_ue()?.to_u64()
+            if at + skipped > all { fail invalid("mb_skip_run out of range") }
+            for _ in 0..skipped {
+                w.go(at, p)
+                w.skip(mut n, s, p, mut room)
+                w.finish(at, slots)
+                at += 1
+            }
+            if skipped > 0 && !r.more_rbsp_data() { return }
+            if at >= all { fail invalid("macroblock address $at out of range") }
+        }
+        w.go(at, p)
+        w.read_plain_mb(mut r, mut n, s, p, mut room)?
+        w.finish(at, slots)
+        at += 1
+        if !r.more_rbsp_data() { return }
+    }
+}
+
+/// A macroblock for which nothing is stored.
+fn Work.skip(mut w: Work, mut n: Near, s: Slice, p: Plan, mut room: Room) {
+    w.shape_as(Shape { type: if s.head.kind == .B { .BSkip } else { .PSkip } })
+    w.mbs[w.at].type = w.shape.type
+    w.keep_qp(s)
+    if s.head.kind == .B { w.move_direct(mut n, s, p, 15) } else { w.move_skipped() }
+    w.predict_all(mut n, s, p, mut room)
+    w.changed = false
+}
+
+priv fn Work.read_plain_mb(mut w: Work, mut r: container.BitReader, mut n: Near, s: Slice, p: Plan, mut room: Room) fails { Error, container.BitError } {
+    let t = r.read_ue()?
+    // From here on the types are those of slices without other pictures.
+    let own: u32 = match s.head.kind { .P | .Sp => 5, .B => 23, _ => 0 }
+    if t < own { w.shape_as(if own == 5 { shape_p(t) } else { shape_b(t) }) } else {
+        let .Some(shape) = shape_inside(t - own) else { fail invalid("mb_type $t out of range") }
+        w.shape_as(shape)
+    }
+    if w.shape.type == .Pcm {
+        r.byte_align()
+        let at = r.byte_pos()
+        if s.data.len() < at + 384 { fail invalid("truncated I_PCM macroblock") }
+        r.skip(384 * 8)?
+        w.put_pcm(s.data[at..at + 384], s)
+        return
+    }
+    let large = w.shape.type == .I4 && s.pps.large && r.read_bit()?
+    if large { w.shape.type = .I8 }
+    let (type, m) = (w.shape.type, w.at)
+    w.mbs[m].type = type
+    w.mbs[m].large = large
+    if type is .I4 | .I8 {
+        for i in 0..(if large { 4u64 } else { 16u64 }) { w.given_ways[i] = if r.read_bit()? { -1 } else { r.read_bits(3)?.to_i8() } }
+        w.find_ways(s, large)
+    }
+    if type.inside() {
+        let way = r.read_ue()?
+        if way > 3 { fail invalid("intra_chroma_pred_mode out of range") }
+        w.mbs[m].chroma_way = way.to_u8()
+    } else if type == .Inter { w.read_plain_moves(mut r, s)? }
+    let coded = w.shape.coded
+    if type != .I16 {
+        let code = r.read_ue()?
+        if code >= 48 { fail invalid("coded_block_pattern out of range") }
+        coded = if type.inside() { CODED_INTRA[code.to_u64()] } else { CODED_INTER[code.to_u64()] }
+    }
+    w.mbs[m].coded = coded
+    if !type.inside() {
+        if coded & 15 != 0 && s.pps.large && w.can_be_large(s) { w.mbs[m].large = r.read_bit()? }
+        w.move_parts(mut n, s, p)?
+    }
+    if coded != 0 || type == .I16 { w.change_qp(r.read_se()?)? }
+    w.keep_qp(s)
+    w.read_plain_numbers(mut r, coded, p)?
+    if type.inside() { w.build_inside(s) } else {
+        w.predict_all(mut n, s, p, mut room)
+        w.build_outside()
+    }
+}
+
+/// Whether no part is smaller than 8x8, so that blocks of frequencies can be that large.
+fn Work.can_be_large(w: Work, s: Slice) -> bool {
+    if w.shape.type == .Direct { return s.direct_8x8 }
+    w.shape.type != .Inter || w.shape.cut != .Four || w.quarters.all { q => if q.direct { s.direct_8x8 } else { q.cut == .One } }
+}
+
+/// Which picture and which moves each part has.
+priv fn Work.read_plain_moves(mut w: Work, mut r: container.BitReader, s: Slice) fails { Error, container.BitError } {
+    let (shape, two) = (w.shape, s.head.kind == .B)
+    if shape.cut == .Four {
+        for q in 0..4u64 {
+            let t = r.read_ue()?
+            if t > (if two { 12 } else { 3 }) { fail invalid("sub_mb_type $t out of range") }
+            w.quarters[q] = if two { quarter_b(t) } else { quarter_p(t) }
+        }
+    }
+    for l in 0..2u64 {
+        for i in 0..shape.cut.parts() {
+            if !w.has(i, l) || shape.first || s.head.refs[l] < 2 { continue }
+            w.given_refs[l * 4 + i] = r.read_te(s.head.refs[l] - 1)?.to_i8()
+        }
+    }
+    for l in 0..2u64 {
+        for i in 0..shape.cut.parts() {
+            if !w.has(i, l) { continue }
+            for k in 0..(if shape.cut == .Four { w.quarters[i].cut.parts() } else { 1 }) { w.given_moves[l * 16 + i * 4 + k] = Move { x: r.read_se()?.to_i16(), y: r.read_se()?.to_i16() } }
+        }
+    }
+}
+
+/// Whether something is stored for part `i` and list `l`.
+@inline
+fn Work.has(w: Work, i: u64, l: u64) -> bool { if w.shape.cut == .Four { !w.quarters[i].direct && w.quarters[i].lists >> l.to_u8() & 1 == 1 } else { w.shape.lists[i] >> l.to_u8() & 1 == 1 } }
+
+/// How many numbers a block probably has, by those left and above (9.2.1).
+fn Work.near_count(w: Work, block: u64) -> i32 {
+    let left: Option<u8> = if block % 4 > 0 { .Some(w.mbs[w.at].counts[block - 1]) } else if w.near[0] is .Some(m) { .Some(w.mbs[m].counts[block + 3]) } else { .None }
+    let above: Option<u8> = if block > 3 { .Some(w.mbs[w.at].counts[block - 4]) } else if w.near[1] is .Some(m) { .Some(w.mbs[m].counts[block + 12]) } else { .None }
+    mean_count(left, above)
+}
+
+fn mean_count(left: Option<u8>, above: Option<u8>) -> i32 {
+    if left is .Some(a) && above is .Some(b) { return (a.to_i32() + b.to_i32() + 1) >> 1 }
+    (left ?? above ?? 0).to_i32()
+}
+
+fn Work.near_chroma_count(w: Work, c: u64, block: u64) -> i32 {
+    let i = c * 4 + block
+    let left: Option<u8> = if block % 2 > 0 { .Some(w.mbs[w.at].chroma_counts[i - 1]) } else if w.near[0] is .Some(m) { .Some(w.mbs[m].chroma_counts[i + 1]) } else { .None }
+    let above: Option<u8> = if block > 1 { .Some(w.mbs[w.at].chroma_counts[i - 2]) } else if w.near[1] is .Some(m) { .Some(w.mbs[m].chroma_counts[i + 2]) } else { .None }
+    mean_count(left, above)
+}
+
+priv fn Work.read_plain_numbers(mut w: Work, mut r: container.BitReader, coded: u8, p: Plan) fails { Error, container.BitError } {
+    let (alone, large, m) = (w.shape.type == .I16, w.mbs[w.at].large, w.at)
+    // With the lowest frequency on its own, the others start one later.
+    let from: u64 = if alone { 1 } else { 0 }
+    if alone {
+        let v: [i32; 16] = [0; 16]
+        w.codes.read(mut r, mut v, 16, w.near_count(0))?
+        w.put_dc(v, p)
+    }
+    for q in 0..4u64 {
+        if coded >> q.to_u8() & 1 == 0 { continue }
+        let all: [i32; 64] = [0; 64]
+        for i in 0..4u64 {
+            let block = q / 2 * 8 + q % 2 * 2 + i / 2 * 4 + i % 2
+            let v: [i32; 16] = [0; 16]
+            w.mbs[m].counts[block] = w.codes.read(mut r, mut v[from..16], 16 - from, w.near_count(block))?
+            if large { for k in 0..16u64 { all[4 * k + i] = v[k] } } else { w.put_small(block, v, from, p) }
+        }
+        if large { w.put_large(q, all, p) }
+    }
+    if coded >> 4 == 0 { return }
+    for c in 0..2u64 {
+        let v: [i32; 4] = [0; 4]
+        w.codes.read(mut r, mut v, 4, -1)?
+        w.put_chroma_dc(c, v, p)
+    }
+    if coded >> 4 & 2 == 0 { return }
+    for c in 0..2u64 {
+        for i in 0..4u64 {
+            let v: [i32; 16] = [0; 16]
+            w.mbs[m].chroma_counts[c * 4 + i] = w.codes.read(mut r, mut v[1..16], 15, w.near_chroma_count(c, i))?
+            w.put_chroma(c, i, v, p)
+        }
+    }
+}

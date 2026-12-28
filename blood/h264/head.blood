@@ -1,0 +1,274 @@
+/// The head of a slice, and the order of the pictures (ITU-T H.264, 7.3.3 and 8.2.1).
+///
+/// Ported from `crates/h264/src/slice.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Predicted from one earlier picture (P), from up to two (B) or from the same picture (I). SP and SI aren't decoded.
+@derive(Copy, Eq)
+enum Kind { P, B, I, Sp, Si }
+
+fn Kind.inside(k: Kind) -> bool { k is .I | .Si }
+
+/// A change of the order in which pictures are predicted from, or of which ones are kept.
+@derive(Copy)
+struct Change {
+    op: u32
+    /// A number of a picture, by its distance less one, or by its place among those kept for long.
+    by: u32 = 0
+    long: u32 = 0
+}
+
+/// What to multiply a prediction with, and to add: for the brightness and each colour.
+@derive(Copy)
+struct Weight { by: [i32; 3], add: [i32; 3] = [0; 3] }
+
+struct Head {
+    /// Others are predicted from it.
+    ref: bool
+    /// Nothing before it is needed any more.
+    idr: bool
+    /// The macroblock it starts with.
+    first: u32
+    kind: Kind
+    pps: u64
+    frame: u32
+    field: bool = false
+    bottom_field: bool = false
+    idr_id: u32 = 0
+    order: u32 = 0
+    order_bottom: i32 = 0
+    order_steps: [i32; 2] = [0; 2]
+    redundant: u32 = 0
+    spatial: bool = false
+    /// How many pictures of each list count.
+    refs: [u32; 2] = [0; 2]
+    changes: [Vec<Change>; 2] = [[], []]
+    /// By how many bits weights are shifted, for the brightness and the colours.
+    shifts: [u32; 2] = [0; 2]
+    weights: [Vec<Weight>; 2] = [[], []]
+    drop_others: bool = false
+    long: bool = false
+    /// Which pictures to keep is told by `marks`, and not by their age.
+    marked: bool = false
+    marks: Vec<Change> = []
+    start: u32 = 0
+    qp: i32 = 0
+    /// 0: edges are smoothed, 1: not, 2: not those of the slice.
+    filter: u32 = 0
+    alpha: i32 = 0
+    beta: i32 = 0
+    /// Where the macroblocks start, in bits.
+    bits: u64 = 0
+}
+
+/// Whether all pictures before are forgotten.
+fn Head.resets(h: Head) -> bool { h.marks.any { m => m.op == 5 } }
+
+/// Reads the head of a slice up to the number of its settings, which the rest depends on.
+fn read_pps_id(mut r: container.BitReader) -> (u32, u32, u64) fails { Error, container.BitError } {
+    let first = r.read_ue()?
+    let kind = r.read_ue()?
+    if kind > 9 { fail invalid("slice_type out of range") }
+    let pps = r.read_ue()?
+    if pps >= 256 { fail invalid("pic_parameter_set_id out of range") }
+    (first, kind, pps.to_u64())
+}
+
+fn Head.read(mut r: container.BitReader, begin: (u32, u32, u64), ref: bool, idr: bool, p: Pps, s: Sps) -> Head fails { Error, container.BitError } {
+    let kind: Kind = match begin.1 % 5 { 0 => .P, 1 => .B, 2 => .I, 3 => .Sp, _ => .Si }
+    if s.apart { r.read_bits(2)? }
+    let h = Head { ref, idr, first: begin.0, kind, pps: begin.2, frame: r.read_bits(s.frame_bits)? }
+    if !s.whole {
+        h.field = r.read_bit()?
+        if h.field { h.bottom_field = r.read_bit()? }
+    }
+    if idr { h.idr_id = r.read_ue()? }
+    if s.order == 0 {
+        h.order = r.read_bits(s.order_bits)?
+        if p.bottom && !h.field { h.order_bottom = r.read_se()? }
+    }
+    if s.order == 1 && !s.order_fixed {
+        h.order_steps[0] = r.read_se()?
+        if p.bottom && !h.field { h.order_steps[1] = r.read_se()? }
+    }
+    if p.redundant { h.redundant = r.read_ue()? }
+    let (inside, two) = (kind.inside(), kind == .B)
+    if two { h.spatial = r.read_bit()? }
+    if !inside {
+        h.refs = p.refs
+        if r.read_bit()? {
+            h.refs[0] = r.read_ue()?.wrapping_add(1)
+            if two { h.refs[1] = r.read_ue()?.wrapping_add(1) }
+        }
+        let most: u32 = if h.field { 32 } else { 16 }
+        if h.refs[0] > most || h.refs[1] > most { fail invalid("num_ref_idx_active out of range") }
+    }
+    for l in 0..2u64 {
+        if (if l == 0 { inside } else { !two }) || !r.read_bit()? { continue }
+        let list: Vec<Change> = []
+        while true {
+            let op = r.read_ue()?
+            if op > 5 { fail invalid("modification_of_pic_nums_idc out of range") }
+            if op == 3 { break }
+            list.push(Change { op, by: r.read_ue()? })
+            if list.len() > 66 { fail invalid("too many ref_pic_list_modification entries") }
+        }
+        h.changes[l] = move list
+    }
+    if (p.weighted && kind is .P | .Sp) || (p.weighted_b == 1 && two) { h.read_weights(mut r, two, s.chroma_kind() > 0)? }
+    if ref {
+        if idr {
+            h.drop_others = r.read_bit()?
+            h.long = r.read_bit()?
+        } else {
+            h.marked = r.read_bit()?
+            if h.marked { h.marks = read_marks(mut r)? }
+        }
+    }
+    if p.cabac && !inside {
+        h.start = r.read_ue()?
+        if h.start > 2 { fail invalid("cabac_init_idc out of range") }
+    }
+    h.qp = p.qp.wrapping_add(r.read_se()?)
+    if h.qp < 0 || h.qp > 51 { fail invalid("slice QP ${h.qp} out of range") }
+    if kind == .Sp { r.read_bit()? }
+    if kind is .Sp | .Si { r.read_se()? }
+    if p.filter_control {
+        h.filter = r.read_ue()?
+        if h.filter > 2 { fail invalid("disable_deblocking_filter_idc out of range") }
+        if h.filter != 1 {
+            let (a, b) = (r.read_se()?, r.read_se()?)
+            if a < -6 || a > 6 || b < -6 || b > 6 { fail invalid("deblocking offsets out of range") }
+            h.alpha = a * 2
+            h.beta = b * 2
+        }
+    }
+    if p.groups > 1 && p.group_kind is 3 | 4 | 5 { r.read_bits(32 - (s.mbs_wide * s.mbs_high).leading_zeros())? }
+    h.bits = r.position()
+    h
+}
+
+fn read_weight(mut r: container.BitReader, what: str) -> (i32, i32) fails { Error, container.BitError } {
+    let (by, add) = (r.read_se()?, r.read_se()?)
+    if by < -128 || by > 127 || add < -128 || add > 127 { fail invalid("$what weight out of range") }
+    (by, add)
+}
+
+fn Head.read_weights(mut h: Head, mut r: container.BitReader, two: bool, coloured: bool) fails { Error, container.BitError } {
+    let luma = r.read_ue()?
+    if luma > 7 { fail invalid("luma_log2_weight_denom out of range") }
+    let chroma = if coloured { r.read_ue()? } else { 0 }
+    if chroma > 7 { fail invalid("chroma_log2_weight_denom out of range") }
+    h.shifts = [luma, chroma]
+    for l in 0..(if two { 2u64 } else { 1u64 }) {
+        for _ in 0..h.refs[l] {
+            let w = Weight { by: [(1u32 << luma).to_i32(), (1u32 << chroma).to_i32(), (1u32 << chroma).to_i32()] }
+            if r.read_bit()? {
+                let (by, add) = read_weight(mut r, "luma")?
+                w.by[0] = by
+                w.add[0] = add
+            }
+            if coloured && r.read_bit()? {
+                for c in 1..3u64 {
+                    let (by, add) = read_weight(mut r, "chroma")?
+                    w.by[c] = by
+                    w.add[c] = add
+                }
+            }
+            h.weights[l].push(w)
+        }
+    }
+}
+
+fn read_marks(mut r: container.BitReader) -> Vec<Change> fails { Error, container.BitError } {
+    let marks: Vec<Change> = []
+    while true {
+        let op = r.read_ue()?
+        if op > 6 { fail invalid("memory_management_control_operation out of range") }
+        if op == 0 { break }
+        let m = Change { op }
+        if op is 1 | 3 { m.by = r.read_ue()? }
+        if op is 2 | 3 | 4 | 6 { m.long = r.read_ue()? }
+        marks.push(m)
+        if marks.len() > 66 { fail invalid("too many MMCOs") }
+    }
+    marks
+}
+
+/// Whether a slice belongs to another picture than the one before (7.4.1.2.4).
+fn Head.starts_picture(h: Head, before: Head, s: Sps) -> bool {
+    if h.frame != before.frame || h.pps != before.pps || h.field != before.field || h.bottom_field != before.bottom_field { return true }
+    if h.ref != before.ref || h.idr != before.idr || (h.idr && h.idr_id != before.idr_id) { return true }
+    if s.order == 0 { return h.order != before.order || h.order_bottom != before.order_bottom }
+    s.order == 1 && (h.order_steps[0] != before.order_steps[0] || h.order_steps[1] != before.order_steps[1])
+}
+
+// ---------------------------------------------------------------- order
+
+/// When a picture is shown: `top` and `bottom` for its two halves.
+@derive(Copy)
+struct Order {
+    top: i32
+    bottom: i32
+    /// For the next picture: the high part, or how much to add to the number of a picture.
+    high: i32 = 0
+    offset: i32 = 0
+}
+
+fn Order.whole(o: Order) -> i32 { std.num.min<i32>(o.top, o.bottom) }
+
+/// What the order depends on from the pictures before. Damaged numbers wrap.
+@derive(Copy)
+struct Clock {
+    high: i32 = 0
+    low: i32 = 0
+    offset: i32 = 0
+    frame: u32 = 0
+}
+
+fn Clock.next(c: Clock, idr: bool, frame: u32, s: Sps) -> i32 { if idr { 0 } else if c.frame > frame { c.offset.wrapping_add(s.frames().to_i32()) } else { c.offset } }
+
+@overflow(wrap)
+fn Clock.order(c: Clock, h: Head, s: Sps) -> Order {
+    if s.order == 0 {
+        let (high, low) = if h.idr { (0i32, 0i32) } else { (c.high, c.low) }
+        let most = (1u32 << s.order_bits).to_i32()
+        let now = h.order.to_i32()
+        if now < low && low - now >= most / 2 { high = high + most } else if now > low && now - low > most / 2 { high = high - most }
+        return Order { top: high + now, bottom: high + now + h.order_bottom, high }
+    }
+    let offset = c.next(h.idr, h.frame, s)
+    let n = offset + h.frame.to_i32()
+    if s.order == 2 {
+        let at = if h.idr { 0 } else if h.ref { 2 * n } else { 2 * n - 1 }
+        return Order { top: at, bottom: at, offset }
+    }
+    let steps = s.order_steps.len().to_i32()
+    if steps == 0 { n = 0 }
+    if !h.ref && n > 0 { n = n - 1 }
+    let at: i32 = 0
+    if n > 0 {
+        for i in 0..s.order_steps.len() { at = at + s.order_steps[i] }
+        at = at * ((n - 1) / steps)
+        for i in 0..((n - 1) % steps).to_u64() + 1 { at = at + s.order_steps[i] }
+    }
+    if !h.ref { at = at + s.order_other }
+    let top = at + h.order_steps[0]
+    Order { top, bottom: top + s.order_bottom + h.order_steps[1], offset }
+}
+
+fn Clock.update(mut c: Clock, h: Head, o: Order) {
+    let resets = h.resets()
+    if h.ref {
+        c.high = if resets { 0 } else { o.high }
+        c.low = if resets { o.top.wrapping_sub(o.whole()) } else { h.order.to_i32() }
+    }
+    c.offset = if resets { 0 } else { o.offset }
+    c.frame = if resets { 0 } else { h.frame }
+}
+
+/// Counts a picture that didn't come (8.2.5.2). This only changes something after other settings with larger numbers.
+fn Clock.skip(mut c: Clock, frame: u32, s: Sps) {
+    c.offset = c.next(false, frame, s)
+    c.frame = frame
+}

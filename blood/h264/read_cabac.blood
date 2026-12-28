@@ -1,0 +1,391 @@
+/// Reads the macroblocks of a slice that is stored with CABAC (ITU-T H.264, 7.3.4, 7.3.5 and 9.3.3.1).
+///
+/// Ported from `crates/h264/src/cabac_mb.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Reads all macroblocks of a slice, and gives away each row that is done.
+fn Work.read_cabac(mut w: Work, mut n: Near, s: Slice, p: Plan, mut room: Room, slots: [Slot]) fails { Error } {
+    let inside = s.head.kind.inside()
+    let c = Cabac.new(s.data, (s.head.bits + 7) / 8, s.head.qp, if inside { 3 } else { s.head.start })?
+    let (at, all) = (s.head.first.to_u64(), w.wide * w.high)
+    while true {
+        if at >= all { fail invalid("macroblock address $at out of range") }
+        w.go(at, p)
+        let state: u64 = if s.head.kind == .B { 24 } else { 11 }
+        if !inside && c.bit(state + w.count_near { m => !m.type.skips() }) { w.skip(mut n, s, p, mut room) } else { w.read_cabac_mb(mut c, mut n, s, p, mut room)? }
+        w.finish(at, slots)
+        if c.is_over() { fail invalid("CABAC read past end of slice data") }
+        if c.ends() { return }
+        at += 1
+    }
+}
+
+/// How many of the macroblocks left and above are so.
+fn Work.count_near(w: Work, is: |Mb| -> bool) -> u64 {
+    let count: u64 = 0
+    if w.near[0] is .Some(m) && (is(w.mbs[m])) { count += 1 }
+    if w.near[1] is .Some(m) && (is(w.mbs[m])) { count += 1 }
+    count
+}
+
+/// The type of a macroblock without other pictures. `at` is its first state, which is 3 in slices that have no others.
+fn Work.read_inside(w: Work, mut c: Cabac, at: u64) -> u32 {
+    let alone = at == 3
+    if !c.bit(at + (if alone { w.count_near { m => !(m.type is .I4 | .I8) } } else { 0 })) { return 0 }
+    if c.ends() { return 25 }
+    let next = if alone { at + 3 } else { at + 1 }
+    let luma = c.one(next)
+    let chroma = c.one(next + 1)
+    if chroma != 0 { chroma += c.one(if alone { next + 2 } else { next + 1 }) }
+    let way = c.one(if alone { next + 3 } else { next + 2 }) * 2
+    way += c.one(if alone { next + 4 } else { next + 2 })
+    1 + way + 4 * chroma + 12 * luma
+}
+
+fn Work.read_shape(w: Work, mut c: Cabac, s: Slice) -> Shape {
+    let unset = Shape { type: .Unset }
+    if s.head.kind.inside() { return shape_inside(w.read_inside(mut c, 3)) ?? unset }
+    if s.head.kind != .B {
+        if c.bit(14) { return shape_inside(w.read_inside(mut c, 17)) ?? unset }
+        if !c.bit(15) { return shape_p(if c.bit(16) { 3 } else { 0 }) }
+        return shape_p(if c.bit(17) { 1 } else { 2 })
+    }
+    if !c.bit(27 + w.count_near { m => !(m.type is .BSkip | .Direct) }) { return shape_b(0) }
+    if !c.bit(30) { return shape_b(1 + c.one(32)) }
+    let v = c.one(31)
+    for _ in 0..3 { v = v << 1 | c.one(32) }
+    match v {
+        13 => shape_inside(w.read_inside(mut c, 32)) ?? unset
+        14 => shape_b(11)
+        15 => shape_b(22)
+        _ => shape_b(if v < 8 { 3 + v } else { 12 + ((v & 7) << 1 | c.one(32)) })
+    }
+}
+
+fn read_quarter(mut c: Cabac, two: bool) -> Quarter {
+    if !two { return quarter_p(if c.bit(21) { 0 } else if !c.bit(22) { 1 } else if c.bit(23) { 2 } else { 3 }) }
+    if !c.bit(36) { return quarter_b(0) }
+    if !c.bit(37) { return quarter_b(1 + c.one(39)) }
+    let from: u32 = 3
+    if c.bit(38) {
+        if c.bit(39) { return quarter_b(11 + c.one(39)) }
+        from = 7
+    }
+    let v = c.one(39) << 1
+    v = v | c.one(39)
+    quarter_b(from + v)
+}
+
+/// The macroblock and the block left of (`x`, `y`), or above it.
+@inline
+fn Work.beside_block(w: Work, x: u64, y: u64, above: bool) -> (Option<u64>, u64) {
+    if above { if y > 0 { (.Some(w.at), y * 4 + x - 4) } else { (w.near[1], 12 + x) } } else if x > 0 { (.Some(w.at), y * 4 + x - 1) } else { (w.near[0], y * 4 + 3) }
+}
+
+/// Which picture of a list a part is from.
+fn Work.read_ref(w: Work, mut c: Cabac, list: u64, x: u64, y: u64) -> i8 {
+    let state: u64 = 54
+    for above in [false, true] {
+        let (mb, block) = w.beside_block(x, y, above)
+        let .Some(m) = mb else { continue }
+        let quarter = block / 8 * 2 + block % 4 / 2
+        let t = w.mbs[m].type
+        if t.inside() || t.skips() || w.mbs[m].direct >> quarter.to_u8() & 1 == 1 || w.mbs[m].refs[list * 4 + quarter] < 1 { continue }
+        state += if above { 2 } else { 1 }
+    }
+    if !c.bit(state) { return 0 }
+    if !c.bit(58) { return 1 }
+    let v: i8 = 2
+    while v < 33 && c.bit(59) { v += 1 }
+    v
+}
+
+/// How far a move is from the expected one, across (`axis` 0) or down.
+@overflow(wrap)
+fn Work.read_far(w: Work, mut c: Cabac, list: u64, axis: u64, x: u64, y: u64) -> i32 {
+    let near: u32 = 0
+    for above in [false, true] {
+        let (mb, block) = w.beside_block(x, y, above)
+        if mb is .Some(m) { near = near + w.mbs[m].stored[list * 32 + block * 2 + axis].to_u32() }
+    }
+    let first: u64 = if axis == 0 { 40 } else { 47 }
+    if !c.bit(first + (if near > 32 { 2 } else if near > 2 { 1 } else { 0 })) { return 0 }
+    let v: u64 = 1
+    while v < 9 && c.bit(first + std.num.min<u64>(v + 2, 6)) { v = v + 1 }
+    let far = v.to_i32()
+    if v == 9 { far = far + c.far(3) }
+    if c.at.even(c.data) { -far } else { far }
+}
+
+/// Which picture and which moves each part has.
+priv fn Work.read_cabac_moves(mut w: Work, mut c: Cabac, s: Slice) {
+    let (shape, m) = (w.shape, w.at)
+    if shape.cut == .Four {
+        for q in 0..4u64 {
+            w.quarters[q] = read_quarter(mut c, s.head.kind == .B)
+            if w.quarters[q].direct { w.mbs[m].direct = w.mbs[m].direct | (1u8 << q.to_u8()) }
+        }
+    }
+    for l in 0..2u64 {
+        for i in 0..shape.cut.parts() {
+            if !w.has(i, l) { continue }
+            let (x, y, wide, high) = shape.cut.part(i, 4)
+            let ref = if s.head.refs[l] > 1 && !shape.first { w.read_ref(mut c, l, x, y) } else { 0 }
+            w.given_refs[l * 4 + i] = ref
+            for by in y / 2..(y + high) / 2 { for bx in x / 2..(x + wide) / 2 { w.mbs[m].refs[l * 4 + by * 2 + bx] = ref } }
+        }
+    }
+    for l in 0..2u64 {
+        for i in 0..shape.cut.parts() {
+            if !w.has(i, l) { continue }
+            let part = shape.cut.part(i, 4)
+            let small = shape.cut == .Four
+            for k in 0..(if small { w.quarters[i].cut.parts() } else { 1 }) {
+                let (x, y, wide, high) = if small { w.quarters[i].cut.part(k, 2) } else { (0u64, 0u64, part.2, part.3) }
+                let (x, y) = (part.0 + x, part.1 + y)
+                let across = w.read_far(mut c, l, 0, x, y)
+                let down = w.read_far(mut c, l, 1, x, y)
+                w.given_moves[l * 16 + i * 4 + k] = Move { x: across.to_i16(), y: down.to_i16() }
+                let (a, b) = (size_of(across), size_of(down))
+                for by in y..y + high {
+                    for bx in x..x + wide {
+                        w.mbs[m].stored[l * 32 + (by * 4 + bx) * 2] = a
+                        w.mbs[m].stored[l * 32 + (by * 4 + bx) * 2 + 1] = b
+                    }
+                }
+            }
+        }
+    }
+}
+
+@inline
+fn size_of(v: i32) -> u8 { std.num.min<u32>(v.unsigned_abs(), 127).to_u8() }
+
+/// Which quarters have numbers, and which numbers the colours have.
+fn Work.read_coded(w: Work, mut c: Cabac) -> u8 {
+    let coded: u8 = 0
+    for q in 0..4u64 {
+        let state: u64 = 73
+        let left = if q % 2 == 1 { coded >> (q - 1).to_u8() & 1 == 0 } else { w.near_empty(0, q + 1) }
+        let above = if q > 1 { coded >> (q - 2).to_u8() & 1 == 0 } else { w.near_empty(1, q + 2) }
+        if left { state += 1 }
+        if above { state += 2 }
+        if c.bit(state) { coded = coded | (1u8 << q.to_u8()) }
+    }
+    if !c.bit(77 + w.near_chroma(1)) { return coded }
+    coded | (if c.bit(81 + w.near_chroma(2)) { 0x20 } else { 0x10 })
+}
+
+/// Whether quarter `q` of a neighbour has no numbers.
+fn Work.near_empty(w: Work, i: u64, q: u64) -> bool {
+    let .Some(m) = w.near[i] else { return false }
+    let t = w.mbs[m].type
+    t.skips() || w.mbs[m].coded >> q.to_u8() & 1 == 0
+}
+
+/// 1 if the colours left have at least the numbers of `kind`, and 2 more if those above have.
+fn Work.near_chroma(w: Work, kind: u8) -> u64 {
+    let state: u64 = 0
+    for i in 0..2u64 {
+        let .Some(m) = w.near[i] else { continue }
+        if !w.mbs[m].type.skips() && w.mbs[m].coded >> 4 >= kind { state += i + 1 }
+    }
+    state
+}
+
+/// Where the states of each kind of block start: whether it has numbers, where, and how large. The kinds are the lowest
+/// frequencies on their own, the others, a whole block, those of a colour on their own, and the others.
+const HAS: [u64; 5] = [85, 89, 93, 97, 101]
+const WHERE: [u64; 5] = [0, 15, 29, 44, 47]
+const SIZE: [u64; 5] = [227, 237, 247, 257, 266]
+
+/// Reads up to `most` numbers of a block that has some into `out`, in the order of the scan, and gives how many aren't zero.
+/// `kind` is 5 for a block of 8x8.
+@overflow(wrap)
+fn read_block(mut c: Cabac, mut out: [i32], kind: u64, most: u64) -> u8 {
+    let places: [u8; 64] = [0; 64]
+    let (a, count, last) = (c.at, 0u64, false)
+    if kind == 5 {
+        for i in 0..63u64 {
+            if !a.bit(mut c.states, c.data, 402 + MAP_8X8[i].to_u64()) { continue }
+            places[count & 63] = i.to_u8()
+            count = count + 1
+            last = a.bit(mut c.states, c.data, 417 + LAST_8X8[i].to_u64())
+            if last { break }
+        }
+    } else {
+        let from = WHERE[kind]
+        for i in 0..most - 1 {
+            let k = if kind == 3 { std.num.min<u64>(i, 2) } else { i }
+            if !a.bit(mut c.states, c.data, 105 + from + k) { continue }
+            places[count & 63] = i.to_u8()
+            count = count + 1
+            last = a.bit(mut c.states, c.data, 166 + from + k)
+            if last { break }
+        }
+    }
+    if !last {
+        places[count & 63] = (most - 1).to_u8()
+        count = count + 1
+    }
+    let size = if kind == 5 { 426 } else { SIZE[kind] }
+    let (ones, more) = (0u64, 0u64)
+    let k = count
+    while k > 0 {
+        k = k - 1
+        let v: i32 = 1
+        if a.bit(mut c.states, c.data, size + (if more > 0 { 0 } else { std.num.min<u64>(1 + ones, 4) })) {
+            let state = size + 5 + std.num.min<u64>(more, 4)
+            v = 2
+            while v < 15 && a.bit(mut c.states, c.data, state) { v = v + 1 }
+            if v == 15 {
+                c.at = a
+                v = v + c.far(0)
+                a = c.at
+            }
+            more = more + 1
+        } else { ones = ones + 1 }
+        out[places[k & 63].to_u64()] = if a.even(c.data) { -v } else { v }
+    }
+    c.at = a
+    count.to_u8()
+}
+
+/// Whether the block left or above has numbers, for blocks of the brightness. Without a neighbour, `alone` counts.
+@inline
+fn Work.near_has(w: Work, block: u64, above: bool, alone: bool) -> bool {
+    let (mb, i) = w.beside_block(block % 4, block / 4, above)
+    let .Some(m) = mb else { return alone }
+    w.mbs[m].counts[i] != 0
+}
+
+@inline
+fn Work.near_chroma_has(w: Work, c: u64, block: u64, above: bool, alone: bool) -> bool {
+    let i = c * 4 + block
+    if above { if block > 1 { return w.mbs[w.at].chroma_counts[i - 2] != 0 } } else if block % 2 == 1 { return w.mbs[w.at].chroma_counts[i - 1] != 0 }
+    let .Some(m) = w.near[if above { 1u64 } else { 0u64 }] else { return alone }
+    w.mbs[m].chroma_counts[if above { i + 2 } else { i + 1 }] != 0
+}
+
+/// The same for the lowest frequencies on their own: `which` 0 for the brightness, 1 and 2 for the colours.
+fn Work.near_dc(w: Work, which: u8, alone: bool) -> u64 {
+    let state: u64 = 0
+    for i in 0..2u64 { if (if w.near[i] is .Some(m) { w.mbs[m].dc >> which & 1 == 1 } else { alone }) { state += i + 1 } }
+    state
+}
+
+@inline
+fn pair(left: bool, above: bool) -> u64 { (if left { 1u64 } else { 0u64 }) + (if above { 2u64 } else { 0u64 }) }
+
+priv fn Work.read_cabac_numbers(mut w: Work, mut c: Cabac, coded: u8, p: Plan) {
+    let (alone, large, m, inside) = (w.shape.type == .I16, w.mbs[w.at].large, w.at, w.shape.type.inside())
+    if alone && c.bit(HAS[0] + w.near_dc(0, true)) {
+        let v: [i32; 16] = [0; 16]
+        read_block(mut c, mut v, 0, 16)
+        w.mbs[m].dc = 1
+        w.put_dc(v, p)
+    }
+    for q in 0..4u64 {
+        if coded >> q.to_u8() & 1 == 0 { continue }
+        let first = q / 2 * 8 + q % 2 * 2
+        if large {
+            let v: [i32; 64] = [0; 64]
+            read_block(mut c, mut v, 5, 64)
+            for i in 0..4u64 { w.mbs[m].counts[first + i / 2 * 4 + i % 2] = 1 }
+            w.put_large(q, v, p)
+            continue
+        }
+        for i in 0..4u64 {
+            let block = first + i / 2 * 4 + i % 2
+            let kind: u64 = if alone { 1 } else { 2 }
+            if !c.bit(HAS[kind] + pair(w.near_has(block, false, inside), w.near_has(block, true, inside))) { continue }
+            let v: [i32; 16] = [0; 16]
+            let from: u64 = if alone { 1 } else { 0 }
+            w.mbs[m].counts[block] = read_block(mut c, mut v[from..16], kind, 16 - from)
+            w.put_small(block, v, from, p)
+        }
+    }
+    if coded >> 4 == 0 { return }
+    for i in 0..2u64 {
+        if !c.bit(HAS[3] + w.near_dc(i.to_u8() + 1, inside)) { continue }
+        let v: [i32; 4] = [0; 4]
+        read_block(mut c, mut v, 3, 4)
+        w.mbs[m].dc = w.mbs[m].dc | (2u8 << i.to_u8())
+        w.put_chroma_dc(i, v, p)
+    }
+    if coded >> 4 != 2 { return }
+    for i in 0..2u64 {
+        for block in 0..4u64 {
+            if !c.bit(HAS[4] + pair(w.near_chroma_has(i, block, false, inside), w.near_chroma_has(i, block, true, inside))) { continue }
+            let v: [i32; 16] = [0; 16]
+            w.mbs[m].chroma_counts[i * 4 + block] = read_block(mut c, mut v[1..16], 4, 15)
+            w.put_chroma(i, block, v, p)
+        }
+    }
+}
+
+fn Work.read_large(w: Work, mut c: Cabac) -> bool { c.bit(399 + w.count_near { m => m.large }) }
+
+/// How much the step changes.
+fn Work.read_qp(w: Work, mut c: Cabac) -> i32 fails { Error } {
+    if !c.bit(if w.changed { 61 } else { 60 }) { return 0 }
+    let (k, state) = (1i32, 62u64)
+    while c.bit(state) {
+        k += 1
+        state = 63
+        if k > 128 { fail invalid("mb_qp_delta too large") }
+    }
+    if k % 2 == 1 { (k + 1) / 2 } else { -(k / 2) }
+}
+
+fn Work.read_chroma_way(w: Work, mut c: Cabac) -> u8 {
+    if !c.bit(64 + w.count_near { m => m.type.inside() && m.type != .Pcm && m.chroma_way != 0 }) { return 0 }
+    if !c.bit(67) { return 1 }
+    if c.bit(67) { 3 } else { 2 }
+}
+
+priv fn Work.read_cabac_mb(mut w: Work, mut c: Cabac, mut n: Near, s: Slice, p: Plan, mut room: Room) fails { Error } {
+    w.shape_as(w.read_shape(mut c, s))
+    let m = w.at
+    if w.shape.type == .Pcm {
+        let at = c.byte()
+        if s.data.len() < at + 384 { fail invalid("truncated I_PCM macroblock") }
+        c.at.next = at + 384
+        c.begin()?
+        w.put_pcm(s.data[at..at + 384], s)
+        w.changed = false
+        return
+    }
+    if w.shape.type == .I4 && s.pps.large && w.read_large(mut c) {
+        w.shape.type = .I8
+        w.mbs[m].large = true
+    }
+    let type = w.shape.type
+    w.mbs[m].type = type
+    if type is .I4 | .I8 {
+        for i in 0..(if type == .I8 { 4u64 } else { 16u64 }) {
+            w.given_ways[i] = -1
+            if c.bit(68) { continue }
+            let way = c.one(69)
+            way = way | c.one(69) << 1
+            w.given_ways[i] = (way | c.one(69) << 2).to_i8()
+        }
+        w.find_ways(s, type == .I8)
+    }
+    if type.inside() { w.mbs[m].chroma_way = w.read_chroma_way(mut c) } else if type == .Direct { w.mbs[m].direct = 15 } else { w.read_cabac_moves(mut c, s) }
+    let coded = if type == .I16 { w.shape.coded } else { w.read_coded(mut c) }
+    w.mbs[m].coded = coded
+    if !type.inside() {
+        if coded & 15 != 0 && s.pps.large && w.can_be_large(s) { w.mbs[m].large = w.read_large(mut c) }
+        w.move_parts(mut n, s, p)?
+    }
+    let by = if coded != 0 || type == .I16 { w.read_qp(mut c)? } else { 0 }
+    w.change_qp(by)?
+    w.changed = by != 0
+    w.keep_qp(s)
+    w.read_cabac_numbers(mut c, coded, p)
+    if type.inside() { w.build_inside(s) } else {
+        w.predict_all(mut n, s, p, mut room)
+        w.build_outside()
+    }
+}

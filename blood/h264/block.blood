@@ -1,0 +1,718 @@
+/// One macroblock of 16x16 samples: where it comes from, and its samples (ITU-T H.264, 8.3 to 8.5).
+///
+/// Ported from `crates/h264/src/{slicedec,mbtypes,picture}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// How a macroblock is stored: predicted from the same picture (`I4` to `I16`) or as it is (`Pcm`), or from others, where
+/// `PSkip` and `BSkip` have nothing but that, and `Direct` has no moves. `Unset` is one that couldn't be read.
+@derive(Copy, Eq)
+enum Type { Unset, I4, I8, I16, Pcm, PSkip, BSkip, Direct, Inter }
+
+fn Type.inside(t: Type) -> bool { t is .I4 | .I8 | .I16 | .Pcm }
+
+fn Type.skips(t: Type) -> bool { t is .PSkip | .BSkip }
+
+/// How a macroblock, or a quarter of it, is cut: one part, two above each other, two side by side, or four.
+@derive(Copy, Eq)
+enum Cut { One, Rows, Columns, Four }
+
+fn Cut.parts(c: Cut) -> u64 { match c { .One => 1, .Four => 4, _ => 2 } }
+
+/// Where part `i` is and how large, if the whole has `size` blocks of 4x4 a side: x, y, width, height.
+fn Cut.part(c: Cut, i: u64, size: u64) -> (u64, u64, u64, u64) {
+    let half = size / 2
+    match c { .One => (0, 0, size, size), .Rows => (0, i * half, size, half), .Columns => (i * half, 0, half, size), .Four => (i % 2 * half, i / 2 * half, half, half) }
+}
+
+/// What the type of a macroblock says.
+@derive(Copy)
+struct Shape {
+    type: Type
+    /// For `I16`: how it is predicted, and which parts have numbers.
+    way: u8 = 0
+    coded: u8 = 0
+    cut: Cut = .One
+    /// Which lists each part is predicted from: 1 the first, 2 the second, 3 both.
+    lists: [u8; 2] = [0; 2]
+    /// All parts are from the first picture of the list.
+    first: bool = false
+}
+
+/// What the type of a quarter of a macroblock says.
+@derive(Copy)
+struct Quarter { cut: Cut = .One, lists: u8 = 0, direct: bool = false }
+
+fn shape_inside(t: u32) -> Option<Shape> {
+    if t == 0 { return .Some(Shape { type: .I4 }) }
+    if t == 25 { return .Some(Shape { type: .Pcm }) }
+    if t > 25 { return .None }
+    .Some(Shape { type: .I16, way: ((t - 1) % 4).to_u8(), coded: ((if t >= 13 { 15u32 } else { 0u32 }) | ((t - 1) / 4 % 3) << 4).to_u8() })
+}
+
+/// 0 to 4. What is above is as in a slice without other pictures.
+fn shape_p(t: u32) -> Shape { Shape { type: .Inter, cut: match t { 0 => .One, 1 => .Rows, 2 => .Columns, _ => .Four }, lists: [1, 1], first: t == 4 } }
+
+const PAIRS: [[u8; 2]; 9] = [[1, 1], [2, 2], [1, 2], [2, 1], [1, 3], [2, 3], [3, 1], [3, 2], [3, 3]]
+
+/// 0 to 22.
+fn shape_b(t: u32) -> Shape {
+    if t == 0 { return Shape { type: .Direct } }
+    if t < 4 { return Shape { type: .Inter, lists: [t.to_u8(), t.to_u8()] } }
+    if t >= 22 { return Shape { type: .Inter, cut: .Four } }
+    Shape { type: .Inter, cut: if t % 2 == 0 { .Rows } else { .Columns }, lists: PAIRS[((t - 4) / 2).to_u64()] }
+}
+
+/// 0 to 3.
+fn quarter_p(t: u32) -> Quarter { Quarter { cut: match t { 0 => .One, 1 => .Rows, 2 => .Columns, _ => .Four }, lists: 1 } }
+
+/// 0 to 12.
+fn quarter_b(t: u32) -> Quarter {
+    match t {
+        0 => Quarter { lists: 3, direct: true }
+        1 | 2 | 3 => Quarter { lists: t.to_u8() }
+        4 => Quarter { cut: .Rows, lists: 1 }
+        5 => Quarter { cut: .Columns, lists: 1 }
+        6 => Quarter { cut: .Rows, lists: 2 }
+        7 => Quarter { cut: .Columns, lists: 2 }
+        8 => Quarter { cut: .Rows, lists: 3 }
+        9 => Quarter { cut: .Columns, lists: 3 }
+        _ => Quarter { cut: .Four, lists: (t - 9).to_u8() }
+    }
+}
+
+/// What is kept of a macroblock until its picture is done. Blocks of 4x4 are counted line by line.
+@derive(Copy)
+struct Mb {
+    /// Its slice, or `NOBODY`.
+    slice: u32 = NOBODY
+    type: Type = .Unset
+    /// Its frequencies are of blocks of 8x8.
+    large: bool = false
+    /// Which quarters have numbers, and `<< 4` 1 for the lowest frequencies of the colours or 2 for all of them.
+    coded: u8 = 0
+    qp: u8 = 0
+    chroma_qp: [u8; 2] = [0; 2]
+    chroma_way: u8 = 0
+    /// How each block is predicted.
+    ways: [u8; 16] = [2; 16]
+    /// How many numbers each block has, and those of the colours: 4, then 4.
+    counts: [u8; 16] = [0; 16]
+    chroma_counts: [u8; 8] = [0; 8]
+    /// Whether it has lowest frequencies on their own: 1 brightness, 2 and 4 colours.
+    dc: u8 = 0
+    /// Which blocks have numbers.
+    filled: u16 = 0
+    /// For each list the picture of each quarter, or -1, the move of each block, and how much of it was stored (x, y).
+    refs: [i8; 8] = [-1; 8]
+    moves: [Move; 32] = [Move {}; 32]
+    stored: [u8; 64] = [0; 64]
+    /// Which quarters say that they have no moves stored.
+    direct: u8 = 0
+}
+
+/// A slice as it waits to be decoded.
+struct Slice {
+    head: Head
+    pps: Pps
+    direct_8x8: bool
+    data: Vec<u8>
+    refs: [Vec<Ref>; 2]
+}
+
+/// What a slice needs again and again.
+struct Plan {
+    number: u32
+    /// How predictions of the brightness and the colours are put together: for each picture of the first list, or none,
+    /// and each of the second, or none. Empty if always in the same way.
+    blends: Vec<Option<Blend>> = []
+    /// For blocks without moves: how much of the move of the other picture counts (256 is all), and none if all of it.
+    nearer: Vec<Option<i32>> = []
+    /// What a number of a block counts, for each kind of block, step and place.
+    small: Vec<i32>
+    large: Vec<i32>
+}
+
+/// How far a picture is between two others (8.4.1.2.3), if that can be told.
+@overflow(wrap)
+fn between(order: i32, first: Ref, second: i32) -> Option<i32> {
+    let near = std.num.clamp<i32>(order - first.order, -128, 127)
+    let far = std.num.clamp<i32>(second - first.order, -128, 127)
+    if far == 0 || first.long { return .None }
+    .Some(std.num.clamp<i32>((near * ((16384 + (far / 2).abs()) / far) + 32) >> 6, -1024, 1023))
+}
+
+fn Plan.new(s: Slice, number: u32, order: i32) -> Plan {
+    let p = s.pps
+    let plan = Plan {
+        number
+        small: [p.scales.small[i / 96][0].to_i32() for i in 0..576u64]
+        large: [p.scales.large[i / 384][0].to_i32() for i in 0..768u64]
+    }
+    for step in 0..6u64 {
+        for i in 0..16u64 {
+            let at = SCAN_4X4[i].to_u64()
+            for l in 0..6u64 { plan.small[l * 96 + step * 16 + at] = p.scales.small[l][i].to_i32() * norm_4x4(step, at) }
+        }
+        for i in 0..64u64 {
+            let at = SCAN_8X8[i].to_u64()
+            for l in 0..2u64 { plan.large[l * 384 + step * 64 + at] = p.scales.large[l][i].to_i32() * norm_8x8(step, at) }
+        }
+    }
+    if s.head.kind == .B && !s.head.spatial && s.refs[1].len() > 0 { plan.nearer = [between(order, r, s.refs[1][0].order) for r in s.refs[0]] }
+    let given = s.head.weights[0].len() > 0
+    if !given && !(p.weighted_b == 2 && s.head.kind == .B) { return plan }
+    for a in 0..s.refs[0].len() + 1 {
+        for b in 0..s.refs[1].len() + 1 {
+            if !given {
+                let blend: Option<Blend> = .None
+                if a > 0 && b > 0 && !s.refs[1][b - 1].long && between(order, s.refs[0][a - 1], s.refs[1][b - 1].order) is .Some(by) {
+                    let by = by >> 2
+                    // Half of each is the same as no weights.
+                    if by >= -64 && by <= 128 && by != 32 { blend = .Some(Blend { by: (64 - by, by), add: (0, 0), shift: 5 }) }
+                }
+                for _ in 0..3 { plan.blends.push(blend) }
+                continue
+            }
+            for c in 0..3u64 {
+                let shift = s.head.shifts[if c == 0 { 0 } else { 1 }]
+                let none = (1u32 << shift).to_i32()
+                let (x, y) = (weight(s.head.weights[0], a, c, none), weight(s.head.weights[1], b, c, none))
+                plan.blends.push(.Some(Blend { by: (x.0, y.0), add: (x.1, y.1), shift: shift.to_i32() }))
+            }
+        }
+    }
+    plan
+}
+
+fn weight(all: Vec<Weight>, i: u64, c: u64, none: i32) -> (i32, i32) { if i == 0 { (0, 0) } else if i <= all.len() { (all[i - 1].by[c], all[i - 1].add[c]) } else { (none, 0) } }
+
+/// What is kept of a slice until its picture is done.
+struct Trace { filter: u32, alpha: i32, beta: i32, ids: [Vec<u32>; 2] }
+
+/// What one worker needs to decode a picture.
+struct Work {
+    /// In macroblocks.
+    wide: u64
+    high: u64
+    /// The samples, before and after the edges are smoothed. 32 more than needed, so that 16 can be read anywhere.
+    planes: Vec<Vec<u8>>
+    mbs: Vec<Mb>
+    slices: Vec<Trace> = []
+    /// How many macroblocks of each row are done, and how many rows are decoded, smoothed and given away.
+    done: Vec<u64>
+    decoded: u64 = 0
+    smoothed: u64 = 0
+    given: u64 = 0
+    codes: Codes
+    /// What went wrong, and in which picture.
+    errors: Vec<(u64, Error)> = []
+
+    // The current macroblock.
+    at: u64 = 0
+    x: u64 = 0
+    y: u64 = 0
+    /// Those left, above, above right and above left of it, if they are in the same slice.
+    near: [Option<u64>; 4] = [.None; 4]
+    /// Which of its blocks have their moves already.
+    moved: u16 = 0
+    qp: i32 = 0
+    /// The macroblock before had another step than the one before it.
+    changed: bool = false
+    shape: Shape = Shape { type: .Unset }
+    quarters: [Quarter; 4] = [Quarter {}; 4]
+    /// For each block how its way of being predicted was stored, or -1 for the expected one.
+    given_ways: [i8; 16] = [0; 16]
+    /// For each list the picture of each part, and what is added to its expected move: 4 for each part.
+    given_refs: [i8; 8] = [0; 8]
+    given_moves: [Move; 32] = [Move {}; 32]
+    /// Its frequencies, and those of the colours: 64, then 64. `filled` tells which blocks have any.
+    numbers: [i32; 256] = [0; 256]
+    chroma_numbers: [i32; 128] = [0; 128]
+    filled: u16 = 0
+    chroma_filled: [u8; 2] = [0; 2]
+}
+
+fn Work.new(wide: u64, high: u64) -> Work {
+    let n = wide * high
+    Work {
+        wide, high, planes: [std.Vec.filled(n * 256 + 32, 0u8), std.Vec.filled(n * 64 + 32, 128u8), std.Vec.filled(n * 64 + 32, 128u8)]
+        mbs: std.Vec.filled(n, Mb {}), done: std.Vec.filled(high, 0u64), codes: Codes.new()
+    }
+}
+
+/// For another picture of the same size.
+fn Work.restart(mut w: Work) {
+    for m in mut w.mbs { m.slice = NOBODY }
+    w.slices.clear()
+    std.slice.fill(mut w.done, 0)
+    w.decoded = 0
+    w.smoothed = 0
+    w.given = 0
+}
+
+/// Forgets what a slice left behind that ended in the middle.
+fn Work.begin(mut w: Work, s: Slice, order: i32) -> Plan {
+    let number = w.slices.len().to_u32()
+    w.slices.push(Trace { filter: s.head.filter, alpha: s.head.alpha, beta: s.head.beta, ids: [[r.id for r in s.refs[0]], [r.id for r in s.refs[1]]] })
+    w.qp = s.head.qp
+    w.changed = false
+    w.numbers = [0; 256]
+    w.chroma_numbers = [0; 128]
+    w.filled = 0
+    w.chroma_filled = [0; 2]
+    Plan.new(s, number, order)
+}
+
+/// Goes to a macroblock.
+fn Work.go(mut w: Work, at: u64, p: Plan) {
+    let (x, y) = (at % w.wide, at / w.wide)
+    w.at = at
+    w.x = x
+    w.y = y
+    w.near[0] = if x > 0 { w.same(at - 1, p) } else { .None }
+    w.near[1] = if y > 0 { w.same(at - w.wide, p) } else { .None }
+    w.near[2] = if y > 0 && x + 1 < w.wide { w.same(at - w.wide + 1, p) } else { .None }
+    w.near[3] = if y > 0 && x > 0 { w.same(at - w.wide - 1, p) } else { .None }
+    w.moved = 0
+    w.mbs[at] = Mb { slice: p.number }
+}
+
+@inline
+fn Work.same(w: Work, at: u64, p: Plan) -> Option<u64> { if w.mbs[at].slice == p.number { .Some(at) } else { .None } }
+
+/// Forgets what was stored for the macroblock before.
+fn Work.shape_as(mut w: Work, s: Shape) {
+    w.shape = s
+    w.quarters = [Quarter {}; 4]
+    w.given_refs = [0; 8]
+    w.given_moves = [Move {}; 32]
+}
+
+// ---------------------------------------------------------------- moves (8.4.1)
+
+/// What a neighbour is predicted from. Without one, `there` is no.
+@derive(Copy)
+struct Hint { there: bool = false, ref: i8 = -1, by: Move = Move {} }
+
+/// For the block of 4x4 at (`x`, `y`), which can be in a neighbour.
+fn Work.hint(w: Work, list: u64, x: i32, y: i32) -> Hint {
+    let (mb, bx, by): (Option<u64>, u64, u64) = if y < 0 {
+        if x < 0 { (w.near[3], 3, 3) } else if x > 3 { (w.near[2], 0, 3) } else { (w.near[1], x.to_u64(), 3) }
+    } else if x < 0 { (w.near[0], 3, y.to_u64()) } else if x > 3 { (.None, 0, 0) } else {
+        if w.moved >> (y * 4 + x).to_u16() & 1 == 0 { return Hint {} }
+        (.Some(w.at), x.to_u64(), y.to_u64())
+    }
+    let .Some(m) = mb else { return Hint {} }
+    let ref = w.mbs[m].refs[list * 4 + by / 2 * 2 + bx / 2]
+    if ref < 0 { return Hint { there: true } }
+    Hint { there: true, ref, by: w.mbs[m].moves[list * 16 + by * 4 + bx] }
+}
+
+@inline
+fn median(a: i16, b: i16, c: i16) -> i16 { std.num.max<i16>(std.num.min<i16>(a, b), std.num.min<i16>(std.num.max<i16>(a, b), c)) }
+
+/// Left, above, and above right or, without that, above left.
+fn Work.hints(w: Work, list: u64, x: u64, y: u64, wide: u64) -> (Hint, Hint, Hint) {
+    let (x, y) = (x.to_i32(), y.to_i32())
+    let c = w.hint(list, x + wide.to_i32(), y - 1)
+    (w.hint(list, x - 1, y), w.hint(list, x, y - 1), if c.there { c } else { w.hint(list, x - 1, y - 1) })
+}
+
+fn expect(a: Hint, b: Hint, c: Hint, ref: i8) -> Move {
+    let (one, two, three) = (a.ref == ref, b.ref == ref, c.ref == ref)
+    if a.there && !b.there && !c.there { return a.by }
+    if one && !two && !three { return a.by }
+    if two && !one && !three { return b.by }
+    if three && !one && !two { return c.by }
+    Move { x: median(a.by.x, b.by.x, c.by.x), y: median(a.by.y, b.by.y, c.by.y) }
+}
+
+/// The expected move of part `i` of a macroblock cut as `cut` (8.4.1.3).
+fn Work.expect_part(w: Work, list: u64, at: (u64, u64, u64, u64), ref: i8, cut: Cut, i: u64) -> Move {
+    let (a, b, c) = w.hints(list, at.0, at.1, at.2)
+    if cut == .Rows {
+        if i == 0 && b.ref == ref { return b.by }
+        if i == 1 && a.ref == ref { return a.by }
+    } else if cut == .Columns {
+        if i == 0 && a.ref == ref { return a.by }
+        if i == 1 && c.ref == ref { return c.by }
+    }
+    expect(a, b, c, ref)
+}
+
+/// Keeps the pictures and moves of a part.
+fn Work.set_moves(mut w: Work, at: (u64, u64, u64, u64), refs: [i8; 2], moves: [Move; 2]) {
+    let (x, y, wide, high) = at
+    let m = w.at
+    for l in 0..2u64 {
+        let one = if refs[l] >= 0 { moves[l] } else { Move {} }
+        for by in y..y + high {
+            for bx in x..x + wide {
+                w.mbs[m].moves[l * 16 + by * 4 + bx] = one
+                w.mbs[m].refs[l * 4 + by / 2 * 2 + bx / 2] = refs[l]
+            }
+        }
+    }
+    for by in y..y + high { for bx in x..x + wide { w.moved = w.moved | (1u16 << (by * 4 + bx).to_u16()) } }
+}
+
+/// What the picture that the second list starts with has at a block: its move, which picture of its list, and the id.
+fn Work.beside(w: Work, mut n: Near, s: Slice, block: u64) -> (Move, i8, u32) {
+    let at = s.refs[1][0].at
+    let block = if s.direct_8x8 { block / 8 * 12 + block % 4 / 2 * 3 } else { block }
+    let (mb, quarter) = (w.x, block / 8 * 2 + block % 4 / 2)
+    n.need(at, w.y)
+    if n.frames[at].rows.len() > 0 { return n.frames[at].rows[w.y].source(mb, block, quarter) }
+    if n.seen[n.frames[at].job * n.high + w.y] is .Some(r) { return r.with { r => r.source(mb, block, quarter) } }
+    (Move {}, -1, NOBODY)
+}
+
+fn Row.source(r: Row, mb: u64, block: u64, quarter: u64) -> (Move, i8, u32) {
+    let l: u64 = if r.refs[mb * 8 + quarter] >= 0 { 0 } else { 1 }
+    (r.moves[mb * 32 + l * 16 + block], r.refs[mb * 8 + l * 4 + quarter], r.ids[mb * 8 + l * 4 + quarter])
+}
+
+/// Finds the moves of the quarters in `which`, for which none are stored (8.4.1.2).
+@overflow(wrap)
+fn Work.move_direct(mut w: Work, mut n: Near, s: Slice, p: Plan, which: u8) {
+    let (refs, moves): ([i8; 2], [Move; 2]) = ([0; 2], [Move {}; 2])
+    if s.head.spatial {
+        for l in 0..2u64 {
+            let (a, b, c) = w.hints(l, 0, 0, 4)
+            // The least that isn't -1. As a number without a sign, -1 is the largest.
+            refs[l] = std.num.min<u8>(std.num.min<u8>(a.ref.to_u8(), b.ref.to_u8()), c.ref.to_u8()).to_i8()
+            if refs[l] >= 0 { moves[l] = expect(a, b, c, refs[l]) }
+        }
+        if refs[0] < 0 && refs[1] < 0 { refs = [0; 2] }
+    }
+    let step: u64 = if s.direct_8x8 { 2 } else { 1 }
+    for q in 0..4u64 {
+        if which >> q.to_u8() & 1 == 0 { continue }
+        for i in 0..(if s.direct_8x8 { 1u64 } else { 4u64 }) {
+            let (x, y) = (q % 2 * 2 + i % 2, q / 2 * 2 + i / 2)
+            let (found, ref, id) = w.beside(mut n, s, y * 4 + x)
+            if s.head.spatial {
+                let still = !s.refs[1][0].long && ref == 0 && found.x >= -1 && found.x <= 1 && found.y >= -1 && found.y <= 1
+                w.set_moves((x, y, step, step), refs, [if refs[0] == 0 && still { Move {} } else { moves[0] }, if refs[1] == 0 && still { Move {} } else { moves[1] }])
+                continue
+            }
+            let first: u64 = if ref < 0 { 0 } else { s.refs[0].find_index { r => r.id == id } ?? 0 }
+            let pair = [found, Move {}]
+            if p.nearer[first] is .Some(by) {
+                let near = Move { x: ((by * found.x.to_i32() + 128) >> 8).to_i16(), y: ((by * found.y.to_i32() + 128) >> 8).to_i16() }
+                pair = [near, Move { x: near.x - found.x, y: near.y - found.y }]
+            }
+            w.set_moves((x, y, step, step), [first.to_i8(), 0], pair)
+        }
+    }
+}
+
+/// A macroblock of a P slice for which nothing is stored (8.4.1.1).
+fn Work.move_skipped(mut w: Work) {
+    let (a, b) = (w.hint(0, -1, 0), w.hint(0, 0, -1))
+    let still = !a.there || !b.there || (a.ref == 0 && a.by == Move {}) || (b.ref == 0 && b.by == Move {})
+    let one = if still { Move {} } else { w.expect_part(0, (0, 0, 4, 4), 0, .One, 0) }
+    w.set_moves((0, 0, 4, 4), [0, -1], [one, Move {}])
+}
+
+/// Which pictures a part is from, as stored.
+fn Work.part_refs(w: Work, s: Slice, i: u64, lists: u8) -> [i8; 2] fails { Error } {
+    let refs: [i8; 2] = [-1; 2]
+    for l in 0..2u64 {
+        if lists >> l.to_u8() & 1 == 0 { continue }
+        let ref = w.given_refs[l * 4 + i]
+        if ref < 0 || ref.to_u64() >= s.refs[l].len() { fail invalid("ref_idx $ref out of range (list $l, size ${s.refs[l].len()})") }
+        refs[l] = ref
+    }
+    refs
+}
+
+/// Finds the moves of a macroblock from what was stored.
+@overflow(wrap)
+fn Work.move_parts(mut w: Work, mut n: Near, s: Slice, p: Plan) fails { Error } {
+    let shape = w.shape
+    if shape.type is .Direct | .BSkip {
+        w.move_direct(mut n, s, p, 15)
+        return
+    }
+    if shape.cut != .Four {
+        for i in 0..shape.cut.parts() {
+            let at = shape.cut.part(i, 4)
+            let refs = w.part_refs(s, i, shape.lists[i])?
+            let moves = [Move {}, Move {}]
+            for l in 0..2u64 { if refs[l] >= 0 { moves[l] = w.expect_part(l, at, refs[l], shape.cut, i).plus(w.given_moves[l * 16 + i * 4]) } }
+            w.set_moves(at, refs, moves)
+        }
+        return
+    }
+    for q in 0..4u64 {
+        let quarter = w.quarters[q]
+        if quarter.direct {
+            w.move_direct(mut n, s, p, 1u8 << q.to_u8())
+            continue
+        }
+        let refs = w.part_refs(s, q, quarter.lists)?
+        for i in 0..quarter.cut.parts() {
+            let (x, y, wide, high) = quarter.cut.part(i, 2)
+            let at = (q % 2 * 2 + x, q / 2 * 2 + y, wide, high)
+            let moves = [Move {}, Move {}]
+            for l in 0..2u64 { if refs[l] >= 0 { moves[l] = w.expect_part(l, at, refs[l], .One, 0).plus(w.given_moves[l * 16 + q * 4 + i]) } }
+            w.set_moves(at, refs, moves)
+        }
+    }
+}
+
+@inline
+fn Move.plus(m: Move, more: Move) -> Move { Move { x: m.x.wrapping_add(more.x), y: m.y.wrapping_add(more.y) } }
+
+// ---------------------------------------------------------------- samples from other pictures
+
+/// Predicts a part from one picture into `out`: the brightness, and both colours.
+fn predict(mut n: Near, ref: u64, m: Move, x: u64, y: u64, wide: u64, high: u64, mut out: Vec<Vec<u8>>, at: u64, chroma_at: u64, step: u64) {
+    let win: [u8; 504] = [0; 504]
+    n.window(ref, 0, x.to_i32() + (m.x >> 2).to_i32() - 2, y.to_i32() + (m.y >> 2).to_i32() - 2, wide + 5, high + 5, mut win, WIN)
+    predict_luma(win, (m.x & 3).to_u64(), (m.y & 3).to_u64(), wide, high, mut out[0], at, step)
+    for c in 1..3u64 {
+        n.window(ref, c, (x / 2).to_i32() + (m.x >> 3).to_i32(), (y / 2).to_i32() + (m.y >> 3).to_i32(), wide / 2 + 1, high / 2 + 1, mut win, WIN_CHROMA)
+        predict_chroma(win, m.x & 7, m.y & 7, wide / 2, high / 2, mut out[c], chroma_at, step / 2)
+    }
+}
+
+/// Predicts a part from its pictures.
+fn Work.predict_part(mut w: Work, mut n: Near, s: Slice, p: Plan, mut room: Room, at: (u64, u64, u64, u64)) {
+    let (x, y, wide, high) = (w.x * 16 + at.0 * 4, w.y * 16 + at.1 * 4, at.2 * 4, at.3 * 4)
+    let (block, quarter, step) = (at.1 * 4 + at.0, at.1 / 2 * 2 + at.0 / 2, w.wide * 16)
+    let refs = [w.mbs[w.at].refs[quarter], w.mbs[w.at].refs[4 + quarter]]
+    let moves = [w.mbs[w.at].moves[block], w.mbs[w.at].moves[16 + block]]
+    let has = [refs[0] >= 0 && refs[0].to_u64() < s.refs[0].len(), refs[1] >= 0 && refs[1].to_u64() < s.refs[1].len()]
+    let (to, chroma_to) = (y * step + x, y / 2 * (step / 2) + x / 2)
+    let blends: [Option<Blend>; 3] = [.None; 3]
+    if p.blends.len() > 0 {
+        let i = ((if has[0] { refs[0].to_u64() + 1 } else { 0 }) * (s.refs[1].len() + 1) + (if has[1] { refs[1].to_u64() + 1 } else { 0 })) * 3
+        for c in 0..3u64 { blends[c] = p.blends[i + c] }
+    }
+    if has[0] != has[1] && blends[0] is .None {
+        let l: u64 = if has[0] { 0 } else { 1 }
+        predict(mut n, s.refs[l][refs[l].to_u64()].at, moves[l], x, y, wide, high, mut w.planes, to, chroma_to, step)
+        return
+    }
+    if has[0] { predict(mut n, s.refs[0][refs[0].to_u64()].at, moves[0], x, y, wide, high, mut room.first, 0, 0, 16) }
+    if has[1] { predict(mut n, s.refs[1][refs[1].to_u64()].at, moves[1], x, y, wide, high, mut room.second, 0, 0, 16) }
+    blend(room.first[0], room.second[0], has[0], has[1], blends[0], 16, wide, high, mut w.planes[0], to, step)
+    for c in 1..3u64 { blend(room.first[c], room.second[c], has[0], has[1], blends[c], 8, wide / 2, high / 2, mut w.planes[c], chroma_to, step / 2) }
+}
+
+/// Room for two predictions of a macroblock.
+struct Room { first: Vec<Vec<u8>>, second: Vec<Vec<u8>> }
+
+fn Room.new() -> Room { Room { first: [std.Vec.filled(256, 0u8) for _ in 0..3], second: [std.Vec.filled(256, 0u8) for _ in 0..3] } }
+
+fn Work.predict_all(mut w: Work, mut n: Near, s: Slice, p: Plan, mut room: Room) {
+    let shape = w.shape
+    let step: u64 = if s.direct_8x8 { 2 } else { 1 }
+    if shape.type == .PSkip || (shape.type is .BSkip | .Direct && w.is_same(w.at)) {
+        w.predict_part(mut n, s, p, mut room, (0, 0, 4, 4))
+        return
+    }
+    if shape.type == .Inter && shape.cut != .Four {
+        for i in 0..shape.cut.parts() { w.predict_part(mut n, s, p, mut room, shape.cut.part(i, 4)) }
+        return
+    }
+    for q in 0..4u64 {
+        let (x, y, quarter) = (q % 2 * 2, q / 2 * 2, w.quarters[q])
+        if shape.type != .Inter || quarter.direct {
+            for i in 0..4 / (step * step) { w.predict_part(mut n, s, p, mut room, (x + i % 2, y + i / 2, step, step)) }
+            continue
+        }
+        for i in 0..quarter.cut.parts() {
+            let part = quarter.cut.part(i, 2)
+            w.predict_part(mut n, s, p, mut room, (x + part.0, y + part.1, part.2, part.3))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- samples from the same picture
+
+/// Whether a neighbour can be predicted from.
+fn Work.can(w: Work, i: u64, s: Slice) -> bool {
+    let .Some(m) = w.near[i] else { return false }
+    !s.pps.strict || w.mbs[m].type.inside()
+}
+
+/// How block (`x`, `y`) of a neighbour is predicted, to expect the same here.
+fn Work.near_way(w: Work, i: u64, block: u64, s: Slice) -> Option<u8> {
+    let .Some(m) = w.near[i] else { return .None }
+    if !w.can(i, s) { return .None }
+    .Some(if w.mbs[m].type is .I4 | .I8 { w.mbs[m].ways[block] } else { 2 })
+}
+
+/// Finds how each block is predicted (8.3.1.1 and 8.3.2.1).
+fn Work.find_ways(mut w: Work, s: Slice, large: bool) {
+    let size: u64 = if large { 2 } else { 1 }
+    for i in 0..(if large { 4u64 } else { 16u64 }) {
+        let (x, y) = if large { (i % 2 * 2, i / 2 * 2) } else { (i / 4 % 2 * 2 + i % 2, i / 8 * 2 + i / 2 % 2) }
+        let left: Option<u8> = if x > 0 { .Some(w.mbs[w.at].ways[y * 4 + x - 1]) } else { w.near_way(0, y * 4 + 3, s) }
+        let above: Option<u8> = if y > 0 { .Some(w.mbs[w.at].ways[y * 4 + x - 4]) } else { w.near_way(1, 12 + x, s) }
+        let expected: u8 = if left is .Some(a) && above is .Some(b) { std.num.min<u8>(a, b) } else { 2 }
+        let given = w.given_ways[i]
+        let way = if given < 0 { expected } else if given.to_u8() < expected { given.to_u8() } else { given.to_u8() + 1 }
+        for by in y..y + size { for bx in x..x + size { w.mbs[w.at].ways[by * 4 + bx] = way } }
+    }
+}
+
+/// The place of each block of 4x4 in the order they are stored, line by line.
+const TURN: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+/// Predicts a macroblock from the samples around it, and adds what its numbers stand for, block by block.
+fn Work.build_inside(mut w: Work, s: Slice) {
+    let step = w.wide * 16
+    let at = w.y * 16 * step + w.x * 16
+    let (left, top, right, corner) = (w.can(0, s), w.can(1, s), w.can(2, s), w.can(3, s))
+    let type = w.shape.type
+    if type == .I4 {
+        for i in 0..16u64 {
+            let (x, y) = (i / 4 % 2 * 2 + i % 2, i / 8 * 2 + i / 2 % 2)
+            let block = y * 4 + x
+            let around = Around {
+                left: x > 0 || left, top: y > 0 || top
+                corner: if x > 0 && y > 0 { true } else if y > 0 { left } else if x > 0 { top } else { corner }
+                right: if y == 0 { if x < 3 { top } else { right } } else { x < 3 && TURN[block - 3] < TURN[block] }
+            }
+            predict_small(mut w.planes[0], at + y * 4 * step + x * 4, step, 4, w.mbs[w.at].ways[block], around)
+            w.add_small(block, at, step)
+        }
+    } else if type == .I8 {
+        for q in 0..4u64 {
+            let (x, y) = (q % 2, q / 2)
+            let around = Around {
+                left: x > 0 || left, top: y > 0 || top, corner: match q { 0 => corner, 1 => top, 2 => left, _ => true }
+                right: match q { 0 => top, 1 => right, 2 => true, _ => false }
+            }
+            predict_small(mut w.planes[0], at + y * 8 * step + x * 8, step, 8, w.mbs[w.at].ways[y * 8 + x * 2], around)
+            w.add_large(q, at, step)
+        }
+    } else if type == .I16 {
+        predict_large(mut w.planes[0], at, step, 16, w.shape.way, Around { left, top, corner })
+        for i in 0..16u64 { w.add_small(i, at, step) }
+    }
+    let chroma_at = w.y * 8 * (step / 2) + w.x * 8
+    let way = [2u8, 1, 0, 3][w.mbs[w.at].chroma_way.to_u64()]
+    for c in 1..3u64 { predict_large(mut w.planes[c], chroma_at, step / 2, 8, way, Around { left, top, corner }) }
+    w.add_chroma()
+    w.filled = 0
+}
+
+/// Adds what the numbers of a macroblock from other pictures stand for.
+fn Work.build_outside(mut w: Work) {
+    let step = w.wide * 16
+    let at = w.y * 16 * step + w.x * 16
+    if w.filled != 0 { if w.mbs[w.at].large { for q in 0..4u64 { w.add_large(q, at, step) } } else { for i in 0..16u64 { w.add_small(i, at, step) } } }
+    w.add_chroma()
+    w.filled = 0
+}
+
+@inline
+fn Work.add_small(mut w: Work, block: u64, at: u64, step: u64) { if w.filled >> block.to_u16() & 1 == 1 { add_4x4(mut w.numbers, block * 16, mut w.planes[0], at + block / 4 * 4 * step + block % 4 * 4, step) } }
+
+@inline
+fn Work.add_large(mut w: Work, q: u64, at: u64, step: u64) { if w.filled >> q.to_u16() & 1 == 1 { add_8x8(mut w.numbers, q * 64, mut w.planes[0], at + q / 2 * 8 * step + q % 2 * 8, step) } }
+
+fn Work.add_chroma(mut w: Work) {
+    let step = w.wide * 8
+    for c in 0..2u64 {
+        if w.chroma_filled[c] == 0 { continue }
+        for i in 0..4u64 { if w.chroma_filled[c] >> i.to_u8() & 1 == 1 { add_4x4(mut w.chroma_numbers, c * 64 + i * 16, mut w.planes[1 + c], (w.y * 8 + i / 2 * 4) * step + w.x * 8 + i % 2 * 4, step) } }
+        w.chroma_filled[c] = 0
+    }
+}
+
+/// Puts samples that were stored as they are.
+fn Work.put_pcm(mut w: Work, d: [u8], s: Slice) {
+    let step = w.wide * 16
+    for y in 0..16u64 { for x in 0..16u64 { w.planes[0][(w.y * 16 + y) * step + w.x * 16 + x] = d[y * 16 + x] } }
+    for c in 0..2u64 { for y in 0..8u64 { for x in 0..8u64 { w.planes[1 + c][(w.y * 8 + y) * step / 2 + w.x * 8 + x] = d[256 + c * 64 + y * 8 + x] } } }
+    let m = Mb { slice: w.mbs[w.at].slice, type: .Pcm, coded: 0x2F, counts: [16; 16], chroma_counts: [16; 8], dc: 7, filled: 0xFFFF }
+    m.chroma_qp = [chroma_qp(0, 0, s), chroma_qp(0, 1, s)]
+    w.mbs[w.at] = m
+}
+
+// ---------------------------------------------------------------- numbers
+
+fn chroma_qp(qp: i32, c: u64, s: Slice) -> u8 { COLOUR_QP[std.num.clamp<i32>(qp + s.pps.chroma_qp[c], 0, 51).to_u64()] }
+
+fn Work.change_qp(mut w: Work, by: i32) fails { Error } {
+    if by < -26 || by > 25 { fail invalid("mb_qp_delta $by out of range") }
+    w.qp = (w.qp + by + 52) % 52
+}
+
+fn Work.keep_qp(mut w: Work, s: Slice) {
+    w.mbs[w.at].qp = w.qp.to_u8()
+    w.mbs[w.at].chroma_qp = [chroma_qp(w.qp, 0, s), chroma_qp(w.qp, 1, s)]
+}
+
+/// Puts the numbers of a block of 4x4, in the order of the scan from `from` on. Its lowest frequency can be elsewhere.
+fn Work.put_small(mut w: Work, block: u64, v: [i32; 16], from: u64, p: Plan) {
+    let scales = (if w.shape.type.inside() { 0u64 } else { 288u64 }) + (w.qp % 6).to_u64() * 16
+    let any = false
+    for i in from..16 {
+        if v[i] == 0 { continue }
+        let at = SCAN_4X4[i].to_u64()
+        w.numbers[block * 16 + at] = scale(v[i], p.small[scales + at], w.qp, 4)
+        any = true
+    }
+    if any {
+        w.filled = w.filled | (1u16 << block.to_u16())
+        w.mbs[w.at].filled = w.mbs[w.at].filled | (1u16 << block.to_u16())
+    }
+}
+
+fn Work.put_large(mut w: Work, q: u64, v: [i32; 64], p: Plan) {
+    let scales = (if w.shape.type.inside() { 0u64 } else { 384u64 }) + (w.qp % 6).to_u64() * 64
+    let any = false
+    for i in 0..64u64 {
+        if v[i] == 0 { continue }
+        let at = SCAN_8X8[i].to_u64()
+        w.numbers[q * 64 + at] = scale(v[i], p.large[scales + at], w.qp, 6)
+        any = true
+    }
+    if any {
+        w.filled = w.filled | (1u16 << q.to_u16())
+        w.mbs[w.at].filled = w.mbs[w.at].filled | (0x33u16 << (q / 2 * 8 + q % 2 * 2).to_u16())
+    }
+}
+
+/// Puts the lowest frequency of each block of the macroblock.
+fn Work.put_dc(mut w: Work, v: [i32; 16], p: Plan) {
+    let c: [i32; 16] = [0; 16]
+    for i in 0..16u64 { c[SCAN_4X4[i].to_u64()] = v[i] }
+    shape_dc(mut c, w.qp, p.small[(w.qp % 6).to_u64() * 16])
+    for i in 0..16u64 {
+        if c[i] == 0 { continue }
+        w.numbers[i * 16] = c[i]
+        w.filled = w.filled | (1u16 << i.to_u16())
+    }
+}
+
+/// Where the scales of a colour are.
+fn Work.chroma_scales(w: Work, c: u64, qp: i32) -> u64 { ((if w.shape.type.inside() { 1u64 } else { 4u64 }) + c) * 96 + (qp % 6).to_u64() * 16 }
+
+fn Work.put_chroma_dc(mut w: Work, c: u64, v: [i32; 4], p: Plan) {
+    let (qp, out) = (w.mbs[w.at].chroma_qp[c].to_i32(), v)
+    shape_chroma_dc(mut out, qp, p.small[w.chroma_scales(c, qp)])
+    for i in 0..4u64 {
+        if out[i] == 0 { continue }
+        w.chroma_numbers[c * 64 + i * 16] = out[i]
+        w.chroma_filled[c] = w.chroma_filled[c] | (1u8 << i.to_u8())
+    }
+}
+
+fn Work.put_chroma(mut w: Work, c: u64, block: u64, v: [i32; 16], p: Plan) {
+    let qp = w.mbs[w.at].chroma_qp[c].to_i32()
+    let scales = w.chroma_scales(c, qp)
+    for i in 1..16u64 {
+        if v[i] == 0 { continue }
+        let at = SCAN_4X4[i].to_u64()
+        w.chroma_numbers[c * 64 + block * 16 + at] = scale(v[i], p.small[scales + at], qp, 4)
+        w.chroma_filled[c] = w.chroma_filled[c] | (1u8 << block.to_u8())
+    }
+}

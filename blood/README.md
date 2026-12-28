@@ -20,7 +20,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
-| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
+| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | `h264` done, without its draft mode, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
@@ -100,3 +100,20 @@ Opus, against the same decoder in Rust (28/12/2026):
 Not there: other rates than 48 kHz, the copy of a lost packet that the next one can have (FEC), and leaving out the first samples, which is up to the player. Each new decoder makes its tables again, in 0.4 ms.
 
 `compare/sounds.py` makes and damages the sounds.
+
+H.264, against the same decoder in Rust (28/12/2026):
+
+- 37 films made by ffmpeg, as they are and as MP4, give the same pictures and errors with 1, 3 and 8 threads.
+- 11,500 damaged copies of them and 43,500 made-up films with random settings and noise give the same with one thread. 18,000 of the made-up ones can change their settings or size on the way. None ends the program.
+- With several threads, the same pictures come in the same order. In damaged films, parts that never came can hold other samples, as in Rust: they keep what was there before. With that overwritten, 1, 2 and 8 threads give the same samples.
+- 240 pictures of 1920x1080 decode in 2.74 s with one thread (Rust 2.35), 0.99 s with 4 (Rust 0.72) and 0.77 s with 8 (Rust 0.54). With 8, the workers wait more than in Rust.
+- 54 made-up films and what Rust makes of them are in the tests. Of 211 ways to break the decoder on purpose, the tests notice 207. Of the other four, one changes nothing, and no film of 4,000 shows the other three.
+
+Not there, as in Rust: interlaced films, more than 8 bits, and other colours than 4:2:0. With several threads, an error in a picture comes some pictures later, and only the first of each batch is told.
+
+Bugs of the Rust decoder that the port still has:
+
+- After new settings with smaller picture numbers, the number of missing pictures is counted from a number that can't be any more. A debug build of Rust stops there.
+- A change of the order of pictures that is of a kind that can't be adds an empty place to the list for good.
+
+`compare/pictures.py` makes and damages the films.

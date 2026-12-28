@@ -1,0 +1,140 @@
+/// Reads bits that were stored by how likely they are (CABAC, ITU-T H.264, 9.3).
+///
+/// Ported from `crates/h264/src/cabac.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace h264
+
+/// Where the reader is. Loops over many bits work on a copy, which stays in registers.
+@derive(Copy)
+struct At {
+    /// The byte to load next.
+    next: u64
+    range: u32 = 510
+    /// How many bits at the end of `value` don't count yet.
+    spare: u32 = 0
+    value: u64 = 0
+}
+
+struct Cabac {
+    data: [u8]
+    at: At
+    /// How likely each kind of bit is, `<< 1`, and its likely value.
+    states: [u8; 1024] = [0; 1024]
+}
+
+/// `start` is a byte, and `table` 3 for slices without prediction from other pictures.
+fn Cabac.new(data: [u8], start: u64, qp: i32, table: u32) -> Cabac fails { Error } {
+    let c = Cabac { data, at: At { next: start } }
+    for i in 0..1024u64 {
+        let (slope, begin) = match table {
+            0 => (START_0[2 * i], START_0[2 * i + 1])
+            1 => (START_1[2 * i], START_1[2 * i + 1])
+            2 => (START_2[2 * i], START_2[2 * i + 1])
+            _ => (START_I[2 * i], START_I[2 * i + 1])
+        }
+        let at = std.num.clamp<i32>((slope.to_i32() * qp >> 4) + begin.to_i32(), 1, 126)
+        c.states[i] = (if at <= 63 { (63 - at) << 1 } else { (at - 64) << 1 | 1 }).to_u8()
+    }
+    c.begin()?
+    c
+}
+
+/// Starts over at a byte.
+fn Cabac.begin(mut c: Cabac) fails { Error } {
+    c.at = At { next: c.at.next }
+    c.at.load(c.data)
+    c.at.spare -= 9
+    if c.at.value >> c.at.spare >= 510 { fail invalid("invalid CABAC offset at init") }
+}
+
+/// The 32 bits from a byte on, with zeros past the end.
+@overflow(wrap)
+fn more_bits(data: [u8], from: u64) -> u64 {
+    if from + 4 <= data.len() { return data[from].to_u64() << 24 | data[from + 1].to_u64() << 16 | data[from + 2].to_u64() << 8 | data[from + 3].to_u64() }
+    let v: u64 = 0
+    for i in from..from + 4 { v = v << 8 | if i < data.len() { data[i].to_u64() } else { 0 } }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn At.load(mut a: At, data: [u8]) {
+    a.value = a.value << 32 | more_bits(data, a.next)
+    a.next = a.next + 4
+    a.spare = a.spare + 32
+}
+
+/// The byte after what was read.
+fn Cabac.byte(c: Cabac) -> u64 { (c.at.next * 8 - c.at.spare.to_u64() + 7) / 8 }
+
+fn Cabac.is_over(c: Cabac) -> bool { c.at.next > c.data.len() + 16 }
+
+@inline
+@overflow(wrap)
+priv fn At.scale(mut a: At, data: [u8]) {
+    let n = a.range.leading_zeros() - 23
+    a.range = a.range << n
+    if a.spare < n { a.load(data) }
+    a.spare = a.spare - n
+}
+
+/// A bit whose state is `at`.
+@inline
+@overflow(wrap)
+fn At.bit(mut a: At, mut states: [u8; 1024], data: [u8], at: u64) -> bool {
+    let at = at & 1023
+    let state = (states[at] & 127).to_u64()
+    let less = LESS_RANGE[(state >> 1) * 4 + (a.range >> 6 & 3).to_u64()].to_u32()
+    let more = a.range - less
+    let limit = more.to_u64() << a.spare
+    // Which one it is can't be foreseen, so nothing jumps on it.
+    let odd: u64 = if a.value >= limit { 1 } else { 0 }
+    a.value = a.value - (limit & (0 - odd))
+    a.range = if odd == 1 { less } else { more }
+    states[at] = NEXT[state * 2 + odd]
+    a.scale(data)
+    (state ^ odd) & 1 == 1
+}
+
+@inline
+fn Cabac.bit(mut c: Cabac, at: u64) -> bool { c.at.bit(mut c.states, c.data, at) }
+
+/// The same as a number.
+@inline
+fn Cabac.one(mut c: Cabac, at: u64) -> u32 { if c.bit(at) { 1 } else { 0 } }
+
+/// A bit that is as likely 0 as 1.
+@inline
+@overflow(wrap)
+fn At.even(mut a: At, data: [u8]) -> bool {
+    if a.spare == 0 { a.load(data) }
+    a.spare = a.spare - 1
+    let limit = a.range.to_u64() << a.spare
+    let one: u64 = if a.value >= limit { 1 } else { 0 }
+    a.value = a.value - (limit & (0 - one))
+    one == 1
+}
+
+/// Whether this is the end.
+@overflow(wrap)
+fn Cabac.ends(mut c: Cabac) -> bool {
+    c.at.range = c.at.range - 2
+    if c.at.value >= c.at.range.to_u64() << c.at.spare { return true }
+    c.at.scale(c.data)
+    false
+}
+
+/// A number whose size is told by ones, with at least `k` bits. After 24 ones it stops counting them.
+@overflow(wrap)
+fn Cabac.far(mut c: Cabac, k: u32) -> i32 {
+    let (k, v) = (k, 0i32)
+    while c.at.even(c.data) {
+        v = v + (1u32 << k).to_i32()
+        k = k + 1
+        if k > 24 { break }
+    }
+    while k > 0 {
+        k = k - 1
+        if c.at.even(c.data) { v = v + (1u32 << k).to_i32() }
+    }
+    v
+}
