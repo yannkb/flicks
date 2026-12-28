@@ -1,0 +1,523 @@
+/// From frames of AC-3 and E-AC-3 to samples (ATSC A/52:2012, 5 to 7 and E3).
+///
+/// Ported from `crates/ac3/src/lib.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace ac3
+
+// Beside the five full channels: the one for low sounds, and the lines that coupled channels share.
+const LOW: u64 = 5
+const SHARED: u64 = 6
+
+/// `2^-n`, for `n` up to 24.
+@inline
+fn power(n: u32) -> f32 { std.f32.from_bits((127 - n) << 23) }
+
+/// Something from -0.707 to 0.707, for lines that are too quiet to be stored (7.3.4).
+@inline
+fn next_dither(mut state: u32) -> f32 {
+    state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+    ((state >> 8).to_f32() / 16777216.0 * 2.0 - 1.0) * 0.707
+}
+
+/// What is known of a channel. A block says only what isn't as in the one before.
+struct Channel {
+    /// Two short transforms and not a long one.
+    short: bool = false
+    dithered: bool = false
+    /// Its high lines are the shared ones.
+    coupled: bool = false
+    /// How loud they are in it, for each part of 12.
+    scales: [f32; 18] = [0.0; 18]
+    /// How its exponents are stored: 0 if they are the ones of the block before, or for how many lines each is.
+    strategy: u8 = 0
+    /// Lines up to here are its own.
+    end: u64 = 0
+    exponents: Vec<u8> = std.Vec.filled(256, 0u8)
+    /// How each line is stored: 0 if it isn't.
+    kinds: Vec<u8> = std.Vec.filled(256, 0u8)
+    /// How much better than the noise it should be, and how far one line covers the next.
+    ratio: i32 = 0
+    gain: u64 = 0
+    /// 1 or less if `deltas` count: changes to what can be heard, each a distance in bands, how many, and how much.
+    changed: u8 = 2
+    deltas: Vec<(u32, u32, u32)> = []
+    lines: Vec<f32> = std.Vec.filled(256, 0.0f32)
+}
+
+struct Frame {
+    mode: u8
+    low: bool
+    full: u64
+    rate: u64
+    channels: Vec<Channel>
+    coupled: bool = false
+    /// Whether the right channel can have coupled lines below 0, and in which parts it has.
+    turns: bool = false
+    turned: [bool; 18] = [false; 18]
+    /// The parts of 12 lines, from line 37 on, that are shared.
+    from: u64 = 0
+    to: u64 = 0
+    /// Which scale each of them has, and how many there are.
+    scale_of: [u64; 18] = [0; 18]
+    scales: u64 = 0
+    /// What they start with of the lines below, for a short way and a long one.
+    fast_leak: i32 = 0
+    slow_leak: i32 = 0
+    /// Bands where left and right are stored as sum and difference.
+    sums: [bool; 4] = [false; 4]
+    // For what can be heard (7.2.2).
+    slow_decay: i32 = 0
+    fast_decay: i32 = 0
+    slow_gain: i32 = 0
+    knee: i32 = 0
+    floor: i32 = 0
+    ratio: i32 = 0
+}
+
+const SLOW_DECAY: [i32; 4] = [15, 17, 19, 21]
+const FAST_DECAY: [i32; 4] = [63, 83, 103, 123]
+const SLOW_GAIN: [i32; 4] = [1344, 1240, 1144, 1040]
+const KNEE: [i32; 4] = [0, 1792, 2304, 2816]
+const FLOOR: [i32; 8] = [752, 688, 624, 560, 496, 368, 240, -2048]
+
+fn Frame.new(h: Head, rate: u64) -> Frame {
+    let f = Frame { mode: h.mode, low: h.low, full: FULL[h.mode.to_u64()], rate, channels: [Channel {} for _ in 0..7] }
+    f.set_hearing(0, 0, 0, 0, 0)
+    f
+}
+
+fn Frame.set_hearing(mut f: Frame, slow: u32, fast: u32, gain: u32, knee: u32, floor: u32) {
+    f.slow_decay = SLOW_DECAY[slow.to_u64()]
+    f.fast_decay = FAST_DECAY[fast.to_u64()]
+    f.slow_gain = SLOW_GAIN[gain.to_u64()]
+    f.knee = KNEE[knee.to_u64()]
+    f.floor = FLOOR[floor.to_u64()]
+}
+
+/// The lines that are shared.
+fn Frame.shared_from(f: Frame) -> u64 { 37 + 12 * f.from }
+
+fn Frame.shared_to(f: Frame) -> u64 { 37 + 12 * f.to }
+
+/// The channels that this frame has, with the shared lines if there are some.
+fn Frame.used(f: Frame) -> Vec<u64> {
+    let out: Vec<u64> = if f.coupled { [SHARED] } else { [] }
+    for c in 0..f.full { out.push(c) }
+    if f.low { out.push(LOW) }
+    out
+}
+
+// ---------------------------------------------------------------- what a block says (5.4.3, E2.2.4)
+
+/// Reads the lines of the next block into its channels.
+fn Frame.read(mut f: Frame, mut r: container.BitReader, mut p: Plan, block: u64, mut dither: u32) fails { Error } {
+    let first = block == 0
+    for c in 0..f.full { f.channels[c].short = p.has_switches && take_bit(mut r) }
+    for c in 0..f.full { f.channels[c].dithered = !p.has_dithers || take_bit(mut r) }
+    // How to make loud and quiet parts more alike.
+    for _ in 0..if f.mode == 0 { 2u64 } else { 1 } { pass_if(mut r, 8) }
+    if p.extended { p.high.read(mut r, first, f.mode)? }
+    f.read_coupling(mut r, mut p, block)?
+    if f.coupled { f.read_scales(mut r, mut p) }
+    if f.mode == 2 && (p.extended && first || take_bit(mut r)) {
+        let count: u64 = if f.coupled { match f.from { 0 => 2, 1 | 2 => 3, _ => 4 } } else if p.high.on && p.high.code < 2 { 3 } else { 4 }
+        f.sums = [false; 4]
+        for i in 0..count { f.sums[i] = take_bit(mut r) }
+    }
+    f.read_exponents(mut r, p, block)?
+    f.read_ratios(mut r, p, first)?
+    if f.coupled {
+        let new = p.extended && p.unleaked || take_bit(mut r)
+        p.unleaked = false
+        if new {
+            f.fast_leak = take(mut r, 3).to_i32() * 256 + 768
+            f.slow_leak = take(mut r, 3).to_i32() * 256 + 768
+        }
+    }
+    if first { for c in 0..7 { f.channels[c].changed = 2 } }
+    if p.has_deltas && take_bit(mut r) { f.read_deltas(mut r)? }
+    if p.has_skipped && take_bit(mut r) {
+        let n = take(mut r, 9).to_u64()
+        pass(mut r, n * 8)
+    }
+    f.read_lines(mut r, mut dither)
+    if f.coupled { f.uncouple(mut dither) }
+    if f.mode == 2 { f.undo_sums() }
+    if p.high.on { for c in 0..f.full { if p.high.channels[c] { p.high.fill(c, mut f.channels[c].lines, mut dither) } } }
+}
+
+/// Which channels share their high lines, and from where to where.
+fn Frame.read_coupling(mut f: Frame, mut r: container.BitReader, mut p: Plan, block: u64) fails { Error } {
+    if !(if p.extended { p.says_coupled[block] } else { take_bit(mut r) }) {
+        if block == 0 && !p.extended { fail Error.Frame { message: "no coupling strategy in block 0" } }
+        return
+    }
+    f.coupled = if p.extended { p.coupled[block] } else { take_bit(mut r) }
+    if !f.coupled {
+        for c in 0..5 { f.channels[c].coupled = false }
+        if p.extended {
+            p.unscaled = [true; 5]
+            p.unleaked = true
+            f.turns = false
+        }
+        return
+    }
+    if p.extended && take_bit(mut r) { fail Error.Unsupported { what: "E-AC-3 enhanced coupling" } }
+    for c in 0..f.full { f.channels[c].coupled = p.extended && f.mode == 2 || take_bit(mut r) }
+    if f.mode == 2 { f.turns = take_bit(mut r) }
+    f.from = take(mut r, 4).to_u64()
+    // They end where those begin that are made of low ones.
+    f.to = if !p.high.on { take(mut r, 4).to_u64() + 3 } else if p.high.code < 6 { p.high.code + 1 } else { 2 * p.high.code - 4 }
+    if f.to <= f.from { fail Error.Frame { message: "coupling end below start" } }
+    if !p.extended || take_bit(mut r) { for i in f.from + 1..f.to { p.joined[i] = take_bit(mut r) } }
+    f.scales = 1
+    f.scale_of[0] = 0
+    for i in 1..f.to - f.from {
+        if !p.joined[f.from + i] { f.scales += 1 }
+        f.scale_of[i] = f.scales - 1
+    }
+}
+
+/// How loud the shared lines are in each channel.
+fn Frame.read_scales(mut f: Frame, mut r: container.BitReader, mut p: Plan) {
+    let any = false
+    for c in 0..f.full {
+        if !f.channels[c].coupled {
+            p.unscaled[c] = true
+            continue
+        }
+        let new = p.extended && p.unscaled[c] || take_bit(mut r)
+        p.unscaled[c] = false
+        if !new { continue }
+        any = true
+        let less = 3 * take(mut r, 2)
+        for s in 0..f.scales {
+            let e = take(mut r, 4)
+            let m = take(mut r, 4).to_f32()
+            let scale = (if e == 15 { m / 16.0 } else { (m + 16.0) / 32.0 }) * power(e + less)
+            for i in 0..f.to - f.from { if f.scale_of[i] == s { f.channels[c].scales[i] = scale } }
+        }
+    }
+    if f.mode == 2 && f.turns && any {
+        for s in 0..f.scales {
+            let on = take_bit(mut r)
+            for i in 0..f.to - f.from { if f.scale_of[i] == s { f.turned[i] = on } }
+        }
+    }
+}
+
+fn Frame.read_exponents(mut f: Frame, mut r: container.BitReader, p: Plan, block: u64) fails { Error } {
+    let used = f.used()
+    for c in used { f.channels[c].strategy = if p.extended { p.strategies[block][c] } else { take(mut r, if c == LOW { 1 } else { 2 }).to_u8() } }
+    for c in 0..f.full {
+        if f.channels[c].strategy == 0 { continue }
+        f.channels[c].end = if f.coupled && f.channels[c].coupled { f.shared_from() } else if p.high.on && p.high.channels[c] { p.high.first_line() } else {
+            let n = take(mut r, 6).to_u64()
+            if n > 60 { fail Error.Frame { message: "chbwcod > 60" } }
+            (n + 12) * 3 + 37
+        }
+    }
+    f.channels[LOW].end = 7
+    f.channels[SHARED].end = f.shared_to()
+    for c in used {
+        if f.channels[c].strategy == 0 { continue }
+        let first = take(mut r, 4).to_i32()
+        // Three differences come together, each for one, two or four lines.
+        let each: u64 = 1u64 << (f.channels[c].strategy - 1).to_u64()
+        let at: u64 = 0
+        if c == SHARED {
+            at = f.shared_from()
+            first *= 2
+        } else {
+            f.channels[c].exponents[0] = first.to_u8()
+            at = 1
+        }
+        let count = if c == SHARED { (f.shared_to() - at) / (3 * each) } else { (f.channels[c].end - 4 + 3 * each) / (3 * each) }
+        for _ in 0..count {
+            let three = take(mut r, 7).to_i32()
+            if three > 124 { fail Error.Frame { message: "exponent group out of range" } }
+            for d in [three / 25, three / 5 % 5, three % 5] {
+                first += d - 2
+                if first < 0 || first > 24 { fail Error.Frame { message: "exponent out of range" } }
+                for _ in 0..each {
+                    if at < 256 { f.channels[c].exponents[at] = first.to_u8() }
+                    at += 1
+                }
+            }
+        }
+        if c < LOW { pass(mut r, 2) }
+    }
+}
+
+/// What the rules for hearing are, and how much better than the noise each channel should be.
+fn Frame.read_ratios(mut f: Frame, mut r: container.BitReader, p: Plan, first: bool) fails { Error } {
+    if !p.has_allocation { f.set_hearing(2, 1, 1, 2, 7) } else if take_bit(mut r) {
+        let x = take(mut r, 11)
+        f.set_hearing(x >> 9, x >> 7 & 3, x >> 5 & 3, x >> 3 & 3, x & 7)
+    } else if first && !p.extended { fail Error.Frame { message: "no bit allocation information in block 0" } }
+    let used = f.used()
+    if !p.extended {
+        if take_bit(mut r) {
+            f.ratio = take(mut r, 6).to_i32()
+            for c in used {
+                f.channels[c].ratio = take(mut r, 4).to_i32()
+                f.channels[c].gain = take(mut r, 3).to_u64()
+            }
+        } else if first { fail Error.Frame { message: "no SNR offsets in block 0" } }
+        return
+    }
+    if p.ratios == 0 {
+        f.ratio = p.coarse
+        for c in 0..7 { f.channels[c].ratio = p.fine }
+    } else if first || take_bit(mut r) {
+        f.ratio = take(mut r, 6).to_i32()
+        if p.ratios == 1 {
+            let fine = take(mut r, 4).to_i32()
+            for c in 0..7 { f.channels[c].ratio = fine }
+        } else { for c in used { f.channels[c].ratio = take(mut r, 4).to_i32() } }
+    }
+    if p.has_gains && take_bit(mut r) { for c in used { f.channels[c].gain = take(mut r, 3).to_u64() } } else { for c in 0..7 { f.channels[c].gain = 4 } }
+    // For turning it into AC-3.
+    if p.kind == 0 { pass_if(mut r, 10) }
+}
+
+fn Frame.read_deltas(mut f: Frame, mut r: container.BitReader) fails { Error } {
+    let used = f.used()
+    for c in used { if c != LOW { f.channels[c].changed = take(mut r, 2).to_u8() } }
+    for c in used {
+        if c == LOW { continue }
+        if f.channels[c].changed == 3 { fail Error.Frame { message: "reserved delta bit allocation state" } }
+        if f.channels[c].changed != 1 { continue }
+        f.channels[c].deltas = []
+        for _ in 0..take(mut r, 3) + 1 {
+            let x = take(mut r, 12)
+            f.channels[c].deltas.push((x >> 7, x >> 3 & 15, x & 7))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- how lines are stored (7.2.2)
+
+/// Which kind of number each line is follows from what can be heard beside the others.
+fn Frame.find_kinds(mut f: Frame, c: u64) {
+    let (start, end) = (if c == SHARED { f.shared_from() } else { 0 }, f.channels[c].end)
+    std.slice.fill(mut f.channels[c].kinds, 0)
+    if start >= end { return }
+    let (low_band, bands) = (BAND_OF[start].to_u64(), BAND_OF[end - 1].to_u64() + 1)
+    // How loud each band is.
+    let loud: [i32; 50] = [0; 50]
+    for b in low_band..bands {
+        let from = std.num.max<u64>(BANDS[b].to_u64(), start)
+        loud[b] = loudness(f.channels[c].exponents[from])
+        for i in from + 1..std.num.min<u64>(BANDS[b + 1].to_u64(), end) {
+            let x = loudness(f.channels[c].exponents[i])
+            let apart = std.num.min<u32>((loud[b] - x).unsigned_abs() >> 1, 255)
+            loud[b] = std.num.max<i32>(loud[b], x) + ADDED[apart.to_u64()].to_i32()
+        }
+    }
+    // How much each covers of those above it: a lot for a short way, or less for a long one.
+    let gain = (f.channels[c].gain.to_i32() + 1) * 128
+    let covered: [i32; 50] = [0; 50]
+    let (fast, slow) = if c == SHARED { (f.fast_leak, f.slow_leak) } else { (0i32, 0i32) }
+    // Low bands cover less where the next one is louder.
+    let less: i32 = 0
+    let alone = low_band == 0
+    for b in low_band..bands {
+        // The channel for low sounds has no band above the last.
+        let above = b + 1 < bands || bands != 7
+        if low_band == 0 && b < 22 && above { less = less_covered(less, loud[b], loud[b + 1], b) }
+        if alone {
+            // Up to where it gets no quieter, each band stands alone.
+            fast = loud[b] - gain
+            slow = loud[b] - f.slow_gain
+            covered[b] = fast - less
+            if b >= 6 || b >= 2 && above && loud[b] <= loud[b + 1] { alone = false }
+            continue
+        }
+        fast = std.num.max<i32>(fast - f.fast_decay, loud[b] - gain)
+        slow = std.num.max<i32>(slow - f.slow_decay, loud[b] - f.slow_gain)
+        covered[b] = std.num.max<i32>(fast - if low_band == 0 && b < 22 { less } else { 0 }, slow)
+    }
+    for b in low_band..bands {
+        if loud[b] < f.knee { covered[b] += (f.knee - loud[b]) >> 2 }
+        covered[b] = std.num.max<i32>(covered[b], UNHEARD[f.rate][b].to_i32())
+    }
+    if f.channels[c].changed <= 1 && c != LOW {
+        let b: u64 = 0
+        for (skipped, count, change) in f.channels[c].deltas {
+            b += skipped.to_u64()
+            for _ in 0..count {
+                if b < 50 { covered[b] += (if change >= 4 { change.to_i32() - 3 } else { change.to_i32() - 4 }) * 128 }
+                b += 1
+            }
+        }
+    }
+    let ratio = ((f.ratio - 15) * 16 + f.channels[c].ratio) * 4
+    for b in low_band..bands {
+        let limit = (std.num.max<i32>(covered[b] - ratio - f.floor, 0) & 0x1FE0) + f.floor
+        for i in std.num.max<u64>(BANDS[b].to_u64(), start)..std.num.min<u64>(BANDS[b + 1].to_u64(), end) { f.channels[c].kinds[i] = KINDS[std.num.clamp<i32>((loudness(f.channels[c].exponents[i]) - limit) >> 5, 0, 63).to_u64()] }
+    }
+}
+
+fn loudness(exponent: u8) -> i32 { 3072 - exponent.to_i32() * 128 }
+
+fn less_covered(old: i32, loud: i32, above: i32, band: u64) -> i32 { if band >= 20 { std.num.max<i32>(old - 128, 0) } else if loud + 256 == above { if band < 7 { 384 } else { 320 } } else if loud > above { std.num.max<i32>(old - 64, 0) } else { old } }
+
+// ---------------------------------------------------------------- lines (7.3 to 7.5)
+
+/// Two or three numbers are stored as one if they have 3, 5 or 11 steps. These are the ones to come.
+struct Rest { of_3: Vec<f32> = [], of_5: Vec<f32> = [], of_11: Vec<f32> = [] }
+
+/// The step `n` of an odd number of them from -1 to 1.
+fn step(n: u32, steps: i32) -> f32 { (2 * n.to_i32() - (steps - 1)).to_f32() / steps.to_f32() }
+
+fn read_line(mut r: container.BitReader, kind: u8, mut rest: Rest) -> f32 {
+    match kind {
+        1 => {
+            if rest.of_3.is_empty() {
+                let x = take(mut r, 5)
+                for n in [x % 3, x / 3 % 3, x / 9] { rest.of_3.push(step(n, 3)) }
+            }
+            rest.of_3.pop() ?? 0.0
+        }
+        2 => {
+            if rest.of_5.is_empty() {
+                let x = take(mut r, 7)
+                for n in [x % 5, x / 5 % 5, x / 25] { rest.of_5.push(step(n, 5)) }
+            }
+            rest.of_5.pop() ?? 0.0
+        }
+        3 => step(take(mut r, 3), 7)
+        4 => {
+            if rest.of_11.is_empty() {
+                let x = take(mut r, 7)
+                for n in [x % 11, x / 11] { rest.of_11.push(step(n, 11)) }
+            }
+            rest.of_11.pop() ?? 0.0
+        }
+        5 => step(take(mut r, 4), 15)
+        _ => {
+            let bits: u32 = match kind { 14 => 14, 15 => 16, _ => kind.to_u32() - 1 }
+            let v = take(mut r, bits).to_i32()
+            let half = 1i32 << (bits - 1).to_i32()
+            (if v >= half { v - 2 * half } else { v }).to_f32() / half.to_f32()
+        }
+    }
+}
+
+/// Reads the lines of all channels. The shared ones come after those of the first channel that has them.
+fn Frame.read_lines(mut f: Frame, mut r: container.BitReader, mut dither: u32) {
+    let silent = f.ratio == 0
+    for c in 0..7 { silent = silent && f.channels[c].ratio == 0 }
+    for c in f.used() { if silent { std.slice.fill(mut f.channels[c].kinds, 0) } else { f.find_kinds(c) } }
+    let rest = Rest {}
+    let shared = !f.coupled
+    for c in 0..6 {
+        std.slice.fill(mut f.channels[c].lines, 0.0)
+        if c >= f.full && !(c == LOW && f.low) { continue }
+        read_channel(mut f.channels[c], mut r, 0, mut rest, mut dither)
+        if !shared && c < LOW && f.channels[c].coupled {
+            shared = true
+            let from = f.shared_from()
+            read_channel(mut f.channels[SHARED], mut r, from, mut rest, mut dither)
+        }
+    }
+}
+
+fn read_channel(mut c: Channel, mut r: container.BitReader, from: u64, mut rest: Rest, mut dither: u32) {
+    for i in from..c.end {
+        let kind = c.kinds[i]
+        let x = if kind != 0 { read_line(mut r, kind, mut rest) } else if c.dithered { next_dither(mut dither) } else { 0.0 }
+        c.lines[i] = x * power(c.exponents[i].to_u32())
+    }
+}
+
+/// Gives the shared lines to the channels, each as loud as it says.
+fn Frame.uncouple(mut f: Frame, mut dither: u32) {
+    for c in 0..f.full {
+        if !f.channels[c].coupled { continue }
+        for i in f.shared_from()..f.shared_to() {
+            let part = (i - 37) / 12 - f.from
+            // Each channel has noise of its own where nothing is stored.
+            let x = if f.channels[SHARED].kinds[i] != 0 { f.channels[SHARED].lines[i] } else if f.channels[c].dithered { next_dither(mut dither) * power(f.channels[SHARED].exponents[i].to_u32()) } else { 0.0 }
+            let v = x * f.channels[c].scales[part] * 8.0
+            f.channels[c].lines[i] = if f.mode == 2 && c == 1 && f.turns && f.turned[part] { -v } else { v }
+        }
+    }
+}
+
+/// Left and right of their sum and difference.
+fn Frame.undo_sums(mut f: Frame) {
+    let end = if f.coupled { f.shared_from() } else { std.num.min<u64>(f.channels[0].end, f.channels[1].end) }
+    let edges: [u64; 5] = [13, 25, 37, 61, 253]
+    for b in 0..4 {
+        if !f.sums[b] { continue }
+        for i in edges[b]..std.num.max<u64>(edges[b], std.num.min<u64>(edges[b + 1], end)) {
+            let (x, y) = (f.channels[0].lines[i], f.channels[1].lines[i])
+            f.channels[0].lines[i] = x + y
+            f.channels[1].lines[i] = x - y
+        }
+    }
+}
+
+// ---------------------------------------------------------------- frames
+
+pub struct Decoder {
+    priv transform: Transform
+    /// What each channel has left for the next block.
+    priv tails: Vec<Vec<f32>>
+    /// The last E-AC-3 frame, if it was right: the next one can have the same exponents.
+    priv last: Vec<Frame> = []
+}
+
+pub fn Decoder.new() -> Decoder { Decoder { transform: Transform.new(), tails: no_tails() } }
+
+fn no_tails() -> Vec<Vec<f32>> { [std.Vec.filled(256, 0.0f32) for _ in 0..6] }
+
+/// Forgets the frame before, as after a jump.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.tails = no_tails()
+    d.last.clear()
+}
+
+/// The samples of each channel, from -1 to 1 for the most part: left, right, centre, low, then the ones behind. None for
+/// a frame that isn't `Head.is_main`.
+pub fn Decoder.decode(mut d: Decoder, frame: [u8]) -> Vec<Vec<f32>> fails { Error } {
+    let h = Head.read(frame)?
+    if frame.len() < h.size { fail Error.Frame { message: "truncated syncframe" } }
+    if !h.is_main() { return [] }
+    let r = container.BitReader.new(frame[..h.size])
+    // The noise follows from the sums in the frame, so that it is always the same for this one.
+    let n = h.size
+    let seed = if h.is_eac3() { [frame[n - 4], frame[n - 3], frame[n - 2], frame[n - 1]] } else { [frame[2], frame[3], frame[n - 2], frame[n - 1]] }
+    let dither = 0x1234_5678u32 ^ (seed[0].to_u32() << 24 | seed[1].to_u32() << 16 | seed[2].to_u32() << 8 | seed[3].to_u32()).wrapping_mul(0x9E37_79B9)
+    if !h.is_eac3() {
+        pass_info(mut r, h)
+        let f = Frame.new(h, (frame[4] >> 6).to_u64())
+        return d.read_blocks(mut r, h, mut f, mut Plan {}, mut dither)?
+    }
+    let rate = pass_extended_info(mut r, h)
+    let p = Plan.read(mut r, h)?
+    let f = match try d.last.pop() { .Ok(old) if old.mode == h.mode && old.low == h.low && old.rate == rate => old, _ => Frame.new(h, rate) }
+    let out = d.read_blocks(mut r, h, mut f, mut p, mut dither)?
+    d.last.push(move f)
+    out
+}
+
+priv fn Decoder.read_blocks(mut d: Decoder, mut r: container.BitReader, h: Head, mut f: Frame, mut p: Plan, mut dither: u32) -> Vec<Vec<f32>> fails { Error } {
+    let made: Vec<Vec<f32>> = [[] for _ in 0..6]
+    for block in 0..h.blocks.to_u64() {
+        f.read(mut r, mut p, block, mut dither)?
+        if r.position() > h.size * 8 { fail Error.Frame { message: "audio block runs past the frame" } }
+        for c in 0..6 { if c < f.full || c == LOW && f.low { d.transform.run(f.channels[c].lines, f.channels[c].short, mut d.tails[c], mut made[c]) } }
+    }
+    [std.mem.take(mut made[c]) for c in order_of(h.mode, h.low)]
+}
+
+/// The channels are stored as left, centre, right, then those behind.
+fn order_of(mode: u8, low: bool) -> Vec<u64> {
+    let out: Vec<u64> = match mode { 1 => [0], 3 | 5 | 7 => [0, 2, 1], _ => [0, 1] }
+    let front = out.len()
+    if low { out.push(LOW) }
+    for c in front..FULL[mode.to_u64()] { out.push(c) }
+    out
+}

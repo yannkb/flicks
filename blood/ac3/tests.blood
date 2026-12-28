@@ -1,0 +1,281 @@
+namespace ac3
+
+/// The window as Table 7.33 has it, in units of 0.00001.
+const WINDOW: [u32; 256] = [14, 24, 37, 51, 67, 86, 107, 130, 157, 187, 220, 256, 297, 341, 390, 443, 501, 564, 632, 706, 785, 871, 962, 1061, 1166, 1279, 1399, 1526, 1662, 1806, 1959, 2121, 2292, 2472, 2662, 2863, 3073, 3294, 3527, 3770, 4025, 4292, 4571, 4862, 5165, 5481, 5810, 6153, 6508, 6878, 7261, 7658, 8069, 8495, 8935, 9389, 9859, 10343, 10842, 11356, 11885, 12429, 12988, 13563, 14152, 14757, 15376, 16011, 16661, 17325, 18005, 18699, 19407, 20130, 20867, 21618, 22382, 23161, 23952, 24757, 25574, 26404, 27246, 28100, 28965, 29841, 30729, 31626, 32533, 33450, 34376, 35311, 36253, 37204, 38161, 39126, 40096, 41072, 42054, 43040, 44030, 45023, 46020, 47019, 48020, 49022, 50025, 51028, 52031, 53033, 54033, 55031, 56026, 57019, 58007, 58991, 59970, 60944, 61912, 62873, 63827, 64774, 65713, 66643, 67564, 68476, 69377, 70269, 71150, 72019, 72877, 73723, 74557, 75378, 76186, 76981, 77762, 78530, 79283, 80022, 80747, 81457, 82151, 82831, 83496, 84145, 84779, 85398, 86001, 86588, 87160, 87716, 88257, 88782, 89291, 89785, 90264, 90728, 91176, 91610, 92028, 92432, 92822, 93197, 93558, 93906, 94240, 94560, 94867, 95162, 95444, 95713, 95971, 96217, 96451, 96674, 96887, 97089, 97281, 97463, 97635, 97799, 97953, 98099, 98236, 98366, 98488, 98602, 98710, 98811, 98905, 98994, 99076, 99153, 99225, 99291, 99353, 99411, 99464, 99513, 99558, 99600, 99639, 99674, 99706, 99736, 99763, 99788, 99811, 99831, 99850, 99867, 99882, 99895, 99908, 99919, 99929, 99938, 99946, 99953, 99959, 99965, 99969, 99974, 99978, 99981, 99984, 99986, 99988, 99990, 99992, 99993, 99994, 99995, 99996, 99997, 99998, 99998, 99998, 99999, 99999, 99999, 99999, 100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000, 100000]
+
+test "the window is that of the standard" {
+    let w = window()
+    for n in 0..256 {
+        assert std.f64.abs(w[n].to_f64() - WINDOW[n].to_f64() * 0.00001) <= 0.000006
+        assert std.f32.abs(w[n] * w[n] + w[255 - n] * w[255 - n] - 1.0) < 0.00001
+    }
+}
+
+test "the tables fit together" {
+    for b in 0..50 { for i in BANDS[b]..BANDS[b + 1] { assert BAND_OF[i.to_u64()].to_u64() == b } }
+    for i in 1..256 { assert ADDED[i] <= ADDED[i - 1] }
+    for i in 1..64 { assert KINDS[i] >= KINDS[i - 1] }
+    assert (ADDED[0], KINDS[0], KINDS[63]) == (64, 0, 15)
+    // The first block always has exponents of its own.
+    for s in STRATEGIES { assert s[0] != 0 }
+}
+
+test "a block becomes the samples of its definition" {
+    let t = Transform.new()
+    let lines: Vec<f32> = [((i * 31 % 17).to_f32() - 8.0) / 64.0 for i in 0..256]
+    let w = window()
+    for short in [false, true] {
+        let (tail, out) = (std.Vec.filled(256, 0.0f32), Vec<f32>.new())
+        t.run(lines, short, mut tail, mut out)
+        assert out.len() == 256
+        for n in 0..512 {
+            // One long wave for each line, or two short ones in turn, each over half of the samples.
+            let sum: f64 = 0.0
+            let turn = std.f64.PI * 2.0
+            if short {
+                let second = if n >= 256 { 1u64 } else { 0 }
+                let at = (n - 256 * second).to_f64()
+                for k in 0..128 { sum -= lines[2 * k + second].to_f64() * std.f64.cos(turn / 1024.0 * (2.0 * at + if second == 0 { 1.0 } else { 257.0 }) * (2 * k + 1).to_f64()) }
+            } else { for k in 0..256 { sum -= lines[k].to_f64() * std.f64.cos(turn / 2048.0 * (2 * n + 257).to_f64() * (2 * k + 1).to_f64()) } }
+            let shaped = sum * w[if n < 256 { n } else { 511 - n }].to_f64()
+            let got = if n < 256 { out[n].to_f64() / 2.0 } else { tail[n - 256].to_f64() }
+            assert std.f64.abs(got - shaped) < 0.0001
+        }
+    }
+}
+
+// ---------------------------------------------------------------- heads
+
+test "the head of an AC-3 frame" {
+    let h = Head.read([0x0B, 0x77, 0, 0, 30, 8 << 3, 0b1110_0001, 0b0100_0000])?
+    assert h == Head { rate: 48000, kbps: 448, size: 1792, version: 8, mode: 7, low: true, blocks: 6 }
+    assert (h.channels(), h.samples(), h.is_eac3(), h.is_main()) == (6, 1536, false, true)
+    // At 44100 a frame has a word more now and then. Version 9 is half as fast.
+    assert Head.read([0x0B, 0x77, 0, 0, 0x40 | 9, 8 << 3, 0x40])?.size == 280
+    let slow = Head.read([0x0B, 0x77, 0, 0, 8, 9 << 3, 0x40])?
+    assert (slow.rate, slow.kbps, slow.size) == (24000, 32, 256)
+}
+
+fn refused(d: [u8]) -> str { match try Head.read(d) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "heads that are wrong" {
+    assert refused([]) == "not an AC-3 frame"
+    assert refused([0x0B, 0x78, 0, 0, 0, 0, 0, 0]) == "not an AC-3 frame"
+    assert refused([0x0B, 0x77, 0, 0, 0, 17 << 3, 0, 0]) == "unsupported AC-3: bsid 17"
+    assert refused([0x0B, 0x77, 0, 0, 0xC0, 8 << 3, 0, 0]) == "invalid AC-3 frame: reserved fscod / frmsizecod"
+    assert refused([0x0B, 0x77, 0, 0, 38, 8 << 3, 0, 0]) == "invalid AC-3 frame: reserved fscod / frmsizecod"
+    assert refused([0x0B, 0x77, 0, 0, 0x34, 16 << 3, 0, 0]) == "invalid AC-3 frame: E-AC-3 syncframe too short"
+}
+
+/// An E-AC-3 frame at 48000 without what it can leave out. `audio` is the bits after that, as pairs of how many and which.
+fn extended(kind: u32, program: u32, words: u32, blocks: u32, mode: u32, audio: Vec<(u32, u32)>) -> Vec<u8> {
+    let w = container.BitWriter.new()
+    for (n, v) in [(16u32, 0x0B77u32), (2, kind), (3, program), (11, words - 1), (2, 0), (2, blocks), (3, mode), (1, 0), (5, 16), (5, 31), (1, 0)] { w.write_bits(v, n) }
+    if kind == 1 { w.write_bits(0, 1) }
+    w.write_bits(0, 2)
+    if kind == 0 && blocks != 3 { w.write_bits(0, 1) }
+    w.write_bits(0, 1)
+    for (n, v) in audio { w.write_bits(v, n) }
+    let out = w.finish()
+    while out.len() < words.to_u64() * 2 { out.push(0) }
+    out
+}
+
+test "the head of an E-AC-3 frame" {
+    let f = extended(0, 0, 384, 3, 2, [])
+    let h = Head.read(f)?
+    assert (h.rate, h.blocks, h.samples()) == (48000, 6, 1536)
+    assert (h.size, h.kbps, h.channels()) == (768, 192, 2)
+    assert h.is_eac3() && h.is_main()
+    let h = Head.read(extended(0, 0, 100, 0, 7, []))?
+    assert (h.blocks, h.samples(), h.channels(), h.kbps) == (1, 256, 5, 300)
+    // Half of 44100, always with six blocks.
+    f[4] = 0b1101_0100
+    let h = Head.read(f)?
+    assert (h.rate, h.blocks, h.mode) == (22050, 6, 2)
+    f[4] = 0b1111_0100
+    assert refused(f) == "invalid AC-3 frame: reserved fscod2"
+    assert refused(extended(3, 0, 64, 3, 2, [])) == "unsupported AC-3: reserved E-AC-3 stream type 3"
+}
+
+test "other programs and more channels are left out" {
+    let d = Decoder.new()
+    for (kind, program) in [(1u32, 0u32), (0, 1)] {
+        let f = extended(kind, program, 64, 3, 2, [])
+        assert !Head.read(f)?.is_main()
+        assert d.decode(f)?.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------- frames
+
+fn wrong(mut d: Decoder, f: [u8]) -> str { match try d.decode(f) { .Ok(_) => "", .Err(e) => e.message() } }
+
+test "what isn't decoded says so" {
+    let d = Decoder.new()
+    // One channel whose exponents come once, stored in the other way.
+    let hybrid = extended(0, 0, 64, 3, 1, [(1, 1), (1, 1), (2, 0), (8, 0), (2, 1), (10, 0), (5, 0), (1, 1)])
+    assert wrong(mut d, hybrid) == "unsupported AC-3: E-AC-3 adaptive hybrid transform"
+    // Two that share lines in the other way.
+    let enhanced = extended(0, 0, 64, 3, 2, [(1, 1), (1, 0), (2, 0), (8, 0), (1, 1), (5, 0), (6, 0b01_01_01), (30, 0), (10, 0), (10, 0), (1, 0), (1, 0), (1, 0), (1, 1)])
+    assert wrong(mut d, enhanced) == "unsupported AC-3: E-AC-3 enhanced coupling"
+    assert wrong(mut d, hybrid[..100]) == "invalid AC-3 frame: truncated syncframe"
+}
+
+/// One channel and one block, with exponents of 10 or those of the frame before. No line is stored: all is noise.
+fn noise(new: bool) -> Vec<u8> {
+    let audio: Vec<(u32, u32)> = [(10, 0), (2, if new { 1 } else { 0 }), (1, 0), (10, 0), (1, 0), (1, 0)]
+    if new {
+        audio.push((6, 0))
+        audio.push((4, 10))
+        for _ in 0..24 { audio.push((7, 62)) }
+        audio.push((2, 0))
+    }
+    audio.push((1, 0))
+    extended(0, 0, 32, 0, 1, audio)
+}
+
+fn loudest(x: Vec<f32>) -> f32 {
+    let most: f32 = 0.0
+    for v in x { most = std.num.max<f32>(most, std.f32.abs(v)) }
+    most
+}
+
+test "a frame can have the exponents of the one before" {
+    let d = Decoder.new()
+    let first = d.decode(noise(true))?
+    assert (first.len(), first[0].len()) == (1, 256)
+    // The second still has the end of the first in it, the third doesn't.
+    let second = d.decode(noise(false))?
+    let third = d.decode(noise(false))?
+    for x in [second[0].clone(), third[0].clone()] { assert loudest(x) > 0.00001 && loudest(x) < 0.1 }
+    // A frame that isn't decoded changes nothing.
+    assert d.decode(extended(1, 0, 32, 0, 1, []))?.is_empty()
+    assert loudest(d.decode(noise(false))?[0]) > 0.00001
+    // After a reset there are none, and so no sound.
+    d.reset()
+    assert loudest(d.decode(noise(false))?[0]) == 0.0
+    // The noise is always the same for a frame.
+    d.reset()
+    assert d.decode(noise(true))? == first
+}
+
+test "one number for how the exponents of six blocks are stored" {
+    for n in 0..32u64 {
+        // Each of its bits says whether a block has new ones. The longer they last, the finer they are.
+        for b in 0..6u64 {
+            let lasts: u64 = 1
+            while !(b + lasts == 0 || b + lasts > 5 || n >> (5 - b - lasts) & 1 == 1) { lasts += 1 }
+            assert STRATEGIES[n][b] == if !(b == 0 || n >> (5 - b) & 1 == 1) { 0 } else if lasts == 1 { 3 } else if lasts < 4 { 2 } else { 1 }
+        }
+    }
+}
+
+test "the order of channels" {
+    // Left, right, centre, low, then those behind.
+    assert order_of(7, true) == [0, 2, 1, LOW, 3, 4]
+    assert order_of(2, true) == [0, 1, LOW]
+    assert order_of(1, false) == [0]
+    assert order_of(5, false) == [0, 2, 1, 3]
+    assert order_of(6, true) == [0, 1, LOW, 2, 3]
+    for mode in 0..8u8 { assert order_of(mode, false).len() == FULL[mode.to_u64()] }
+}
+
+fn next(mut s: u64) -> u64 {
+    s = s ^ s << 13
+    s = s ^ s >> 7
+    s = s ^ s << 17
+    s
+}
+
+/// How much of what is in a sound, so that a small difference anywhere shows.
+fn weigh(x: Vec<f32>) -> (f64, f64) {
+    let (sum, size) = (0.0f64, 0.0f64)
+    for n in 0..x.len() {
+        sum += x[n].to_f64() * std.f64.cos(n.to_f64())
+        size += std.f64.abs(x[n].to_f64())
+    }
+    (sum, size)
+}
+
+/// Made by `compare/sounds.py` with every part of the format, and decoded the same by the Rust decoder. Each line has the
+/// frames of a sound up to their lines, which are the bytes of `next`.
+const SOUNDS: [str; 7] = [
+    "0b7787ff947259c9229bc930fde1488602b873745c44d2f45e8000015928a7a7ab27c6b9f383721fb9cee1c2fe09623e44d5ab4e37e6e0 0b7787ff8459ddfd27af66aac14c588adc86303879aa9254a26279049df0a65c4a3d49ef6726d98ad6c0 0b7707ff848744b6f0298cdf3e008ceca58636aefa1f34e80dbf543a24a0a0",
+    "0b7707ff92760482f0e278b73fe7231f3d3ee5e66c005411c390699d10606a38ade5b74fe1ec3ae6e46a8e798fc7c0 0b770239825dd3184575dc3b01efb9063e04949675b7f562f8570f0265757012d2ee 0b7707ff927240c4911f4e4325b2ed2001e11152ad04e19c8190dcbeae784f00",
+    "0b7707ff0686422358cdc3a4dc5ffc0b992342162ccaf105aa4aca31624d02e3f6d3493a5252998458c3550d2c77fbdea5709c8c3406313afae01180 0b7787ff0682007030633acac0eb8119d07c492053763fe26b79c455d20100b4 0b7707ff06761f6b488a2b02d83c7d72cfd8bf2f89819a42072f4a9027cc8c62947c4369b8a0",
+    "0b7787ff44599bb4173e694d35b6c049a24646d275b648f92764cd4880 0b7707ff5481263140291f122ba07492196530c321168b46363150737b959ec3b79989b88e51bfd6f9c0000e0953bae9ee555686f61b94ae6e8b7de504f7156f00 0b7707ff6475149c367bbed5d2a533764de2ec7de05a5a009fb03e8644367028a816ebfc6f5ca8a18e995777abe93dc00f34a51a25e40c5487b0548bd27dac010928ef28b4062227c91ea922f23585ec9f3f1dfbc4b5ae72aa16e0274cdf3756b9c576d612bc7971cb97f99f32e282367d4e457e66e880e2438c7c4452beb94eaa35fb2465121f476ffb21b54c2d46f5bde1f38567ec0700f7c0",
+    "0b77c453544d278c35aa396b734b0abbd7e3d2d77cfb0854d7ab56d4d32400261a2a8489801ea4480fad2af8a510577c6e23c4f9480e1cf05f94957105d8514787c91a0c079e9e6af9ad763210401a3af29f8694fab2d93567a07f7835442f9345409a53e539d3362043812df2dc665b8dcf34a31fb4d49d00 0b7718a264442efcfe844aa01f5884fde49e0f9ea6de8382ae1e1e878134dacb8f9cbe72f63f0af8aec38006a10f2c7c71200e31e0b0de8fb8f1362c395c913e46ea590f5ea203cda65128601460082c043c7d01cc033e17d7271a2a322523f168a238d7e643e74cea411e3726e835cd6e009db0085fd7dd3b2b5588",
+    "0b7787ff837088dd082dd250562434b65a0beb6f85bcf757a90e0999eb88e392044e783e05b1abeef498afc080b59182920d70e9d1a5f1f9ce716548c72f7a448eaeb64aef859086fc10 0b7707ff2385448e6c84f46f2faf4dcbdb47d3c316ed057e7dc5001947b3d55cee3e6695fbe515f8d86fd21a968322dcb17392f0e9463e7af4be3600736418a89bad221c997753a418f668b400 0b7704d6b35fd0f4044ca600d8e96576b9471d0f32a754f5eb81af90574cce2b9a70fc8a0002fc08e8a9c8a30190d331a4270d56fe99b7ae4162bb208f50bea26b98233b3bc73de870e9e8af10ee356687134291ca91a880013012d9237951870a02a495e1ea2a00",
+    "0b770511b97542b86f32e101324da6ceabce40cbd7c7ab070441e726c3b8fca44cc6f8d905c4304798e1fa17a49655fbe8e846bee0b4c225f000000058e7cbb50a1c0826ae630151cf4fde517ae92916902fbade9146db8300174737876e26256bf8c555ea47e6448f580ac10297a30525383f30a693e730ae3eaf6a871dcd591899e2379c4e46fad40000008f63ab60a611e12df91fe48696f4271b55bd3f034750e1f1715f836ec9c2c63d457cb4f6e066596c2914af94f1cbb60e4656e05d278d1f415de2694d07b0ba41 0b7707ff877784a3395c6f831f198a5c2be45517d6a4a7e2201a6ba2f6b1a1010df5a7ce5f409b862226fbe2398aedebec6c102a7dad2d90522d275e75f42047e51a54deb430da477cc5f2b4d219916ae9cb9af9b1827f4f83f6bc1cbea095a5c215aebeb85968ee0d2e11cd4766f80f40f35780 0b7707ff8758409ce98e4f7bc2597a100da34c90ccb52e4abd2d6bc9bd361fac1c7246bb27d4dabf9949f48aed3ad095bc39bd1eae22973c2d87ddc04cd1c5dd9c1173e9cbc42a843e8ef0cb918d6ad8",
+]
+
+/// What `weigh` says of each channel of each frame.
+const KNOWN: [f64; 44] = [0.007160575701472257, 0.00790486242448977, 3.7087292224524147, -0.07193179709204245, 1.4717991042166003, -0.0800343197620633, 12.374285132006113, 2.6776809845032252, -16.815586060852066, 0.1678428612207184, 0.0, 1.2440251174406054, -0.16481890138118133, 0.0, -1.0307115029539624, 0.07680066520543062, -1.2563696420244377, -0.7819496628939568, -0.003084712797947006, 0.02397207571622779, -0.0017302373605845892, -0.032709612115577345, -64.17334396927869, 4.083474111593127, -7.496335976647226, 0.19048883316815218, -0.9226590851807974, -0.0007962853884211085, 99.88450973838621, -0.0003220521700429786, 27.650975455679138, -0.019014260449467135, -0.017322730133834712, 5.8280770572696845, -0.009096998669409738, 0.6823282545495423, -0.005616810207626364, 1.1243036428977298, 3.150760859717529, -0.006580881045203834, -37.65628503783149, -2.022293537395991, 1.5236489134384807, 0.9156806633669994]
+
+fn whole(s: str) -> Vec<u8> fails { std.Malformed, Error } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s)?
+    let state: u64 = 0x5EED
+    for _ in out.len()..Head.read(out)?.size { out.push(next(mut state).to_u8()) }
+    out
+}
+
+test "known sounds with shared lines, high lines made of low ones and short blocks" {
+    let at: u64 = 0
+    for line in SOUNDS {
+        let d = Decoder.new()
+        for f in std.text.split(line, " ") {
+            for c in d.decode(whole(f)?)? {
+                let (sum, size) = weigh(c)
+                assert std.f64.abs(sum - KNOWN[at]) <= size * 0.000001
+                at += 1
+            }
+        }
+    }
+    assert at == KNOWN.len()
+}
+
+test "random input never ends the program" {
+    let state: u64 = 0x5EED
+    let d = Decoder.new()
+    for i in 0..2000 {
+        let f: Vec<u8> = [next(mut state).to_u8() for _ in 0..[0u64, 8, 40, 300, 1500][i % 5]]
+        if f.len() >= 8 {
+            f[0] = 0x0B
+            f[1] = 0x77
+            if i % 2 == 0 {
+                f[4] = f[4] & 0x3F
+                f[5] = f[5] & 7 | 8 << 3
+            } else {
+                // As long as the frame, versions 11 to 16.
+                let words = f.len() / 2 - 1
+                f[2] = (words >> 8).to_u8()
+                f[3] = words.to_u8()
+                f[5] = f[5] & 7 | (11 + i % 6).to_u8() << 3
+            }
+        }
+        let _ = wrong(mut d, f)
+    }
+}
+
+test "damaged sounds never end the program" {
+    let state: u64 = 0xDA3A6E
+    let decoded: u64 = 0
+    for line in SOUNDS {
+        let d = Decoder.new()
+        for f in std.text.split(line, " ") {
+            let good = whole(f)?
+            let start = f.len() / 2
+            for _ in 0..100 {
+                let bad = good.clone()
+                for _ in 0..1 + next(mut state) % 3 {
+                    let at = 6 + next(mut state) % (start - 6)
+                    bad[at] = bad[at] ^ 1 << (next(mut state) % 8).to_u8()
+                }
+                if wrong(mut d, bad) == "" { decoded += 1 }
+            }
+        }
+    }
+    assert decoded > 100
+}

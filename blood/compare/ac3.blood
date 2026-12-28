@@ -1,0 +1,60 @@
+/// The other half is `crates/ac3/examples/ac3.rs`.
+namespace compare.ac3
+
+fn put_frame(mut o: std.bytes.Bytes, mut d: ac3.Decoder, frame: [u8]) {
+    if (try ac3.Head.read(frame)) is .Ok(h) { o.push_str("${h.rate} ${h.kbps} ${h.size} ${h.version} ${h.mode} ${if h.low { "1" } else { "0" }} ${h.blocks} ${h.kind} ${h.program} ${h.channels()} ${if h.is_main() { "1" } else { "0" }}") }
+    match try d.decode(frame) {
+        .Ok(x) => for c in x {
+            let s: u32 = 7
+            for v in c { s = s.wrapping_mul(31).wrapping_add(std.f32.to_bits(v)) }
+            o.push_str(" ${c.len()}:$s")
+        }
+        .Err(e) => o.push_str(" ${e.message()}")
+    }
+    o.push_byte('\n')
+}
+
+fn time(d: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, ac3.Error } {
+    for _ in 0..7 {
+        let start = std.perf.now_ns()
+        let decoder = ac3.Decoder.new()
+        let (at, count, sum) = (0u64, 0u64, 0.0f32)
+        while at < d.len() {
+            let .Ok(h) = try ac3.Head.read(d[at..]) else { break }
+            sum += decoder.decode(d[at..])?[0][0]
+            at += h.size
+            count += 1
+        }
+        std.sys.Stdio.eprintln("$count frames in ${(std.perf.now_ns() - start) / 1000} us ($sum)")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, ac3.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let d = std.sys.Fs.read(args[1])?
+        if args[0] == "time" { return time(d)? }
+        let o = std.bytes.Bytes.new()
+        let r = std.bytes.Reader.new(d)
+        let decoder = ac3.Decoder.new()
+        while r.u32_be() is .Some(n) {
+            let .Some(x) = r.take(n.to_u64()) else { break }
+            let body = x[1..]
+            match x[0] {
+                0 => decoder = ac3.Decoder.new()
+                1 => put_frame(mut o, mut decoder, body)
+                3 => decoder.reset()
+                _ => {
+                    decoder = ac3.Decoder.new()
+                    let at: u64 = 0
+                    while at < body.len() {
+                        let .Ok(h) = try ac3.Head.read(body[at..]) else { break }
+                        put_frame(mut o, mut decoder, body[at..])
+                        at += h.size
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.write_out(o)?
+    }
+}

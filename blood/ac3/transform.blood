@@ -1,0 +1,135 @@
+/// From the lines of a block to its samples (ATSC A/52:2012, 7.9.4).
+///
+/// Ported from `crates/ac3/src/lib.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace ac3
+
+struct Transform {
+    /// The half of Kaiser's window that rises.
+    window: Vec<f32>
+    /// Cosines and sines below 0: 128 for one long transform, 64 for each of two short ones.
+    long_re: Vec<f32> = []
+    long_im: Vec<f32> = []
+    short_re: Vec<f32> = []
+    short_im: Vec<f32> = []
+    /// Where each point goes first in a long one. In a short one it is half of that.
+    order: Vec<u64> = []
+    /// A turn in 128 steps.
+    turn_re: Vec<f32> = []
+    turn_im: Vec<f32> = []
+    /// Room for the points of a transform, and what comes out: two short ones after another, or a long one.
+    re: Vec<f32>
+    im: Vec<f32>
+    out_re: Vec<f32>
+    out_im: Vec<f32>
+}
+
+fn window() -> Vec<f32> {
+    let kernel: Vec<f64> = []
+    let total: f64 = 0.0
+    for j in 0..257 {
+        let away = (j.to_f64() - 128.0) / 128.0
+        let x = 5.0 * std.f64.PI * std.f64.sqrt(std.num.max<f64>(1.0 - away * away, 0.0))
+        let (sum, term) = (1.0f64, 1.0f64)
+        for k in 1..50 {
+            term = term * (x / 2.0 / k.to_f64())
+            sum += term * term
+        }
+        kernel.push(sum)
+        total += sum
+    }
+    let sum: f64 = 0.0
+    let out: Vec<f32> = []
+    for n in 0..256 {
+        sum += kernel[n]
+        out.push(std.f64.sqrt(sum / total).to_f32())
+    }
+    out
+}
+
+fn Transform.new() -> Transform {
+    let zeros = std.Vec.filled(128, 0.0f32)
+    let t = Transform { window: window(), re: zeros.clone(), im: zeros.clone(), out_re: zeros.clone(), out_im: zeros }
+    let turn = 2.0 * std.f64.PI
+    for k in 0..128 {
+        let a = turn * (8 * k + 1).to_f64() / 4096.0
+        t.long_re.push((-std.f64.cos(a)).to_f32())
+        t.long_im.push((-std.f64.sin(a)).to_f32())
+        let to: u64 = 0
+        for i in 0..7 { to = to << 1 | k >> i & 1 }
+        t.order.push(to)
+        let b = turn * k.to_f64() / 128.0
+        t.turn_re.push(std.f64.cos(b).to_f32())
+        t.turn_im.push(std.f64.sin(b).to_f32())
+    }
+    for k in 0..64 {
+        let a = turn * (8 * k + 1).to_f64() / 2048.0
+        t.short_re.push((-std.f64.cos(a)).to_f32())
+        t.short_im.push((-std.f64.sin(a)).to_f32())
+    }
+    t
+}
+
+/// The inverse Fourier transform of the first `n` points in `re` and `im`, which are in the order of their bits read
+/// backwards.
+fn Transform.turn(mut t: Transform, n: u64) {
+    let half: u64 = 1
+    while half < n {
+        let step = 64 / half
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let (c, s, a, b) = (t.turn_re[k * step], t.turn_im[k * step], start + k, start + k + half)
+                let x = t.re[b] * c - t.im[b] * s
+                let y = t.re[b] * s + t.im[b] * c
+                let (ar, ai) = (t.re[a], t.im[a])
+                t.re[b] = ar - x
+                t.im[b] = ai - y
+                t.re[a] = ar + x
+                t.im[a] = ai + y
+            }
+            start += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// Makes 256 samples of 256 lines. `tail` is what the block before left for them, and then what this one leaves.
+fn Transform.run(mut t: Transform, lines: Vec<f32>, short: bool, mut tail: Vec<f32>, mut out: Vec<f32>) {
+    let w = t.window
+    // The long one takes 256 lines in 128 points. The short ones take every other line in 64.
+    let n: u64 = if short { 64 } else { 128 }
+    for h in 0..if short { 2u64 } else { 1 } {
+        for k in 0..n {
+            let (a, b) = if short { (lines[2 * (127 - 2 * k) + h], lines[4 * k + h]) } else { (lines[255 - 2 * k], lines[2 * k]) }
+            let (c, s) = if short { (t.short_re[k], t.short_im[k]) } else { (t.long_re[k], t.long_im[k]) }
+            let to = if short { t.order[k] / 2 } else { t.order[k] }
+            t.re[to] = a * c - b * s
+            t.im[to] = b * c + a * s
+        }
+        t.turn(n)
+        for k in 0..n {
+            let (c, s) = if short { (t.short_re[k], t.short_im[k]) } else { (t.long_re[k], t.long_im[k]) }
+            t.out_re[64 * h + k] = t.re[k] * c - t.im[k] * s
+            t.out_im[64 * h + k] = t.im[k] * c + t.re[k] * s
+        }
+    }
+    // Which points give the samples, two at a time, is not the same for both.
+    let at = out.len()
+    for _ in 0..256 { out.push(0.0) }
+    for k in 0..64 {
+        let (a, b, c, d, e, f, g, h) = if short {
+            (-t.out_im[k], t.out_re[63 - k], -t.out_re[k], t.out_im[63 - k], -t.out_re[64 + k], t.out_im[127 - k], t.out_im[64 + k], -t.out_re[127 - k])
+        } else {
+            (-t.out_im[64 + k], t.out_re[63 - k], -t.out_re[k], t.out_im[127 - k], -t.out_re[64 + k], t.out_im[63 - k], t.out_im[k], -t.out_re[127 - k])
+        }
+        let i = 2 * k
+        out[at + i] = 2.0 * (a * w[i] + tail[i])
+        out[at + i + 1] = 2.0 * (b * w[i + 1] + tail[i + 1])
+        out[at + 128 + i] = 2.0 * (c * w[128 + i] + tail[128 + i])
+        out[at + 129 + i] = 2.0 * (d * w[129 + i] + tail[129 + i])
+        tail[i] = e * w[255 - i]
+        tail[i + 1] = f * w[254 - i]
+        tail[128 + i] = g * w[127 - i]
+        tail[129 + i] = h * w[126 - i]
+    }
+}

@@ -1,6 +1,6 @@
 # Flicks in Blood
 
-A rewrite of [Flicks](https://github.com/anomalyco/flicks) from Rust to Blood, crate by crate. Written with AI agents.
+A rewrite of [Flicks](https://github.com/anomalyco/flicks) from Rust to Blood, crate by crate.
 
 ## Rules
 - The Rust crate stays beside its port, as the reference, until the whole is done.
@@ -19,7 +19,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 |---|---|---|---|---|
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
-| 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses |
+| 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
@@ -78,5 +78,15 @@ AAC, against the same decoder in Rust (28/12/2026):
 - 682,000 frames and files give the same samples, bit for bit, or the same error; 427,000 of them are decoded. They come from 57 files made by ffmpeg and Apple's encoder, from made-up frames that use every part of AAC-LC, and from damaged copies of both. None ends the program.
 - 10 minutes of stereo decode in 1.13 to 1.18 s (Rust 1.17 to 1.20).
 - Three made-up sounds of 393 bytes and what they decode to are in the tests. Broken on purpose in 14 ways, one at a time, the decoder fails a test each time.
+
+AC-3 and E-AC-3, against the same decoder in Rust (28/12/2026):
+
+- 379,000 frames and files give the same samples, bit for bit, or the same error; 275,000 of them are decoded. They come from files made by ffmpeg, from made-up frames that use every part of the format Rust decodes, and from damaged copies of both. None ends the program.
+- 10 minutes of 5.1 decode in 2.2 s, as AC-3 or E-AC-3 (Rust 2.0).
+- Seven made-up sounds of 1.5 KB and what Rust makes of them are in the tests. Broken on purpose in 42 ways, one at a time, the decoder fails a test in 40. The other two change less than a millionth of the sound, and only the comparison sees them.
+
+Not there: the control of the dynamic range, which Flicks turns off, enhanced coupling and the adaptive hybrid transform, which Rust refuses as well.
+
+A suspected bug of the Rust decoder that the port still has: a ratio kept for a channel that isn't used any more counts when all ratios are 0, which should mean that nothing is stored (not checked against the standard).
 
 `compare/sounds.py` makes and damages the sounds.

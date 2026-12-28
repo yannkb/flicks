@@ -1,0 +1,7 @@
+/// Decodes AC-3 and E-AC-3 sound (Dolby Digital and Dolby Digital Plus, ATSC A/52:2012). Ported from `crates/ac3`
+/// (MIT OR Apache-2.0), without its dynamic range control, which Flicks turns off.
+Package {
+    name: "ac3"
+    caps: []
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }]
+}

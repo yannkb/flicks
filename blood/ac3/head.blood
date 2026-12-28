@@ -1,0 +1,182 @@
+/// The start of a frame, which says what is in it (ATSC A/52:2012, 5.3 and E2.2).
+///
+/// Ported from `crates/ac3/src/{lib,eac3}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace ac3
+
+@derive(Eq, Show)
+pub enum Error {
+    /// It doesn't start like a frame.
+    NotAc3
+    Unsupported { what: str }
+    Frame { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotAc3 => "not an AC-3 frame"
+        .Unsupported { what } => "unsupported AC-3: $what"
+        .Frame { message } => "invalid AC-3 frame: $message"
+    }
+}
+
+/// Kilobits for each second (Table 5.18).
+const KBPS: [u32; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+/// Channels of each mode, without the one for low sounds (Table 5.8).
+const FULL: [u64; 8] = [2, 1, 2, 3, 3, 4, 4, 5]
+const RATES: [u32; 3] = [48000, 44100, 32000]
+/// How many blocks an E-AC-3 frame has (Table E2.4).
+const BLOCKS: [u8; 4] = [1, 2, 3, 6]
+
+@derive(Copy, Eq, Show)
+pub struct Head {
+    rate: u32
+    kbps: u32
+    /// Bytes of the whole frame.
+    size: u64
+    /// Up to 10 is AC-3, 11 to 16 is E-AC-3.
+    version: u8
+    /// Which channels there are (`acmod`): 2 is left and right, 7 is five of them.
+    mode: u8
+    /// Whether there is one for low sounds as well.
+    low: bool
+    /// Of 256 samples each: 6, or in E-AC-3 also 1, 2 or 3.
+    blocks: u8
+    /// In E-AC-3: 1 if it adds channels to the frame before.
+    kind: u8 = 0
+    /// In E-AC-3: which program it is of.
+    program: u8 = 0
+}
+
+pub fn Head.channels(h: Head) -> u64 { FULL[h.mode.to_u64()] + if h.low { 1 } else { 0 } }
+
+/// Of each channel.
+pub fn Head.samples(h: Head) -> u64 { 256 * h.blocks.to_u64() }
+
+pub fn Head.is_eac3(h: Head) -> bool { h.version > 10 }
+
+/// Whether it is one that is decoded: not other programs, nor channels beyond 5.1.
+pub fn Head.is_main(h: Head) -> bool { h.kind != 1 && h.program == 0 }
+
+/// Takes `n` bits. Past the end are zeros: whether it went there is looked at after each block.
+@inline
+fn take(mut r: container.BitReader, n: u32) -> u32 {
+    let v = r.peek(n)
+    r.seek_bits(r.position() + n.to_u64())
+    v
+}
+
+@inline
+fn take_bit(mut r: container.BitReader) -> bool { take(mut r, 1) == 1 }
+
+fn pass(mut r: container.BitReader, n: u64) { r.seek_bits(r.position() + n) }
+
+pub fn Head.read(d: [u8]) -> Head fails { Error } {
+    if d.len() < 7 || d[0] != 0x0B || d[1] != 0x77 { fail Error.NotAc3 }
+    let version = d[5] >> 3
+    if version > 16 { fail Error.Unsupported { what: "bsid $version" } }
+    if version > 10 { return read_extended(d, version)? }
+    let (rate, size) = ((d[4] >> 6).to_u64(), d[4] & 63)
+    if rate == 3 || size >= 38 { fail Error.Frame { message: "reserved fscod / frmsizecod" } }
+    let kbps = KBPS[(size / 2).to_u64()]
+    let words = match rate { 0 => kbps * 2, 1 => kbps * 96000 / 44100 + (size & 1).to_u32(), _ => kbps * 3 }
+    // 9 and 10 are for a half and a quarter of the rate.
+    let less = if version > 8 { (version - 8).to_u32() } else { 0 }
+    let r = container.BitReader.new(d[6..7])
+    let mode = take(mut r, 3).to_u8()
+    pass(mut r, mix_bits(mode))
+    Head { rate: RATES[rate] >> less, kbps: kbps >> less, size: words.to_u64() * 2, version, mode, low: take_bit(mut r), blocks: 6 }
+}
+
+/// How many bits say how to make fewer channels of it.
+fn mix_bits(mode: u8) -> u64 { (if mode & 1 != 0 && mode != 1 { 2u64 } else { 0 }) + (if mode & 4 != 0 { 2 } else { 0 }) + if mode == 2 { 2 } else { 0 } }
+
+fn read_extended(d: [u8], version: u8) -> Head fails { Error } {
+    let r = container.BitReader.new(d[2..6])
+    let kind = take(mut r, 2).to_u8()
+    let program = take(mut r, 3).to_u8()
+    let size = (take(mut r, 11).to_u64() + 1) * 2
+    let (rate, blocks) = (take(mut r, 2).to_u64(), take(mut r, 2).to_u64())
+    let hz = if rate < 3 { RATES[rate] } else {
+        // Half of a usual rate, always with six blocks.
+        if blocks == 3 { fail Error.Frame { message: "reserved fscod2" } }
+        RATES[blocks] / 2
+    }
+    let count = if rate < 3 { BLOCKS[blocks] } else { 6 }
+    let h = Head { rate: hz, kbps: 0, size, version, mode: take(mut r, 3).to_u8(), low: take_bit(mut r), blocks: count, kind, program }
+    if kind == 3 { fail Error.Unsupported { what: "reserved E-AC-3 stream type 3" } }
+    if size < 8 { fail Error.Frame { message: "E-AC-3 syncframe too short" } }
+    h.kbps = (size * 8 * hz.to_u64() / h.samples() / 1000).to_u32()
+    h
+}
+
+/// Goes past what an AC-3 frame says before its first block (5.3.2).
+fn pass_info(mut r: container.BitReader, h: Head) {
+    pass(mut r, 40 + 8 + 3 + mix_bits(h.mode) + 1)
+    for _ in 0..if h.mode == 0 { 2u64 } else { 1 } {
+        pass(mut r, 5)
+        for n in [8u64, 8, 7] { if take_bit(mut r) { pass(mut r, n) } }
+    }
+    pass(mut r, 2)
+    for _ in 0..2 { if take_bit(mut r) { pass(mut r, 14) } }
+    pass_more(mut r)
+}
+
+/// Goes past what a later edition may add.
+fn pass_more(mut r: container.BitReader) {
+    if take_bit(mut r) {
+        let n = take(mut r, 6).to_u64()
+        pass(mut r, (n + 1) * 8)
+    }
+}
+
+fn pass_if(mut r: container.BitReader, n: u64) { if take_bit(mut r) { pass(mut r, n) } }
+
+/// The same for E-AC-3 (E2.2.2). The number for the rate, as `UNHEARD` has it.
+fn pass_extended_info(mut r: container.BitReader, h: Head) -> u64 {
+    pass(mut r, 32)
+    let rate = take(mut r, 2).to_u64()
+    let code = take(mut r, 2).to_u64()
+    let six = h.blocks == 6
+    pass(mut r, 4 + 10)
+    pass_if(mut r, 8)
+    if h.mode == 0 {
+        pass(mut r, 5)
+        pass_if(mut r, 8)
+    }
+    if h.kind == 1 { pass_if(mut r, 16) }
+    if take_bit(mut r) { pass_mixing(mut r, h) }
+    if take_bit(mut r) {
+        // What the sound is and where it was made.
+        pass(mut r, 5 + (if h.mode == 2 { 4u64 } else { 0 }) + if h.mode >= 6 { 2 } else { 0 })
+        pass_if(mut r, 8)
+        if h.mode == 0 { pass_if(mut r, 8) }
+        if rate < 3 { pass(mut r, 1) }
+    }
+    if h.kind == 0 && !six { pass(mut r, 1) }
+    if h.kind == 2 && (six || take_bit(mut r)) { pass(mut r, 6) }
+    pass_more(mut r)
+    if rate < 3 { rate } else { code }
+}
+
+/// How to mix it with other programs or down to fewer channels.
+fn pass_mixing(mut r: container.BitReader, h: Head) {
+    if h.mode > 2 { pass(mut r, 2 + if h.mode & 1 != 0 { 6 } else { 0 }) }
+    if h.mode & 4 != 0 { pass(mut r, 6) }
+    if h.low { pass_if(mut r, 5) }
+    if h.kind != 0 { return }
+    pass_if(mut r, 6)
+    if h.mode == 0 { pass_if(mut r, 6) }
+    pass_if(mut r, 6)
+    match take(mut r, 2) {
+        1 => pass(mut r, 5)
+        2 => pass(mut r, 12)
+        3 => {
+            let n = take(mut r, 5).to_u64()
+            pass(mut r, 8 * (n + 2))
+        }
+        _ => {}
+    }
+    if h.mode < 2 { pass_if(mut r, 14) }
+    if h.mode == 0 { pass_if(mut r, 14) }
+    if take_bit(mut r) { if h.blocks == 1 { pass(mut r, 5) } else { for _ in 0..h.blocks { pass_if(mut r, 5) } } }
+}

@@ -1,7 +1,7 @@
-"""Makes sounds for the comparison of decoders: `sounds.py aac OUT SEED COUNT [FILE.aac...]`.
+"""Makes sounds for the comparison of decoders: `sounds.py aac OUT SEED COUNT [FILE.aac...]`, or `ac3` with its files.
 
 What it writes is a list of records, each after its length in 4 bytes: a byte that says what it is, then its content.
-0 is a configuration for a new decoder, 1 a frame for it, 2 a whole ADTS file, 3 nothing: the decoder forgets the
+0 is a configuration for a new decoder, 1 a frame for it, 2 a whole ADTS or AC-3 file, 3 nothing: the decoder forgets the
 frame before.
 """
 
@@ -361,5 +361,511 @@ def aac(out, seed, count, files):
             o.write(record(1, r.randbytes(r.randrange(200))))
 
 
+# AC-3 and E-AC-3. Only the last block of a frame has lines with numbers in them, as how many bits they take isn't known
+# here; the lines of the blocks before are all too quiet to be stored.
+
+KBPS = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+FULL = [2, 1, 2, 3, 3, 4, 4, 5]
+LOW, SHARED = 5, 6
+
+
+def ac3_size(rate, code):
+    kbps = KBPS[code >> 1]
+    return 2 * [kbps * 2, kbps * 96000 // 44100 + (code & 1), kbps * 3][rate]
+
+
+class Ac3:
+    def __init__(self, r):
+        self.r = r
+        # Whether a channel that isn't used may have kept a ratio, which counts when there should be none.
+        self.kept = False
+
+    def some(self, o, n, chance=0.2):
+        """A bit, and if it is set `n` more."""
+        on = self.r.random() < chance
+        o.put(on, 1)
+        if on:
+            o.put(self.r.randrange(1 << n), n)
+
+    def bits(self, o, n):
+        o.put(self.r.randrange(1 << n) if n else 0, n)
+
+    def more(self, o):
+        n = self.r.randrange(6)
+        on = self.r.random() < 0.1
+        o.put(on, 1)
+        if on:
+            o.put(n, 6)
+            o.put(self.r.randrange(1 << 8 * (n + 1)), 8 * (n + 1))
+
+    def info(self, o, mode, low, code, rate, version):
+        self.bits(o, 16)
+        o.put(rate, 2)
+        o.put(code, 6)
+        o.put(version, 5)
+        self.bits(o, 3)
+        o.put(mode, 3)
+        self.bits(o, (2 if mode & 1 and mode != 1 else 0) + (2 if mode & 4 else 0) + (2 if mode == 2 else 0))
+        o.put(low, 1)
+        for _ in range(2 if mode == 0 else 1):
+            self.bits(o, 5)
+            for n in (8, 8, 7):
+                self.some(o, n)
+        self.bits(o, 2)
+        self.some(o, 14)
+        self.some(o, 14)
+        self.more(o)
+
+    def extended_info(self, o, kind, program, words, rate, code, mode, low, version):
+        r = self.r
+        o.put(kind, 2)
+        o.put(program, 3)
+        o.put(words - 1, 11)
+        o.put(rate, 2)
+        o.put(code, 2)
+        o.put(mode, 3)
+        o.put(low, 1)
+        o.put(version, 5)
+        self.bits(o, 5)
+        self.some(o, 8)
+        if mode == 0:
+            self.bits(o, 5)
+            self.some(o, 8)
+        if kind == 1:
+            self.some(o, 16)
+        blocks = 6 if rate == 3 else [1, 2, 3, 6][code]
+        mixing = r.random() < 0.3
+        o.put(mixing, 1)
+        if mixing:
+            self.bits(o, (2 if mode > 2 else 0) + (6 if mode > 2 and mode & 1 else 0) + (6 if mode & 4 else 0))
+            if low:
+                self.some(o, 5)
+            if kind == 0:
+                for _ in range(3 if mode == 0 else 2):
+                    self.some(o, 6)
+                how = r.randrange(4)
+                o.put(how, 2)
+                if how == 3:
+                    n = r.randrange(4)
+                    o.put(n, 5)
+                    self.bits(o, 8 * (n + 2))
+                else:
+                    self.bits(o, [0, 5, 12][how])
+                for _ in range([2, 1, 0, 0, 0, 0, 0, 0][mode]):
+                    self.some(o, 14)
+                on = r.randrange(2)
+                o.put(on, 1)
+                if on and blocks == 1:
+                    self.bits(o, 5)
+                elif on:
+                    for _ in range(blocks):
+                        self.some(o, 5)
+        about = r.random() < 0.3
+        o.put(about, 1)
+        if about:
+            self.bits(o, 5 + (4 if mode == 2 else 0) + (2 if mode >= 6 else 0))
+            for _ in range(2 if mode == 0 else 1):
+                self.some(o, 8)
+            if rate < 3:
+                self.bits(o, 1)
+        if kind == 0 and blocks != 6:
+            self.bits(o, 1)
+        if kind == 2:
+            if blocks == 6:
+                self.bits(o, 6)
+            else:
+                self.some(o, 6)
+        self.more(o)
+        return blocks
+
+    def plan(self, o, kind, mode, low, blocks, words):
+        """What E-AC-3 says for all blocks."""
+        r, full = self.r, FULL[mode]
+        p = {}
+        each, hybrid = True, False
+        if blocks == 6:
+            each, hybrid = r.random() < 0.6, r.random() < 0.3
+            o.put(each, 1)
+            o.put(hybrid, 1)
+        p["ratios"] = r.randrange(3) if blocks == 1 else 1 if self.kept else r.choice([1, 2])
+        self.kept = self.kept and p["ratios"] != 1
+        o.put(p["ratios"], 2)
+        soft = r.random() < 0.2
+        o.put(soft, 1)
+        for name in "switches dithers allocation gains deltas skipped".split():
+            p[name] = r.randrange(2)
+            o.put(p[name], 1)
+        notched = r.random() < 0.5
+        o.put(notched, 1)
+        p["says"], p["coupled"] = [0] * 6, [0] * 6
+        if mode > 1:
+            for b in range(blocks):
+                p["says"][b] = 1 if b == 0 else r.random() < 0.3
+                if b:
+                    o.put(p["says"][b], 1)
+                p["coupled"][b] = r.randrange(2) if p["says"][b] else p["coupled"][b - 1]
+                if p["says"][b]:
+                    o.put(p["coupled"][b], 1)
+        s = p["strategies"] = [[0] * 7 for _ in range(6)]
+        if each:
+            for b in range(blocks):
+                for c in ([SHARED] if p["coupled"][b] else []) + list(range(full)):
+                    s[b][c] = r.choice([0, 1, 2, 3] if b == 0 else [0, 0, 1, 2, 3])
+                    o.put(s[b][c], 2)
+        else:
+            for c in ([SHARED] if any(p["coupled"]) else []) + list(range(full)):
+                n = r.randrange(32)
+                o.put(n, 5)
+                for b in range(6):
+                    s[b][c] = self.rows[n][b]
+        if low:
+            for b in range(blocks):
+                s[b][LOW] = r.randrange(2)
+                o.put(s[b][LOW], 1)
+        if kind == 0:
+            if blocks == 6:
+                self.bits(o, 5 * full)
+            else:
+                self.some(o, 5 * full)
+        if hybrid:
+            times = [sum(s[b][c] != 0 for b in range(6)) for c in range(6)]
+            shared = sum(bool(p["says"][b] or s[b][SHARED]) for b in range(6))
+            for on in [sum(map(bool, p["coupled"])) == 6 and shared == 1] + [t == 1 for t in times[:full]] + [low and times[LOW] == 1]:
+                if on:
+                    o.put(r.random() < 0.05, 1)
+        if p["ratios"] == 0:
+            self.ratio(o, True, 1)
+        if soft:
+            for _ in range(full):
+                self.some(o, 18)
+        if notched:
+            for _ in range(full):
+                self.some(o, 5, 0.6)
+        if blocks > 1:
+            self.some(o, (blocks - 1) * (4 + (words - 1).bit_length()))
+        p["unscaled"], p["unleaked"], p["high"] = [True] * 5, True, None
+        p["fresh"] = [True] * 5
+        return p
+
+    def ratio(self, o, loud, count, gains=False):
+        """How much better than the noise, for `count` channels. Without `loud` nothing is stored."""
+        r = self.r
+        o.put(r.choice([r.randrange(8, 30), r.randrange(64)]) if loud else 0, 6)
+        for _ in range(count):
+            fine = r.randrange(16) if loud else 0
+            o.put(fine, 4)
+            if gains:
+                self.bits(o, 3)
+            else:
+                self.kept = self.kept or fine != 0
+
+    def high(self, o, p, first, mode):
+        r, full = self.r, FULL[mode]
+        new = first or r.random() < 0.3
+        if not first:
+            o.put(new, 1)
+        if new:
+            on = r.random() < 0.6
+            o.put(on, 1)
+            if not on:
+                p["high"], p["fresh"] = None, [True] * 5
+                return
+            channels = [mode == 1 or r.random() < 0.7 for _ in range(full)]
+            if mode != 1:
+                for c in channels:
+                    o.put(c, 1)
+            code = r.randrange(8)
+            start = code + 2 if code < 6 else code * 2 - 3
+            ends = [e for e in range(8) if (e + 5 if e < 3 else e * 2 + 3) > start]
+            source = r.randrange(min(4, start))
+            end = r.choice(ends)
+            o.put(source, 2)
+            o.put(code, 3)
+            o.put(end, 3)
+            stop = end + 5 if end < 3 else end * 2 + 3
+            says = r.randrange(2)
+            o.put(says, 1)
+            joined = p.setdefault("joined", [i in (8, 10, 12, 14, 16) for i in range(17)])
+            if says:
+                for i in range(start + 1, stop):
+                    joined[i] = r.randrange(2)
+                    o.put(joined[i], 1)
+            p["high"] = (channels, code, start, 1 + sum(not joined[i] for i in range(start + 1, stop)))
+        if p["high"] is None:
+            return
+        channels, _, _, bands = p["high"]
+        for c in range(full):
+            if not channels[c]:
+                p["fresh"][c] = True
+                continue
+            new = p["fresh"][c] or r.random() < 0.4
+            if not p["fresh"][c]:
+                o.put(new, 1)
+            p["fresh"][c] = False
+            if new:
+                self.bits(o, 7)
+                for _ in range(bands):
+                    self.bits(o, 6)
+
+    def exponents(self, o, first, count):
+        r, v = self.r, first
+        for _ in range(count):
+            three = 0
+            for _ in range(3):
+                d = r.choice([0, 0, 0, 1, -1, 2, -2, 1 if v < 6 else -1])
+                if not 0 <= v + d <= 24:
+                    d = 0
+                v += d
+                three = three * 5 + d + 2
+            o.put(three, 7)
+
+    def block(self, o, b, last, mode, low, f, p):
+        r, full, first = self.r, FULL[mode], b == 0
+        chance = lambda x: r.random() < x
+        if not p or p["switches"]:
+            for _ in range(full):
+                o.put(chance(0.3), 1)
+        if not p or p["dithers"]:
+            for _ in range(full):
+                o.put(chance(0.7), 1)
+        for _ in range(2 if mode == 0 else 1):
+            self.some(o, 8)
+        if p:
+            self.high(o, p, first, mode)
+        high = p["high"] if p else None
+        # Coupling.
+        if p:
+            says, on = p["says"][b], p["coupled"][b]
+        else:
+            says = first or chance(0.2)
+            o.put(says, 1)
+            on = mode > 1 and chance(0.6)
+            if says:
+                o.put(on, 1)
+        if says:
+            f["coupled"] = on
+            if not on:
+                f["in"] = [False] * 5
+                if p:
+                    p["unscaled"], p["unleaked"], f["turns"] = [True] * 5, True, False
+            else:
+                if p:
+                    o.put(chance(0.01), 1)
+                if p and mode == 2:
+                    f["in"] = [True, True]
+                else:
+                    f["in"] = [chance(0.8) for _ in range(full)]
+                    for x in f["in"]:
+                        o.put(x, 1)
+                if mode == 2:
+                    f["turns"] = chance(0.5)
+                    o.put(f["turns"], 1)
+                if high:
+                    f["to"] = high[1] + 1 if high[1] < 6 else 2 * high[1] - 4
+                    f["from"] = r.randrange(f["to"])
+                    o.put(f["from"], 4)
+                else:
+                    f["from"] = r.randrange(16)
+                    end = r.randrange(max(0, f["from"] - 2), 16)
+                    f["to"] = end + 3
+                    o.put(f["from"], 4)
+                    o.put(end, 4)
+                sent = True
+                if p:
+                    sent = chance(0.5)
+                    o.put(sent, 1)
+                    joined = p.setdefault("parts", [i in (8, 10, 11, 13, 14, 15, 16, 17) for i in range(18)])
+                else:
+                    joined = [0] * 18
+                if sent:
+                    for i in range(f["from"] + 1, f["to"]):
+                        joined[i] = r.randrange(2)
+                        o.put(joined[i], 1)
+                f["scales"] = 1 + sum(not joined[i] for i in range(f["from"] + 1, f["to"]))
+        if f["coupled"]:
+            any_new = False
+            for c in range(full):
+                if not f["in"][c]:
+                    if p:
+                        p["unscaled"][c] = True
+                    continue
+                forced = p and p["unscaled"][c]
+                new = forced or first or chance(0.3)
+                if not forced:
+                    o.put(new, 1)
+                if p:
+                    p["unscaled"][c] = False
+                if new:
+                    any_new = True
+                    self.bits(o, 2)
+                    for _ in range(f["scales"]):
+                        self.bits(o, 8)
+            if mode == 2 and f["turns"] and any_new:
+                self.bits(o, f["scales"])
+        if mode == 2:
+            new = first or chance(0.3)
+            if not (p and first):
+                o.put(new, 1)
+            if new:
+                self.bits(o, ({0: 2, 1: 3, 2: 3}.get(f["from"], 4) if f["coupled"] else 3 if high and high[1] < 2 else 4))
+        # Exponents.
+        used = ([SHARED] if f["coupled"] else []) + list(range(full)) + ([LOW] if low else [])
+        strategy = {}
+        for c in used:
+            if p:
+                strategy[c] = p["strategies"][b][c]
+            else:
+                strategy[c] = r.randrange(2) if c == LOW else r.randrange(4)
+                if first and not strategy[c]:
+                    strategy[c] = 1
+                o.put(strategy[c], 1 if c == LOW else 2)
+        ends = {}
+        for c in range(full):
+            if not strategy[c]:
+                continue
+            if f["coupled"] and f["in"][c]:
+                ends[c] = 37 + 12 * f["from"]
+            elif high and high[0][c]:
+                ends[c] = 25 + 12 * high[2]
+            else:
+                n = r.choice([r.randrange(61), 60]) if r.random() > 0.002 else 61
+                o.put(n, 6)
+                ends[c] = (n + 12) * 3 + 37
+        for c in used:
+            if not strategy[c]:
+                continue
+            each = 1 << strategy[c] - 1
+            v = r.randrange(12) if c == SHARED else r.randrange(16)
+            o.put(v, 4)
+            if c == SHARED:
+                self.exponents(o, 2 * v, 12 * (f["to"] - f["from"]) // (3 * each))
+            elif c == LOW:
+                self.exponents(o, v, 2)
+            else:
+                self.exponents(o, v, (ends[c] - 4 + 3 * each) // (3 * each))
+                self.bits(o, 2)
+        # What can be heard.
+        if not p or p["allocation"]:
+            new = first or chance(0.3)
+            o.put(new, 1)
+            if new:
+                self.bits(o, 11)
+        if not p:
+            new = first or last
+            o.put(new, 1)
+            if new:
+                self.ratio(o, last, len(used), True)
+        else:
+            if p["ratios"]:
+                new = first or last or chance(0.1)
+                if not first:
+                    o.put(new, 1)
+                if new:
+                    self.ratio(o, last, 1 if p["ratios"] == 1 else len(used))
+            if p["gains"]:
+                new = chance(0.5)
+                o.put(new, 1)
+                if new:
+                    self.bits(o, 3 * len(used))
+            if p["kind"] == 0:
+                self.some(o, 10)
+        if f["coupled"]:
+            forced = p and p["unleaked"]
+            new = forced or first or chance(0.3)
+            if not forced:
+                o.put(new, 1)
+            if p:
+                p["unleaked"] = False
+            if new:
+                self.bits(o, 6)
+        if not p or p["deltas"]:
+            on = chance(0.3)
+            o.put(on, 1)
+            if on:
+                which = [r.choice([0, 1, 1, 2]) for c in used if c != LOW]
+                for w in which:
+                    o.put(w, 2)
+                for w in which:
+                    if w == 1:
+                        n = r.randrange(8)
+                        o.put(n, 3)
+                        for _ in range(n + 1):
+                            o.put(r.choice([r.randrange(8), r.randrange(32)]), 5)
+                            self.bits(o, 7)
+        if not p or p["skipped"]:
+            on = chance(0.1)
+            o.put(on, 1)
+            if on:
+                n = r.randrange(20)
+                o.put(n, 9)
+                self.bits(o, 8 * n)
+
+    def frame(self, extended, mode, low, rate):
+        """`rate` is 0 to 2, or in E-AC-3 up to 5 for a half of them."""
+        r = self.r
+        o = Bits()
+        o.put(0x0B77, 16)
+        f = {"coupled": False, "in": [False] * 5, "from": 0, "to": 0, "scales": 0, "turns": False}
+        if extended:
+            words = r.choice([2048, 2048, r.randrange(300, 2049)])
+            kind = r.choice([0, 0, 0, 2])
+            program = 0
+            if r.random() < 0.03:
+                kind, program = r.choice([(1, 0), (0, 1), (3, 0)])
+            code = rate - 3 if rate > 2 else r.randrange(4)
+            blocks = self.extended_info(o, kind, program, words, min(rate, 3), code, mode, low, r.choice([16, 16, 11, 14]))
+            p = self.plan(o, kind, mode, low, blocks, words)
+            p["kind"] = kind
+            size = 2 * words
+        else:
+            code = r.choice([37, 36, r.randrange(20, 38)])
+            size, blocks, p = ac3_size(rate, code), 6, None
+            self.info(o, mode, low, code, rate, r.choice([8, 8, 8, 6, 9, 10]))
+        for b in range(blocks):
+            self.block(o, b, b == blocks - 1, mode, low, f, p)
+        d = o.done()
+        return (d + r.randbytes(max(0, size - len(d))))[:size]
+
+
+def split_ac3(d):
+    at = 0
+    while at + 7 <= len(d):
+        n = 2 * ((d[at + 2] & 7) << 8 | d[at + 3]) + 2 if d[at + 5] >> 3 > 10 else ac3_size(d[at + 4] >> 6, d[at + 4] & 63)
+        yield d[at : at + n]
+        at += n
+
+
+def ac3(out, seed, count, files):
+    r = random.Random(seed)
+    make = Ac3(r)
+    t = (SOURCE.parents[1] / "ac3/src/eac3.rs").read_text()
+    make.rows = [[int(x) for x in row.split(", ")] for row in re.findall(r"\[(\d, \d, \d, \d, \d, \d)\]", t)]
+    real = [list(split_ac3(Path(f).read_bytes())) for f in files]
+    with open(out, "wb") as o:
+        for f in files:
+            o.write(record(2, Path(f).read_bytes()))
+        for i in range(count):
+            extended, mode, low = r.random() < 0.6, r.randrange(8), r.randrange(2)
+            rate = r.randrange(6 if extended else 3)
+            made = [make.frame(extended, mode, low, rate) for _ in range(4)]
+            o.write(record(0, b""))
+            o.writelines(record(1, x) for x in made)
+            # Another kind between, then damaged ones.
+            if r.random() < 0.2:
+                o.write(record(1, make.frame(not extended, mode, low, rate % 3)))
+            for x in made:
+                o.write(record(1, damage(r, x) if r.random() < 0.7 else x))
+                if r.random() < 0.1:
+                    o.write(record(3, b""))
+            if real:
+                frames = r.choice(real)
+                at = r.randrange(max(1, len(frames) - 4))
+                for x in frames[at : at + 4]:
+                    o.write(record(1, damage(r, x) if r.random() < 0.7 else x))
+            x = bytearray(r.randbytes(r.randrange(400)))
+            x[:2] = b"\x0b\x77"
+            o.write(record(1, x))
+
+
 if __name__ == "__main__":
-    {"aac": aac}[sys.argv[1]](sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])
+    {"aac": aac, "ac3": ac3}[sys.argv[1]](sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])

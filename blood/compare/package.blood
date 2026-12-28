@@ -2,5 +2,5 @@
 Package {
     name: "compare"
     caps: [.Fs, .Stdio, .Env]
-    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }, Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }]
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }, Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }, Dep { name: "ac3", source: .Path { path: "../ac3" }, caps: [] }]
 }

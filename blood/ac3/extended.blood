@@ -1,0 +1,221 @@
+/// What E-AC-3 says for a whole frame (ATSC A/52:2012, E2.2.3), and how it makes high sounds of low ones (E3.6).
+///
+/// Ported from `crates/ac3/src/eac3.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace ac3
+
+/// How the blocks of a frame are stored. AC-3 has no such thing: for it, this is as if the blocks said everything.
+struct Plan {
+    extended: bool = false
+    kind: u8 = 0
+    // Which parts blocks have.
+    has_switches: bool = true
+    has_dithers: bool = true
+    has_allocation: bool = true
+    has_gains: bool = true
+    has_deltas: bool = true
+    has_skipped: bool = true
+    /// 0 if one signal to noise ratio is for all blocks, 1 if one is for all channels.
+    ratios: u8 = 2
+    coarse: i32 = 0
+    fine: i32 = 0
+    /// Whether each block says anew if channels are coupled, and if they are.
+    says_coupled: [bool; 6] = [false; 6]
+    coupled: [bool; 6] = [false; 6]
+    /// How exponents are stored, by block, for each channel as in `Frame`.
+    strategies: Vec<[u8; 7]> = []
+    /// Which channels haven't had a scale for the coupled lines yet, and whether that has had no leak.
+    unscaled: [bool; 5] = [true; 5]
+    unleaked: bool = true
+    /// Which parts of the coupled lines share a scale with the one before.
+    joined: [bool; 18] = [false, false, false, false, false, false, false, false, true, false, true, true, false, true, true, true, true, true]
+    high: High = High {}
+}
+
+fn Plan.read(mut r: container.BitReader, h: Head) -> Plan fails { Error } {
+    let (full, blocks, six) = (FULL[h.mode.to_u64()], h.blocks.to_u64(), h.blocks == 6)
+    let each = !six || take_bit(mut r)
+    let hybrid = six && take_bit(mut r)
+    let ratios = take(mut r, 2).to_u8()
+    if ratios == 3 { fail Error.Frame { message: "reserved SNR offset strategy" } }
+    let softened = take_bit(mut r)
+    let p = Plan { extended: true, kind: h.kind, ratios, has_switches: take_bit(mut r), has_dithers: take_bit(mut r), has_allocation: take_bit(mut r), has_gains: take_bit(mut r), has_deltas: take_bit(mut r), has_skipped: take_bit(mut r), strategies: [[0u8; 7] for _ in 0..6] }
+    let notched = take_bit(mut r)
+    if h.mode > 1 {
+        for b in 0..blocks {
+            p.says_coupled[b] = b == 0 || take_bit(mut r)
+            p.coupled[b] = if p.says_coupled[b] { take_bit(mut r) } else { p.coupled[b - 1] }
+        }
+    }
+    let coupled: u64 = 0
+    for on in p.coupled { if on { coupled += 1 } }
+    if each {
+        for b in 0..blocks {
+            if p.coupled[b] { p.strategies[b][SHARED] = take(mut r, 2).to_u8() }
+            for c in 0..full { p.strategies[b][c] = take(mut r, 2).to_u8() }
+        }
+    } else {
+        // One number for all six blocks.
+        if coupled > 0 {
+            let s = STRATEGIES[take(mut r, 5).to_u64()]
+            for b in 0..6 { p.strategies[b][SHARED] = s[b] }
+        }
+        for c in 0..full {
+            let s = STRATEGIES[take(mut r, 5).to_u64()]
+            for b in 0..6 { p.strategies[b][c] = s[b] }
+        }
+    }
+    if h.low { for b in 0..blocks { p.strategies[b][LOW] = take(mut r, 1).to_u8() } }
+    // For turning it into AC-3.
+    if h.kind == 0 && (six || take_bit(mut r)) { pass(mut r, 5 * full) }
+    if hybrid {
+        // Channels whose exponents are sent once can be stored in another way.
+        let times: u64 = 0
+        for b in 0..6 { if p.says_coupled[b] || p.strategies[b][SHARED] != 0 { times += 1 } }
+        if coupled == 6 && times == 1 && take_bit(mut r) { fail Error.Unsupported { what: "E-AC-3 adaptive hybrid transform" } }
+        for c in 0..6 {
+            if c >= full && c != LOW { continue }
+            let times: u64 = 0
+            for b in 0..6 { if p.strategies[b][c] != 0 { times += 1 } }
+            if times == 1 && take_bit(mut r) { fail Error.Unsupported { what: "E-AC-3 adaptive hybrid transform" } }
+        }
+    }
+    if ratios == 0 {
+        p.coarse = take(mut r, 6).to_i32()
+        p.fine = take(mut r, 4).to_i32()
+    }
+    // Noise before a sudden sound could be made less. It isn't.
+    if softened { for _ in 0..full { pass_if(mut r, 18) } }
+    if notched { for c in 0..full { if take_bit(mut r) { p.high.notches[c] = take(mut r, 5).to_i32() } } }
+    if blocks > 1 && take_bit(mut r) {
+        // Where each block starts.
+        let words = h.size / 2 - 1
+        pass(mut r, (blocks - 1) * (4 + 64 - words.leading_zeros()))
+    }
+    p
+}
+
+/// How the high lines are made of the ones below. They come in parts of 12 lines, from line 25 on.
+struct High {
+    on: bool = false
+    channels: [bool; 5] = [false; 5]
+    /// The number that says where it starts.
+    code: u64 = 0
+    /// The part that is copied from on, the first that is made, and where that ends.
+    source: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+    /// Which parts share a scale with the one before.
+    joined: [bool; 17] = [false, false, false, false, false, false, false, false, true, false, true, false, true, false, true, false, true]
+    /// Lines for each scale.
+    sizes: Vec<u64> = []
+    unscaled: [bool; 5] = [true; 5]
+    /// For each channel, 17 of each: how loud, how much noise is in it, and how much of the copied lines.
+    scales: Vec<f32> = std.Vec.filled(85, 0.0f32)
+    noises: Vec<f32> = std.Vec.filled(85, 0.0f32)
+    copies: Vec<f32> = std.Vec.filled(85, 1.0f32)
+    /// How much less there is where copies begin, or -1.
+    notches: [i32; 5] = [-1; 5]
+}
+
+fn line_of(part: u64) -> u64 { 25 + 12 * part }
+
+fn High.first_line(x: High) -> u64 { line_of(x.from) }
+
+/// Reads what a block says about it.
+fn High.read(mut x: High, mut r: container.BitReader, first: bool, mode: u8) fails { Error } {
+    let full = FULL[mode.to_u64()]
+    if first || take_bit(mut r) {
+        x.on = take_bit(mut r)
+        if !x.on {
+            x.channels = [false; 5]
+            x.unscaled = [true; 5]
+            return
+        }
+        for c in 0..full { x.channels[c] = mode == 1 || take_bit(mut r) }
+        x.source = take(mut r, 2).to_u64()
+        x.code = take(mut r, 3).to_u64()
+        let end = take(mut r, 3).to_u64()
+        x.from = if x.code < 6 { x.code + 2 } else { x.code * 2 - 3 }
+        x.to = if end < 3 { end + 5 } else { end * 2 + 3 }
+        if take_bit(mut r) { for i in x.from + 1..std.num.max<u64>(x.to, x.from + 1) { x.joined[i] = take_bit(mut r) } }
+        if x.from >= x.to { fail Error.Frame { message: "spectral extension ends before it begins" } }
+        if x.source >= x.from { fail Error.Frame { message: "spectral extension copies from above its start" } }
+        x.sizes = [12]
+        for i in x.from + 1..x.to { if x.joined[i] { x.sizes[x.sizes.len() - 1] += 12 } else { x.sizes.push(12) } }
+    }
+    if !x.on { return }
+    for c in 0..full {
+        if !x.channels[c] {
+            x.unscaled[c] = true
+            continue
+        }
+        let new = x.unscaled[c] || take_bit(mut r)
+        x.unscaled[c] = false
+        if !new { continue }
+        let clean = take(mut r, 5).to_f32() / 32.0
+        let less = 3 * take(mut r, 2)
+        let (at, end) = (x.first_line().to_f32(), line_of(x.to).to_f32())
+        for i in 0..x.sizes.len() {
+            let e = take(mut r, 4)
+            let m = take(mut r, 2).to_f32()
+            x.scales[c * 17 + i] = (if e == 15 { m / 4.0 } else { (m + 4.0) / 8.0 }) * power(e + less)
+            // The higher, the more noise.
+            let size = x.sizes[i].to_f32()
+            let noise = std.num.clamp<f32>((at + 0.5 * size) / end - clean, 0.0, 1.0)
+            x.noises[c * 17 + i] = std.f32.sqrt(noise)
+            x.copies[c * 17 + i] = std.f32.sqrt(1.0 - noise)
+            at += size
+        }
+    }
+}
+
+/// Makes the high lines of a channel.
+fn High.fill(x: High, c: u64, mut lines: Vec<f32>, mut dither: u32) {
+    let (start, end) = (line_of(x.source), x.first_line())
+    // Copies what is below, from the start again if a band doesn't fit.
+    let wrapped: Vec<bool> = []
+    let (from, to) = (start, end)
+    for size in x.sizes {
+        wrapped.push(from + size > end)
+        if from + size > end { from = start }
+        for _ in 0..size {
+            if from == end { from = start }
+            lines[to] = lines[from]
+            to += 1
+            from += 1
+        }
+    }
+    let loud: Vec<f32> = []
+    let at = end
+    for size in x.sizes {
+        let sum: f32 = 0.0
+        for i in at..at + size { sum += lines[i] * lines[i] }
+        loud.push(std.f32.sqrt(sum / size.to_f32()))
+        at += size
+    }
+    if x.notches[c] >= 0 {
+        at = end
+        for b in 0..x.sizes.len() {
+            if b == 0 || wrapped[b] {
+                for k in 0..5u64 {
+                    // 1, 2, 3, 2, 1: most in the middle, which is where copies meet.
+                    let depth = if k < 3 { k + 1 } else { 5 - k }
+                    lines[at + k - 2] = lines[at + k - 2] * std.f64.exp2(-((x.notches[c] + 1).to_f64() * depth.to_f64() / 15.0)).to_f32()
+                }
+            }
+            at += x.sizes[b]
+        }
+    }
+    at = end
+    for b in 0..x.sizes.len() {
+        let noise = loud[b] * x.noises[c * 17 + b]
+        let copy = x.copies[c * 17 + b]
+        let scale = x.scales[c * 17 + b] * 32.0
+        for i in at..at + x.sizes[b] {
+            // Noise whose mean square is 1.
+            let n = next_dither(mut dither) * (std.f32.sqrt(3.0) / 0.707)
+            lines[i] = (lines[i] * copy + n * noise) * scale
+        }
+        at += x.sizes[b]
+    }
+}
