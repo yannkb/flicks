@@ -1,0 +1,68 @@
+/// Where the readers get their bytes from, and how they fail.
+///
+/// Ported from `crates/container/src/isobmff/{source,error}.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The source couldn't be read.
+    Io { message: str }
+    /// It ended before all of this was read.
+    Truncated { what: str }
+    /// It can't be as it says.
+    Invalid { message: str }
+    /// Right, but nothing here can read it.
+    Unsupported { what: str }
+    /// More of this than the size of the file allows.
+    TooLarge { what: str }
+    /// A film without the box that describes it.
+    NoMoov
+    NoSuchTrack { index: u64 }
+    NoSuchSample { index: u64 }
+    /// Asked to write what can't be written.
+    Write { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { message } => "I/O error: $message"
+        .Truncated { what } => "truncated data while reading $what"
+        .Invalid { message } => "invalid data: $message"
+        .Unsupported { what } => "unsupported: $what"
+        .TooLarge { what } => "size limit exceeded: $what"
+        .NoMoov => "no moov box found"
+        .NoSuchTrack { index } => "track index $index out of range"
+        .NoSuchSample { index } => "sample index $index out of range"
+        .Write { message } => "muxer: $message"
+    }
+}
+
+/// Bytes that can be read at any place: a file, memory, or something far away.
+pub service Source {
+    fn size() -> u64
+    /// Exactly `count` bytes from `at` on.
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { Error }
+}
+
+pub layer Source.Memory(data: [u8]): Source {
+    fn size() -> u64 { data.len() }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { Error } {
+        if at > data.len() || count > data.len() - at { fail Error.Io { message: "read past the end" } }
+        data[at..at + count].to_vec()
+    }
+}
+
+/// `length` is what the file has when it is opened.
+pub layer Source.File(fd: std.os.Fd, length: u64): Source needs { std.sys.Fs } {
+    fn size() -> u64 { length }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { Error } {
+        try { std.sys.Fs.read_exact_at(fd, at, count)? } catch { std.sys.IoError { kind, .. } => fail Error.Io { message: "$kind" } }
+    }
+}
+
+/// `count` bytes from `at` on, after a look at how many there are, so that a false size takes no memory.
+pub fn read_range(at: u64, count: u64) -> Vec<u8> needs { Source } fails { Error } {
+    let size = Source.size()
+    if at > size || count > size - at { fail Error.Truncated { what: "sample data" } }
+    Source.read_at(at, count)?
+}

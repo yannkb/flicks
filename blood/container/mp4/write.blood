@@ -1,0 +1,667 @@
+/// Writes MP4 and MOV films, whole or in fragments. They are made in memory.
+///
+/// Ported from `crates/container/src/isobmff/mux.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mp4
+
+@derive(Copy, Eq, Show)
+pub enum Brand {
+    Mp4
+    /// MP4 in fragments, for streaming.
+    Cmaf
+    Mov
+}
+
+/// What to write in general.
+pub struct Plan {
+    brand: Brand
+    /// Units of time a second of the film has.
+    timescale: u32 = 1000
+    /// Titles and the like, under names such as `©nam`.
+    metadata: Vec<(str, str)> = []
+}
+
+/// What to write for a track.
+@derive(Eq, Show)
+pub struct TrackPlan {
+    entry: Entry
+    /// Units of time a second has. Sound that isn't compressed has one for each of its samples.
+    timescale: u32
+    language: str = "und"
+    /// Goes before `start`.
+    edits: Vec<Edit> = []
+    /// Shows the track from this time on.
+    start: Option<i64> = .None
+    name: Option<str> = .None
+}
+
+/// A picture or piece of sound to write.
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    size: u64
+    /// Of no use for sound that isn't compressed.
+    duration: u32
+    /// How much later than decoded it shows.
+    shift: i32 = 0
+    is_sync: bool = true
+}
+
+@derive(Copy, Eq)
+enum Role { Video, Audio, Timecode, Other }
+
+fn Entry.role(e: Entry) -> Role { if e.codec is .Timecode(_) { .Timecode } else if e.video.is_some() { .Video } else if e.audio.is_some() { .Audio } else { .Other } }
+
+/// A chunk of a track that isn't compressed is no larger, as with ffmpeg. Readers take it for one sample.
+const PCM_CHUNK: u64 = 1_048_576
+
+/// A track that is being written.
+struct Written {
+    plan: TrackPlan
+    id: u32
+    role: Role
+    /// Bytes of one sample of all channels, for sound that isn't compressed.
+    frame: Option<u32>
+    durations: Vec<(u32, u32)> = []
+    shifts: Vec<(u32, u32)> = []
+    sizes: Vec<u32> = []
+    count: u64 = 0
+    sync: Vec<u32> = []
+    all_sync: bool = true
+    /// Where each chunk starts in the media, and how many samples it has.
+    chunks: Vec<(u64, u32)> = []
+    duration: u64 = 0
+    /// When the last one shown ends.
+    shown: u64 = 0
+    /// The timecode track that belongs to it.
+    timecode: Option<u32> = .None
+    /// Which track it counts, for a timecode track, and from which picture on.
+    counts: Option<(u64, u32)> = .None
+}
+
+/// Adds `count` times the same value to a table.
+fn add_run(mut runs: Vec<(u32, u32)>, count: u64, value: u32) {
+    let left = count
+    let n = runs.len()
+    if n > 0 && runs[n - 1].1 == value {
+        let more = std.num.min<u64>(left, (std.u32.MAX - runs[n - 1].0).to_u64())
+        runs[n - 1].0 += more.to_u32()
+        left -= more
+    }
+    while left > 0 {
+        let more = std.num.min<u64>(left, std.u32.MAX_U64)
+        runs.push((more.to_u32(), value))
+        left -= more
+    }
+}
+
+/// Adds `count` samples of `size` bytes, no more than `most` to a chunk. Those that `follow` the last chunk go into it.
+fn Written.add_chunks(mut t: Written, offset: u64, count: u64, size: u64, follow: bool, most: u32) {
+    let at = offset
+    let left = count
+    let n = t.chunks.len()
+    if follow && n > 0 {
+        let more = std.num.min<u64>(left, most.saturating_sub(t.chunks[n - 1].1).to_u64())
+        t.chunks[n - 1].1 += more.to_u32()
+        left -= more
+        at += more * size
+    }
+    while left > 0 {
+        let more = std.num.min<u64>(left, most.to_u64())
+        t.chunks.push((at, more.to_u32()))
+        left -= more
+        at += more * size
+    }
+}
+
+fn Written.edits(t: Written, timescale: u32) -> Vec<Edit> {
+    if !t.plan.edits.is_empty() { return t.plan.edits.clone() }
+    let .Some(start) = t.plan.start else { return [] }
+    let left = std.num.max<u64>(t.shown, t.duration).saturating_sub(std.num.max<i64>(start, 0).to_u64())
+    [Edit { duration: scaled(left, t.plan.timescale, timescale), start, rate: 0x10000 }]
+}
+
+fn Written.film_duration(t: Written, timescale: u32) -> u64 {
+    let edits = t.edits(timescale)
+    if edits.is_empty() { return scaled(t.duration, t.plan.timescale, timescale) }
+    let sum: u64 = 0
+    for e in edits { sum = sum.saturating_add(e.duration) }
+    sum
+}
+
+/// `n` in other units, or the most there is.
+fn scaled(n: u64, from: u32, to: u32) -> u64 {
+    let (high, low) = rescale(0, n, from, to)
+    if high > 0 { std.u64.MAX } else { low }
+}
+
+fn pack_language(code: str) -> u16 {
+    if code.len() != 3 { return 0x55C4 }
+    let n: u16 = 0
+    for i in 0..3 {
+        if code.byte(i) < 'a' || code.byte(i) > 'z' { return 0x55C4 }
+        n = n << 5 | (code.byte(i) - 0x60).to_u16()
+    }
+    n
+}
+
+/// The bytes of one sample for sound that isn't compressed, once it is sure that the track can be written.
+fn TrackPlan.check(p: TrackPlan) -> Option<u32> fails { container.Error } {
+    if p.timescale == 0 { fail container.Error.Write { message: "timescale must be non-zero" } }
+    if p.entry.codec is .Pcm(c) {
+        if c.bits == 0 || c.channels == 0 { fail container.Error.Write { message: "PCM needs bits and channels" } }
+        if (c.sample_rate - p.timescale.to_f64()).abs() > 0.5 { fail container.Error.Write { message: "PCM track timescale must equal the sample rate" } }
+        return .Some(c.bytes_per_frame())
+    }
+    .None
+}
+
+fn put_matrix(mut b: std.bytes.Bytes) { for x in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] { b.push_u32_be(x) } }
+
+/// A number that takes 4 bytes, or 8 in version 1 of a box.
+fn put_long(mut b: std.bytes.Bytes, n: u64, long: bool) { if long { b.push_u64_be(n) } else { b.push_u32_be(n.to_u32()) } }
+
+fn put_ftyp(mut b: std.bytes.Bytes, brand: Brand) {
+    let at = begin(mut b, "ftyp")
+    match brand {
+        .Cmaf => {
+            b.push_str("iso6")
+            b.push_u32_be(1)
+            b.push_str("iso6cmfcmp41")
+        }
+        .Mp4 => {
+            b.push_str("isom")
+            b.push_u32_be(0x200)
+            b.push_str("isomiso2avc1mp41mp42")
+        }
+        .Mov => {
+            b.push_str("qt  ")
+            b.push_u32_be(0x200)
+            b.push_str("qt  ")
+        }
+    }
+    close(mut b, at)
+}
+
+fn put_mvhd(mut b: std.bytes.Bytes, timescale: u32, duration: u64, next: u64) {
+    let long = duration > std.u32.MAX_U64
+    let at = begin_full(mut b, "mvhd", if long { 1 } else { 0 }, 0)
+    zeros(mut b, if long { 16 } else { 8 })
+    b.push_u32_be(timescale)
+    put_long(mut b, duration, long)
+    b.push_u32_be(0x10000)
+    b.push_u16_be(0x100)
+    zeros(mut b, 10)
+    put_matrix(mut b)
+    zeros(mut b, 24)
+    b.push_u32_be(next.to_u32())
+    close(mut b, at)
+}
+
+/// `base` is where the media starts in the file.
+fn Written.write(t: Written, mut b: std.bytes.Bytes, timescale: u32, quicktime: bool, base: u64, far: bool) fails { container.Error } {
+    let trak = begin(mut b, "trak")
+    let duration = t.film_duration(timescale)
+    let long = duration > std.u32.MAX_U64
+    let at = begin_full(mut b, "tkhd", if long { 1 } else { 0 }, 3)
+    zeros(mut b, if long { 16 } else { 8 })
+    b.push_u32_be(t.id)
+    b.push_u32_be(0)
+    put_long(mut b, duration, long)
+    zeros(mut b, 12)
+    b.push_u16_be(if t.role == .Audio { 0x100 } else { 0 })
+    b.push_u16_be(0)
+    put_matrix(mut b)
+    let width: u64 = 0
+    let height: u64 = 0
+    if t.plan.entry.video is .Some(v) {
+        height = v.height.to_u64()
+        width = v.width.to_u64()
+        if v.pixel_aspect is .Some(p) && p.0 > 0 && p.1 > 0 { width = width * p.0.to_u64() / p.1.to_u64() }
+    }
+    b.push_u32_be((width & 0xFFFF).to_u32() << 16)
+    b.push_u32_be(height.to_u32() << 16)
+    close(mut b, at)
+    let edits = t.edits(timescale)
+    if !edits.is_empty() {
+        let edts = begin(mut b, "edts")
+        let wide = false
+        for e in edits { if e.duration > std.u32.MAX_U64 || e.start > std.i32.MAX.to_i64() || e.start < std.i32.MIN.to_i64() { wide = true } }
+        let list = begin_full(mut b, "elst", if wide { 1 } else { 0 }, 0)
+        b.push_u32_be(edits.len().to_u32())
+        for e in edits {
+            put_long(mut b, e.duration, wide)
+            put_long(mut b, e.start.to_u64(), wide)
+            b.push_u32_be(e.rate.to_u32())
+        }
+        close(mut b, list)
+        close(mut b, edts)
+    }
+    if t.timecode is .Some(id) {
+        let tref = begin(mut b, "tref")
+        let x = begin(mut b, "tmcd")
+        b.push_u32_be(id)
+        close(mut b, x)
+        close(mut b, tref)
+    }
+    let mdia = begin(mut b, "mdia")
+    let longer = t.duration > std.u32.MAX_U64
+    at = begin_full(mut b, "mdhd", if longer { 1 } else { 0 }, 0)
+    zeros(mut b, if longer { 16 } else { 8 })
+    b.push_u32_be(t.plan.timescale)
+    put_long(mut b, t.duration, longer)
+    b.push_u16_be(pack_language(t.plan.language))
+    b.push_u16_be(0)
+    close(mut b, at)
+    let (handler, usual) = match t.role {
+        .Video => ("vide", "VideoHandler")
+        .Audio => ("soun", "SoundHandler")
+        .Timecode => ("tmcd", "TimeCodeHandler")
+        .Other => ("meta", "MetaHandler")
+    }
+    let name = if t.plan.name is .Some(n) { n.clone() } else { usual }
+    at = begin_full(mut b, "hdlr", 0, 0)
+    if quicktime { b.push_str("mhlr") } else { b.push_u32_be(0) }
+    b.push_str(handler)
+    zeros(mut b, 12)
+    if quicktime {
+        let n = std.num.min<u64>(name.len(), 255)
+        b.push_byte(n.to_u8())
+        b.push_str_range(name, 0, n)
+    } else {
+        b.push_str(name)
+        b.push_byte(0)
+    }
+    close(mut b, at)
+    let minf = begin(mut b, "minf")
+    t.role.write_header(mut b)
+    if quicktime {
+        at = begin_full(mut b, "hdlr", 0, 0)
+        b.push_str("dhlrurl ")
+        zeros(mut b, 13)
+        close(mut b, at)
+    }
+    // All of the media is in this file.
+    let dinf = begin(mut b, "dinf")
+    let dref = begin_full(mut b, "dref", 0, 0)
+    b.push_u32_be(1)
+    at = begin_full(mut b, "url ", 0, 1)
+    close(mut b, at)
+    close(mut b, dref)
+    close(mut b, dinf)
+    t.write_table(mut b, quicktime, base, far)?
+    close(mut b, minf)
+    close(mut b, mdia)
+    close(mut b, trak)
+}
+
+fn Role.write_header(r: Role, mut b: std.bytes.Bytes) {
+    match r {
+        .Video => {
+            let at = begin_full(mut b, "vmhd", 0, 1)
+            zeros(mut b, 8)
+            close(mut b, at)
+        }
+        .Audio => leaf(mut b, "smhd", [0u8, 0, 0, 0, 0, 0, 0, 0])
+        .Timecode => {
+            let gmhd = begin(mut b, "gmhd")
+            let at = begin_full(mut b, "gmin", 0, 0)
+            for x in [0x40u16, 0x8000, 0x8000, 0x8000, 0, 0] { b.push_u16_be(x) }
+            close(mut b, at)
+            let tmcd = begin(mut b, "tmcd")
+            at = begin_full(mut b, "tcmi", 0, 0)
+            for x in [0u16, 0, 12, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0] { b.push_u16_be(x) }
+            b.push_byte(0)
+            close(mut b, at)
+            close(mut b, tmcd)
+            close(mut b, gmhd)
+        }
+        .Other => leaf(mut b, "nmhd", [0u8, 0, 0, 0])
+    }
+}
+
+fn put_pairs(mut b: std.bytes.Bytes, kind: str, version: u8, pairs: Vec<(u32, u32)>) {
+    let at = begin_full(mut b, kind, version, 0)
+    b.push_u32_be(pairs.len().to_u32())
+    for p in pairs {
+        b.push_u32_be(p.0)
+        b.push_u32_be(p.1)
+    }
+    close(mut b, at)
+}
+
+fn Written.write_table(t: Written, mut b: std.bytes.Bytes, quicktime: bool, base: u64, far: bool) fails { container.Error } {
+    let stbl = begin(mut b, "stbl")
+    let at = begin_full(mut b, "stsd", 0, 0)
+    b.push_u32_be(1)
+    t.plan.entry.write(mut b, quicktime)?
+    close(mut b, at)
+    put_pairs(mut b, "stts", 0, t.durations)
+    let (shifted, back) = (false, false)
+    for s in t.shifts {
+        if s.1 != 0 { shifted = true }
+        if s.1.to_i32() < 0 { back = true }
+    }
+    if shifted { put_pairs(mut b, "ctts", if back { 1 } else { 0 }, t.shifts) }
+    if !t.all_sync {
+        at = begin_full(mut b, "stss", 0, 0)
+        b.push_u32_be(t.sync.len().to_u32())
+        for s in t.sync { b.push_u32_be(s) }
+        close(mut b, at)
+    }
+    at = begin_full(mut b, "stsc", 0, 0)
+    let count_at = b.len()
+    b.push_u32_be(0)
+    let runs: u32 = 0
+    for i in 0..t.chunks.len() {
+        if i > 0 && t.chunks[i - 1].1 == t.chunks[i].1 { continue }
+        runs += 1
+        b.push_u32_be(i.to_u32() + 1)
+        b.push_u32_be(t.chunks[i].1)
+        b.push_u32_be(1)
+    }
+    b.put_u32_be(count_at, runs)
+    close(mut b, at)
+    if t.count > std.u32.MAX_U64 { fail too_many() }
+    // Size 0 for all means that a table follows, so empty samples need one.
+    let same = t.frame ?? (if t.sizes.is_empty() { 0 } else { t.sizes[0] })
+    if t.frame.is_none() { for s in t.sizes { if s != same { same = 0 } } }
+    at = begin_full(mut b, "stsz", 0, 0)
+    b.push_u32_be(same)
+    b.push_u32_be(t.count.to_u32())
+    if same == 0 && t.frame.is_none() { for s in t.sizes { b.push_u32_be(s) } }
+    close(mut b, at)
+    let long = far
+    for c in t.chunks { if c.0 + base > std.u32.MAX_U64 { long = true } }
+    at = begin_full(mut b, if long { "co64" } else { "stco" }, 0, 0)
+    b.push_u32_be(t.chunks.len().to_u32())
+    for c in t.chunks { put_long(mut b, c.0 + base, long) }
+    close(mut b, at)
+    close(mut b, stbl)
+}
+
+fn too_many() -> container.Error { container.Error.Write { message: "more than 2^32 - 1 samples in one track" } }
+
+fn put_udta(mut b: std.bytes.Bytes, metadata: Vec<(str, str)>) {
+    let udta: Option<u64> = .None
+    for m in metadata {
+        // `©`, which takes 2 bytes, and 3 letters.
+        if m.0.len() != 5 || !m.0.starts_with("©") { continue }
+        if udta.is_none() { udta = .Some(begin(mut b, "udta")) }
+        let at = begin_code(mut b, FourCc { code: 0xA900_0000 | m.0.byte(2).to_u32() << 16 | m.0.byte(3).to_u32() << 8 | m.0.byte(4).to_u32() })
+        let n = std.num.min<u64>(m.1.len(), 65535)
+        b.push_u16_be(n.to_u16())
+        b.push_u16_be(0x55C4)
+        b.push_str_range(m.1, 0, n)
+        close(mut b, at)
+    }
+    if udta is .Some(at) { close(mut b, at) }
+}
+
+/// Writes a film with one description for all of it.
+pub struct FilmWriter {
+    priv plan: Plan
+    priv tracks: Vec<Written> = []
+    priv media: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The track that was written to last.
+    priv last: Option<u64> = .None
+}
+
+pub fn FilmWriter.new(move plan: Plan) -> FilmWriter { FilmWriter { plan } }
+
+/// Says which track it is. In the file it has the number after that.
+pub fn FilmWriter.add_track(mut w: FilmWriter, move plan: TrackPlan) -> u64 fails { container.Error } {
+    let frame = plan.check()?
+    let role = plan.entry.role()
+    w.tracks.push(Written { id: w.tracks.len().to_u32() + 1, role, frame, plan })
+    w.tracks.len() - 1
+}
+
+/// Another entry for a track, as some codecs know all of it only at the end. Its codec has to be the same, as has the
+/// size of its samples when it isn't compressed.
+pub fn FilmWriter.replace_entry(mut w: FilmWriter, track: u64, move entry: Entry) fails { container.Error } {
+    if track >= w.tracks.len() { fail .NoSuchTrack { index: track } }
+    let old = w.tracks[track].plan.entry.clone()
+    let frame = w.tracks[track].frame
+    let named = entry.codec is .ProRes || entry.codec is .Jpeg || entry.codec is .Dnx || entry.codec is .Unknown { .. }
+    let same = entry.role() == old.role() && entry.codec.name() == old.codec.name() && (!named || entry.format == old.format)
+    let plan = TrackPlan { entry, timescale: w.tracks[track].plan.timescale }
+    if !same || plan.check()? != frame { fail container.Error.Write { message: "replacement sample entry changes the track's codec or PCM layout" } }
+    w.tracks[track].plan.entry = plan.entry
+}
+
+/// A track that counts the pictures of another, from `start` on. It has one sample, which is written at the end.
+pub fn FilmWriter.add_timecode(mut w: FilmWriter, video: u64, move t: Timecode, start: u32) -> u64 fails { container.Error } {
+    if video >= w.tracks.len() { fail .NoSuchTrack { index: video } }
+    if t.timescale == 0 || t.frame_duration == 0 || t.frames_per_second == 0 { fail container.Error.Write { message: "timecode needs timescale, frame duration and fps" } }
+    let timescale = t.timescale
+    let i = w.add_track(TrackPlan { entry: Entry { format: FourCc.of("tmcd"), data_reference: 1, codec: .Timecode(t) }, timescale })?
+    w.tracks[i].counts = .Some((video, start))
+    w.tracks[video].timecode = .Some(w.tracks[i].id)
+    i
+}
+
+/// Adds a sample, in the order they are decoded in. Sound that isn't compressed may have any number of them at once.
+pub fn FilmWriter.write(mut w: FilmWriter, track: u64, data: [u8], duration: u32, shift: i32, is_sync: bool) fails { container.Error } {
+    if track >= w.tracks.len() { fail .NoSuchTrack { index: track } }
+    if w.tracks[track].counts.is_some() { fail container.Error.Write { message: "timecode track samples are written automatically" } }
+    let size = data.len()
+    let frame = w.tracks[track].frame
+    let (count, each): (u64, u32) = (1, duration)
+    if frame is .Some(f) {
+        if size % f.to_u64() != 0 { fail container.Error.Write { message: "PCM data is not a whole number of frames" } }
+        count = size / f.to_u64()
+        each = 1
+    } else if size > std.u32.MAX_U64 { fail container.Error.Write { message: "sample larger than 4 GiB" } }
+    if count == 0 { return }
+    if w.tracks[track].count + count > std.u32.MAX_U64 { fail too_many() }
+    let offset = w.media.len()
+    let follow = w.last is .Some(l) && l == track
+    w.media.push_bytes(data)
+    w.last = .Some(track)
+    let own = if frame.is_some() { 0 } else { shift }
+    w.tracks[track].count_in(count, each, own, size, is_sync)
+    if frame is .Some(f) { w.tracks[track].add_chunks(offset, count, f.to_u64(), follow, std.num.max<u64>(PCM_CHUNK / std.num.max<u32>(f, 1).to_u64(), 1).to_u32()) } else { w.tracks[track].add_chunks(offset, 1, size, follow, std.u32.MAX) }
+}
+
+fn Written.count_in(mut t: Written, count: u64, duration: u32, shift: i32, size: u64, is_sync: bool) {
+    add_run(mut t.durations, count, duration)
+    add_run(mut t.shifts, count, shift.to_u32())
+    if t.frame.is_none() {
+        t.sizes.push(size.to_u32())
+        if is_sync { t.sync.push(t.count.to_u32() + 1) } else { t.all_sync = false }
+    }
+    t.count += count
+    let time = count * duration.to_u64()
+    t.shown = std.num.max<u64>(t.shown, std.num.max<i64>(t.duration.to_i64() + shift.to_i64() + time.to_i64(), 0).to_u64())
+    t.duration += time
+}
+
+fn FilmWriter.write_timecodes(mut w: FilmWriter) {
+    for i in 0..w.tracks.len() {
+        let .Some((video, start)) = w.tracks[i].counts else { continue }
+        let one: u32 = if w.tracks[i].plan.entry.codec is .Timecode(t) { t.frame_duration } else { 1 }
+        let time = scaled(w.tracks[video].duration, w.tracks[video].plan.timescale, w.tracks[i].plan.timescale)
+        let offset = w.media.len()
+        w.media.push_u32_be(start)
+        w.tracks[i].count_in(1, std.num.min<u64>(std.num.max<u64>(time, one.to_u64()), std.u32.MAX_U64).to_u32(), 0, 4, true)
+        w.tracks[i].chunks.push((offset, 1))
+    }
+}
+
+fn FilmWriter.moov(w: FilmWriter, base: u64, far: bool) -> std.bytes.Bytes fails { container.Error } {
+    let b = std.bytes.Bytes.new()
+    let timescale = std.num.max<u32>(w.plan.timescale, 1)
+    let moov = begin(mut b, "moov")
+    let duration: u64 = 0
+    for t in w.tracks { duration = std.num.max<u64>(duration, t.film_duration(timescale)) }
+    put_mvhd(mut b, timescale, duration, w.tracks.len() + 1)
+    for t in w.tracks { t.write(mut b, timescale, w.plan.brand == .Mov, base, far)? }
+    put_udta(mut b, w.plan.metadata)
+    close(mut b, moov)
+    b
+}
+
+/// The header of `size` bytes of media: always 16 bytes, of which a small one leaves 8 empty.
+fn mdat_header(size: u64, brand: Brand) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16)
+    if size + 8 <= std.u32.MAX_U64 {
+        leaf(mut b, if brand == .Mov { "wide" } else { "free" }, [])
+        b.push_u32_be((size + 8).to_u32())
+        b.push_str("mdat")
+    } else {
+        b.push_u32_be(1)
+        b.push_str("mdat")
+        b.push_u64_be(size + 16)
+    }
+    b
+}
+
+/// The film. With `fast_start` its description lies before the media, so that it can play while it arrives.
+pub fn FilmWriter.finish(move w: FilmWriter, fast_start: bool) -> Vec<u8> fails { container.Error } {
+    w.write_timecodes()
+    let out = std.bytes.Bytes.new()
+    put_ftyp(mut out, w.plan.brand)
+    let base = out.len() + 16
+    let moov = w.moov(base, false)?
+    if fast_start {
+        // Its own length moves the media, which can make it longer once, when 4 bytes are no longer enough.
+        let far = false
+        loop {
+            let next = w.moov(base + moov.len(), far)?
+            let same = next.len() == moov.len()
+            moov = next
+            if same { break }
+            far = true
+        }
+        out.push_bytes(moov.view_of())
+    }
+    out.push_bytes(mdat_header(w.media.len(), w.plan.brand).view_of())
+    out.push_bytes(w.media.view_of())
+    if !fast_start { out.push_bytes(moov.view_of()) }
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------- fragments
+
+/// Samples that wait for the next fragment.
+struct Waiting { data: std.bytes.Bytes = std.bytes.Bytes.new(), pieces: Vec<Piece> = [], next: u64 = 0 }
+
+/// Writes a film in fragments, each with a description of its own.
+pub struct FragmentWriter {
+    priv plan: Plan
+    priv tracks: Vec<Written> = []
+    priv waiting: Vec<Waiting> = []
+    priv number: u32 = 0
+    priv started: bool = false
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn FragmentWriter.new(move plan: Plan) -> FragmentWriter { FragmentWriter { plan } }
+
+/// Before the first fragment only. Sound has to be compressed.
+pub fn FragmentWriter.add_track(mut w: FragmentWriter, move plan: TrackPlan) -> u64 fails { container.Error } {
+    if w.started { fail container.Error.Write { message: "tracks must be added before the first fragment" } }
+    if plan.check()?.is_some() { fail container.Error.Write { message: "PCM is not supported by the fragmented writer" } }
+    let role = plan.entry.role()
+    w.tracks.push(Written { id: w.tracks.len().to_u32() + 1, role, frame: .None, plan })
+    w.waiting.push(Waiting {})
+    w.tracks.len() - 1
+}
+
+pub fn FragmentWriter.write(mut w: FragmentWriter, track: u64, data: [u8], duration: u32, shift: i32, is_sync: bool) fails { container.Error } {
+    if track >= w.tracks.len() { fail .NoSuchTrack { index: track } }
+    if data.len() > std.u32.MAX_U64 { fail container.Error.Write { message: "sample larger than 4 GiB" } }
+    w.waiting[track].data.push_bytes(data)
+    w.waiting[track].pieces.push(Piece { size: data.len(), duration, shift, is_sync })
+}
+
+fn FragmentWriter.write_start(mut w: FragmentWriter) fails { container.Error } {
+    let timescale = std.num.max<u32>(w.plan.timescale, 1)
+    put_ftyp(mut w.out, w.plan.brand)
+    let moov = begin(mut w.out, "moov")
+    put_mvhd(mut w.out, timescale, 0, w.tracks.len() + 1)
+    for t in w.tracks { t.write(mut w.out, timescale, w.plan.brand == .Mov, 0, false)? }
+    let mvex = begin(mut w.out, "mvex")
+    for t in w.tracks {
+        let at = begin_full(mut w.out, "trex", 0, 0)
+        for x in [t.id, 1, 0, 0, 0] { w.out.push_u32_be(x) }
+        close(mut w.out, at)
+    }
+    close(mut w.out, mvex)
+    put_udta(mut w.out, w.plan.metadata)
+    close(mut w.out, moov)
+    w.started = true
+}
+
+/// Writes all that waits as one fragment.
+pub fn FragmentWriter.flush(mut w: FragmentWriter) fails { container.Error } {
+    if !w.started { w.write_start()? }
+    let size: u64 = 0
+    let any = false
+    for p in w.waiting {
+        size += p.data.len()
+        if !p.pieces.is_empty() { any = true }
+    }
+    if !any { return }
+    w.number += 1
+    let header: u64 = if size + 8 > std.u32.MAX_U64 { 16 } else { 8 }
+    let from = w.out.len()
+    let moof = begin(mut w.out, "moof")
+    let at = begin_full(mut w.out, "mfhd", 0, 0)
+    w.out.push_u32_be(w.number)
+    close(mut w.out, at)
+    // Where each track says how far its samples lie from the start of the fragment, which is known at the end.
+    let places: Vec<(u64, u64)> = []
+    let before: u64 = 0
+    for i in 0..w.tracks.len() {
+        if !w.waiting[i].pieces.is_empty() {
+            places.push((put_traf(mut w.out, w.tracks[i].id, w.waiting[i].next, w.waiting[i].pieces), before))
+            for p in w.waiting[i].pieces { w.waiting[i].next += p.duration.to_u64() }
+        }
+        before += w.waiting[i].data.len()
+    }
+    close(mut w.out, moof)
+    for p in places {
+        let far = w.out.len() - from + header + p.1
+        if far > std.i32.MAX.to_u64() { fail container.Error.Write { message: "fragment too large" } }
+        w.out.put_u32_be(p.0, far.to_u32())
+    }
+    if header == 8 { w.out.push_u32_be((size + 8).to_u32()) } else { w.out.push_u32_be(1) }
+    w.out.push_str("mdat")
+    if header == 16 { w.out.push_u64_be(size + 16) }
+    for i in 0..w.waiting.len() {
+        w.out.push_bytes(w.waiting[i].data.view_of())
+        w.waiting[i].data.clear()
+        w.waiting[i].pieces = []
+    }
+}
+
+/// What a fragment says about one track. Says where the place of its samples has to go.
+fn put_traf(mut b: std.bytes.Bytes, id: u32, time: u64, pieces: Vec<Piece>) -> u64 {
+    let traf = begin(mut b, "traf")
+    let at = begin_full(mut b, "tfhd", 0, 0x20000)
+    b.push_u32_be(id)
+    close(mut b, at)
+    at = begin_full(mut b, "tfdt", 1, 0)
+    b.push_u64_be(time)
+    close(mut b, at)
+    let back = false
+    for p in pieces { if p.shift < 0 { back = true } }
+    at = begin_full(mut b, "trun", if back { 1 } else { 0 }, 0xF01)
+    b.push_u32_be(pieces.len().to_u32())
+    let place = b.len()
+    b.push_u32_be(0)
+    for p in pieces {
+        b.push_u32_be(p.duration)
+        b.push_u32_be(p.size.to_u32())
+        b.push_u32_be(if p.is_sync { 0x0200_0000 } else { 0x0101_0000 })
+        b.push_u32_be(p.shift.to_u32())
+    }
+    close(mut b, at)
+    close(mut b, traf)
+    place
+}
+
+pub fn FragmentWriter.finish(move w: FragmentWriter) -> Vec<u8> fails { container.Error } {
+    w.flush()?
+    w.out.into_vec()
+}

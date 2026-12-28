@@ -1,0 +1,188 @@
+/// Where each picture and piece of sound of a track is, and when it plays.
+///
+/// Ported from `SampleTable` in `crates/container/src/isobmff/demux.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mp4
+
+/// One picture or piece of sound. Times are in the units of its track, before its edit list.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    /// In the file.
+    offset: u64
+    size: u32
+    /// When it is decoded, and when it shows.
+    dts: i64
+    pts: i64
+    duration: u32
+    /// Can be decoded without any other.
+    is_sync: bool
+    /// Which of the track's entries describes it, from 1 on.
+    entry: u32
+}
+
+/// A run of samples whose places follow from the one before.
+@derive(Copy, Eq)
+struct Run { first: u32, entry: u32, offset: u64, gaps: u64 }
+
+/// A run of samples that take the same time.
+@derive(Copy, Eq)
+struct Pace { first: u32, duration: u32, dts: i64 }
+
+/// The earliest and latest time of 256 samples, and which those are.
+@derive(Copy, Eq)
+struct Reach { min: i64, max: i64, first: u32, last: u32 }
+
+/// A film has some hundred thousand samples, so they are kept small and put together when asked for.
+@derive(Eq)
+pub struct Samples {
+    priv newest: Option<Sample> = .None
+    priv sizes: Vec<u32> = []
+    /// How many bytes lie before a sample, for those with any, and a bit for each sample that says so.
+    priv gaps: Vec<u32> = []
+    priv gap_marks: Vec<u64> = []
+    priv runs: Vec<Run> = []
+    priv paces: Vec<Pace> = []
+    priv reaches: Vec<Reach> = []
+    /// How much later than decoded each one shows; empty when none does.
+    priv shifts: Vec<i32> = []
+    /// The same when one of them doesn't fit, which only films in fragments can have.
+    priv wide_shifts: Vec<i64> = []
+    /// Those that need no other; not kept while that is all.
+    priv sync: Vec<u32> = []
+    priv some_need: bool = false
+}
+
+const REACH: u64 = 256
+
+pub fn Samples.len(s: Samples) -> u64 { s.sizes.len() }
+
+pub fn Samples.is_empty(s: Samples) -> bool { s.sizes.is_empty() }
+
+pub fn Samples.last(s: Samples) -> Option<Sample> { s.newest }
+
+pub fn Samples.get(s: Samples, index: u64) -> Option<Sample> {
+    if index >= s.sizes.len() { return .None }
+    let run = s.runs[std.slice.partition_point(s.runs) { r => r.first.to_u64() <= index } - 1]
+    let (dts, pts, duration) = s.times(index)
+    let offset = run.offset
+    let gap = run.gaps
+    for i in run.first.to_u64()..index {
+        offset = offset.saturating_add(s.sizes[i].to_u64())
+        if s.has_gap(i + 1) {
+            offset = offset.saturating_add(s.gaps[gap].to_u64())
+            gap += 1
+        }
+    }
+    let is_sync = !s.some_need || (try s.sync.binary_search(index.to_u32())).is_ok()
+    .Some(Sample { offset, size: s.sizes[index], dts, pts, duration, is_sync, entry: run.entry })
+}
+
+priv fn Samples.has_gap(s: Samples, index: u64) -> bool {
+    index / 64 < s.gap_marks.len() && s.gap_marks[index / 64] >> (index % 64) & 1 == 1
+}
+
+/// When a sample that exists is decoded and shows, and how long.
+priv fn Samples.times(s: Samples, index: u64) -> (i64, i64, u32) {
+    let p = s.paces[std.slice.partition_point(s.paces) { r => r.first.to_u64() <= index } - 1]
+    let dts = p.dts.saturating_add((index - p.first.to_u64()).to_i64().saturating_mul(p.duration.to_i64()))
+    let shift = if index < s.wide_shifts.len() { s.wide_shifts[index] } else if index < s.shifts.len() { s.shifts[index].to_i64() } else { 0 }
+    (dts, dts.saturating_add(shift), p.duration)
+}
+
+pub fn Samples.push(mut s: Samples, x: Sample) {
+    let index = s.sizes.len()
+    let at = index.to_u32()
+    // How far after the one before it lies, if it does and that fits.
+    let gap: Option<u32> = .None
+    let same_entry = false
+    let same_pace = false
+    if s.newest is .Some(p) {
+        let end = p.offset.saturating_add(p.size.to_u64())
+        if x.offset >= end && x.offset - end <= std.u32.MAX_U64 { gap = .Some((x.offset - end).to_u32()) }
+        same_entry = p.entry == x.entry
+        same_pace = p.duration == x.duration && p.dts.saturating_add(p.duration.to_i64()) == x.dts
+    }
+    if gap is .Some(n) && n != 0 {
+        while s.gap_marks.len() <= index / 64 { s.gap_marks.push(0) }
+        s.gap_marks[index / 64] = s.gap_marks[index / 64] | 1u64 << (index % 64)
+        s.gaps.push(n)
+    }
+    // A new run after 256 at the latest, so that finding a place takes no more additions than that.
+    if index % REACH == 0 || gap.is_none() || !same_entry { s.runs.push(Run { first: at, entry: x.entry, offset: x.offset, gaps: s.gaps.len() }) }
+    if !same_pace { s.paces.push(Pace { first: at, duration: x.duration, dts: x.dts }) }
+    s.push_shift(index, x.pts.saturating_sub(x.dts))
+    if !x.is_sync && !s.some_need {
+        s.some_need = true
+        s.sync = [i.to_u32() for i in 0..index]
+    }
+    if x.is_sync && s.some_need { s.sync.push(at) }
+    if index % REACH == 0 { s.reaches.push(Reach { min: x.pts, max: x.pts, first: at, last: at }) } else {
+        let r = s.reaches[index / REACH]
+        if x.pts < r.min {
+            r.min = x.pts
+            r.first = at
+        }
+        if x.pts >= r.max {
+            r.max = x.pts
+            r.last = at
+        }
+        s.reaches[index / REACH] = r
+    }
+    s.sizes.push(x.size)
+    s.newest = .Some(x)
+}
+
+priv fn Samples.push_shift(mut s: Samples, index: u64, shift: i64) {
+    let fits = shift >= std.i32.MIN.to_i64() && shift <= std.i32.MAX.to_i64()
+    if !fits && s.wide_shifts.is_empty() {
+        for x in s.shifts { s.wide_shifts.push(x.to_i64()) }
+        while s.wide_shifts.len() < index { s.wide_shifts.push(0) }
+        s.shifts = []
+    }
+    if !fits || !s.wide_shifts.is_empty() { s.wide_shifts.push(shift) } else if shift != 0 || !s.shifts.is_empty() {
+        while s.shifts.len() < index { s.shifts.push(0) }
+        s.shifts.push(shift.to_i32())
+    }
+}
+
+/// Room for `n` more.
+fn Samples.reserve(mut s: Samples, n: u64) { s.sizes.reserve(n) }
+
+/// How long all of them take.
+fn Samples.length(s: Samples) -> u64 {
+    let sum: u64 = 0
+    for i in 0..s.paces.len() {
+        let next = if i + 1 < s.paces.len() { s.paces[i + 1].first.to_u64() } else { s.sizes.len() }
+        sum += (next - s.paces[i].first.to_u64()) * s.paces[i].duration.to_u64()
+    }
+    sum
+}
+
+/// The one that shows at `pts`: the last that started by then, or the very first if none has.
+pub fn Samples.at_pts(s: Samples, pts: i64) -> Option<u64> {
+    let first: Option<(i64, u64)> = .None
+    let best: Option<(i64, u64)> = .None
+    for n in 0..s.reaches.len() {
+        let r = s.reaches[n]
+        if first is .Some(f) { if r.min < f.0 { first = .Some((r.min, r.first.to_u64())) } } else { first = .Some((r.min, r.first.to_u64())) }
+        if r.max <= pts { best = later(best, r.max, r.last.to_u64()) } else if r.min <= pts {
+            for i in n * REACH..std.num.min<u64>((n + 1) * REACH, s.sizes.len()) {
+                let time = s.times(i).1
+                if time <= pts { best = later(best, time, i) }
+            }
+        }
+    }
+    if best is .Some(b) { .Some(b.1) } else if first is .Some(f) { .Some(f.1) } else { .None }
+}
+
+fn later(best: Option<(i64, u64)>, time: i64, index: u64) -> Option<(i64, u64)> {
+    if best is .Some(b) && (b.0 > time || b.0 == time && b.1 > index) { .Some((b.0, b.1)) } else { .Some((time, index)) }
+}
+
+/// The nearest one at or before `index` that needs no other; the first if there is none.
+pub fn Samples.sync_before(s: Samples, index: u64) -> u64 {
+    if s.some_need {
+        let n = std.slice.partition_point(s.sync) { x => x.to_u64() <= index }
+        return if n == 0 { 0 } else { s.sync[n - 1].to_u64() }
+    }
+    std.num.min<u64>(index, s.sizes.len().saturating_sub(1))
+}

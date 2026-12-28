@@ -1,0 +1,199 @@
+/// The boxes an MP4, MOV, HEIF or JPEG 2000 file is made of, and a reader for what is in them. Nothing here
+/// calls itself, so how deep boxes lie in each other can't end the program.
+///
+/// Ported from `crates/container/src/isobmff/{boxes,bytes}.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mp4
+
+/// Four characters that name a kind of box, codec or brand.
+@derive(Copy, Eq, Hash, Show)
+pub struct FourCc { code: u32 = 0 }
+
+pub fn FourCc.of(name: str) -> FourCc requires name.len() == 4 {
+    FourCc { code: name.byte(0).to_u32() << 24 | name.byte(1).to_u32() << 16 | name.byte(2).to_u32() << 8 | name.byte(3).to_u32() }
+}
+
+/// As text, with `©` for the byte Apple uses for it and `?` for all that can't be shown.
+pub fn FourCc.text(f: FourCc) -> str {
+    let s = ""
+    for i in 0..4 {
+        let b = (f.code >> (24 - 8 * i.to_u32()) & 0xFF).to_u8()
+        if b == 0xA9 { s.push("©") } else { s.push_byte(if b >= 0x20 && b <= 0x7E { b } else { '?' }) }
+    }
+    s
+}
+
+/// Reads big-endian numbers one after the other. Whatever fails leaves it where it was.
+pub struct Reader {
+    priv data: [u8]
+    priv pos: u64
+    /// What `Truncated` calls it.
+    priv what: str
+}
+
+pub fn Reader.new(data: [u8], move what: str) -> Reader { Reader { data, pos: 0, what } }
+
+pub fn Reader.position(r: Reader) -> u64 { r.pos }
+
+pub fn Reader.remaining(r: Reader) -> u64 { r.data.len() - r.pos }
+
+/// What wasn't read yet.
+pub fn Reader.rest(r: Reader) -> [u8] { r.data[r.pos..] }
+
+pub fn Reader.bytes(mut r: Reader, n: u64) -> [u8] fails { container.Error } {
+    if n > r.remaining() { fail container.Error.Truncated { what: r.what.clone() } }
+    let at = r.pos
+    r.pos += n
+    r.data[at..at + n]
+}
+
+pub fn Reader.skip(mut r: Reader, n: u64) fails { container.Error } {
+    if n > r.remaining() { fail container.Error.Truncated { what: r.what.clone() } }
+    r.pos += n
+}
+
+/// A number of `n` bytes, up to 8.
+@inline
+priv fn Reader.number(mut r: Reader, n: u64) -> u64 fails { container.Error } {
+    if n > r.remaining() { fail container.Error.Truncated { what: r.what.clone() } }
+    let v: u64 = 0
+    for i in 0..n { v = v << 8 | r.data[r.pos + i].to_u64() }
+    r.pos += n
+    v
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { container.Error } { r.number(1)?.to_u8() }
+
+pub fn Reader.u16(mut r: Reader) -> u16 fails { container.Error } { r.number(2)?.to_u16() }
+
+pub fn Reader.i16(mut r: Reader) -> i16 fails { container.Error } { r.number(2)?.to_i16() }
+
+pub fn Reader.u24(mut r: Reader) -> u32 fails { container.Error } { r.number(3)?.to_u32() }
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { container.Error } { r.number(4)?.to_u32() }
+
+pub fn Reader.i32(mut r: Reader) -> i32 fails { container.Error } { r.number(4)?.to_i32() }
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { container.Error } { r.number(8)? }
+
+pub fn Reader.i64(mut r: Reader) -> i64 fails { container.Error } { r.number(8)?.to_i64() }
+
+pub fn Reader.f64(mut r: Reader) -> f64 fails { container.Error } { std.f64.from_bits(r.number(8)?) }
+
+pub fn Reader.fourcc(mut r: Reader) -> FourCc fails { container.Error } { FourCc { code: r.u32()? } }
+
+/// The version and flags many boxes start with.
+pub fn Reader.full_header(mut r: Reader) -> (u8, u32) fails { container.Error } {
+    let v = r.u32()?
+    ((v >> 24).to_u8(), v & 0xFF_FFFF)
+}
+
+/// How many entries of `size` bytes follow, once it is sure that they do.
+pub fn Reader.count(mut r: Reader, size: u64) -> u64 fails { container.Error } {
+    let n = r.u32()?.to_u64()
+    r.check_count(n, size)?
+    n
+}
+
+/// Fails unless `n` entries of `size` bytes are left.
+pub fn Reader.check_count(r: Reader, n: u64, size: u64) fails { container.Error } {
+    if n.saturating_mul(size) > r.remaining() { fail container.Error.Truncated { what: r.what.clone() } }
+}
+
+/// The longest a header can be: size, kind, a long size and the kind of a `uuid` box.
+pub const HEADER_MOST: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    kind: FourCc
+    size: u64
+    /// With the header. `.None` runs up to the end of what it is in.
+    whole: Option<u64>
+}
+
+/// Reads the header at the start of `data`, of which it needs up to `HEADER_MOST` bytes.
+pub fn Header.parse(data: [u8]) -> Header fails { container.Error } {
+    let r = Reader.new(data, "box header")
+    let short = r.u32()?
+    let kind = r.fourcc()?
+    let size: u64 = 8
+    let whole: Option<u64> = .None
+    if short == 1 {
+        size += 8
+        whole = .Some(r.u64()?)
+    } else if short > 1 { whole = .Some(short.to_u64()) }
+    if kind == UUID {
+        size += 16
+        r.skip(16)?
+    }
+    if whole is .Some(n) && n < size { fail container.Error.Invalid { message: "box '${kind.text()}' size $n smaller than its header" } }
+    Header { kind, size, whole }
+}
+
+const UUID: FourCc = FourCc { code: 0x7575_6964 }
+
+/// One box. Places are counted from the start of the bytes it was found in.
+@derive(Copy)
+pub struct BoxRef {
+    kind: FourCc
+    /// Where its header starts.
+    from: u64
+    /// Where what is in it starts, and where it ends.
+    inner: container.Span
+    payload: [u8]
+    /// It says it is longer than what it was found in, and was cut there.
+    cut: bool
+}
+
+/// Goes over the boxes beside each other. The first one that can't be right fails and is the last. Up to 7 zeros
+/// at the end are how QuickTime ends a list.
+pub struct Boxes {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+    priv cuts: bool = false
+    priv done: bool = false
+}
+
+pub fn Boxes.of(data: [u8]) -> Boxes { Boxes { data, pos: 0, end: data.len() } }
+
+/// Only those in a part of `data`.
+pub fn Boxes.within(data: [u8], part: container.Span) -> Boxes {
+    let end = std.num.min<u64>(part.to, data.len())
+    Boxes { data, pos: std.num.min<u64>(part.from, end), end }
+}
+
+/// Takes a last box that is cut off, as in a film that is still being copied.
+pub fn Boxes.with_cuts(move b: Boxes) -> Boxes {
+    b.cuts = true
+    b
+}
+
+pub fn Boxes.next(mut b: Boxes) -> Option<BoxRef> fails { container.Error } {
+    if b.done { return .None }
+    b.done = true
+    let left = b.end - b.pos
+    if left < 8 {
+        for i in b.pos..b.end { if b.data[i] != 0 { fail container.Error.Truncated { what: "box header" } } }
+        return .None
+    }
+    let from = b.pos
+    let h = Header.parse(b.data[from..from + std.num.min<u64>(left, HEADER_MOST)])?
+    let whole = h.whole ?? left
+    let cut = whole > left
+    if cut && !b.cuts { fail container.Error.Invalid { message: "box '${h.kind.text()}' size $whole exceeds its container ($left bytes left)" } }
+    let inner = container.Span { from: from + h.size, to: from + std.num.min<u64>(whole, left) }
+    b.pos = inner.to
+    b.done = cut
+    .Some(BoxRef { kind: h.kind, from, inner, payload: b.data[inner.from..inner.to], cut })
+}
+
+/// The next one, or `.None` at the end and for one that can't be right.
+pub fn Boxes.next_good(mut b: Boxes) -> Option<BoxRef> { try { b.next()? } catch { _ => .None } }
+
+/// What is in the first box of a kind. Those after one that can't be right aren't looked at.
+pub fn find(data: [u8], kind: str) -> Option<[u8]> {
+    let all = Boxes.of(data)
+    let want = FourCc.of(kind)
+    while all.next_good() is .Some(b) { if b.kind == want { return .Some(data[b.inner.from..b.inner.to]) } }
+    .None
+}

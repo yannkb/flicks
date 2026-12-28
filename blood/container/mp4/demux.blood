@@ -1,0 +1,776 @@
+/// Reads an MP4 or MOV film: its tracks, and where each of their samples is. Only the boxes that describe it are read,
+/// the pictures and sound when they are asked for.
+///
+/// Ported from `crates/container/src/isobmff/demux.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mp4
+
+/// Samples in a whole file, whatever its size.
+const MOST_SAMPLES: u64 = 67_108_864
+/// A sample takes some 40 bytes of memory once it is read, and a file can claim many in a few bytes. So each of them
+/// needs 4 bytes of file, but for the first million.
+const FILE_PER_SAMPLE: u64 = 4
+const SAMPLES_ALWAYS: u64 = 1_048_576
+/// The largest `moov` or `moof`.
+const MOST_HEADER: u64 = 1_073_741_824
+/// All text together, and what each entry costs besides its text. A file can name one long key many times.
+const MOST_METADATA: u64 = 4_194_304
+const METADATA_ENTRY: u64 = 64
+/// Larger pieces of sound that isn't compressed are cut, or a whole recording could be one sample.
+const MOST_PCM: u64 = 16_777_216
+
+/// What a file may still claim.
+struct Budget {
+    samples: u64
+    /// Bytes for samples that no entry of a table stands for. Each takes one or more, so there can't be more than bytes.
+    implied: u64
+}
+
+fn Budget.new(size: u64) -> Budget { Budget { samples: std.num.clamp<u64>(size / FILE_PER_SAMPLE, SAMPLES_ALWAYS, MOST_SAMPLES), implied: size } }
+
+fn Budget.take(mut b: Budget, n: u64) fails { container.Error } {
+    if n > b.samples { fail container.Error.TooLarge { what: "sample count" } }
+    b.samples -= n
+}
+
+fn Budget.take_bytes(mut b: Budget, n: u64, move what: str) fails { container.Error } {
+    if n > b.implied { fail container.Error.TooLarge { what } }
+    b.implied -= n
+}
+
+/// One entry of an edit list.
+@derive(Copy, Eq, Show)
+pub struct Edit {
+    /// In units of the film.
+    duration: u64
+    /// Where it starts in the track; -1 shows nothing.
+    start: i64
+    /// 16.16 fixed point.
+    rate: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Video, Audio, Timecode, Subtitle, Other }
+
+/// Which samples belong together (`sbgp`), with the descriptions of the groups as they are (`sgpd`).
+@derive(Eq, Show)
+pub struct Group { kind: FourCc, runs: Vec<(u32, u32)>, descriptions: Vec<Vec<u8>> }
+
+@derive(Eq)
+pub struct Track {
+    id: u32 = 0
+    kind: Kind = .Other
+    handler: FourCc = FourCc {}
+    name: str = ""
+    /// How many units of time a second has.
+    timescale: u32 = 0
+    duration: u64 = 0
+    /// In units of the film.
+    film_duration: u64 = 0
+    /// Three letters, `und` when unknown.
+    language: str = "und"
+    /// As it is to be shown.
+    width: u32 = 0
+    height: u32 = 0
+    enabled: bool = true
+    alternate_group: u16 = 0
+    /// 8.8 fixed point.
+    volume: i16 = 0
+    /// How the picture is turned.
+    matrix: [i32; 9] = [65536, 0, 0, 0, 65536, 0, 0, 0, 1_073_741_824]
+    entries: Vec<Entry> = []
+    samples: Samples = Samples {}
+    edits: Vec<Edit> = []
+    /// To add to `pts`, from the edit list.
+    edit_offset: i64 = 0
+    /// Other tracks it belongs to.
+    references: Vec<(FourCc, Vec<u32>)> = []
+    /// `sdtp`, a byte for each sample.
+    dependencies: Vec<u8> = []
+    groups: Vec<Group> = []
+    /// Its sound isn't compressed, and a sample is a whole chunk of it.
+    chunked: bool = false
+}
+
+/// How many quarter turns to the right the picture is shown with, or `.None` when it is mirrored, stretched or slanted.
+pub fn Track.turns(t: Track) -> Option<u8> {
+    match (sign(t.matrix[0]), sign(t.matrix[1]), sign(t.matrix[3]), sign(t.matrix[4])) {
+        (1, 0, 0, 1) => .Some(0)
+        (0, 1, -1, 0) => .Some(1)
+        (-1, 0, 0, -1) => .Some(2)
+        (0, -1, 1, 0) => .Some(3)
+        _ => .None
+    }
+}
+
+fn sign(x: i32) -> i32 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+/// Which sample shows at a time after the edit list.
+pub fn Track.sample_at(t: Track, time: i64) -> Option<u64> { t.samples.at_pts(time.saturating_sub(t.edit_offset)) }
+
+/// A film. Its pictures and sound stay in the source.
+@derive(Eq)
+pub struct Film {
+    brand: FourCc = FourCc {}
+    minor_version: u32 = 0
+    brands: Vec<FourCc> = []
+    quicktime: bool = true
+    timescale: u32 = 0
+    /// In fragments, that of the longest track.
+    duration: u64 = 0
+    tracks: Vec<Track> = []
+    /// Titles and the like, in the order they are in.
+    metadata: Vec<(str, str)> = []
+    fragmented: bool = false
+    moov_offset: u64 = 0
+    fragments: u64 = 0
+}
+
+pub fn Film.text(f: Film, key: str) -> Option<str> {
+    for x in f.metadata { if x.0 == key { return .Some(x.1.clone()) } }
+    .None
+}
+
+pub fn Film.title(f: Film) -> Option<str> {
+    for key in ["©nam", "com.apple.quicktime.title", "title"] { if f.text(key) is .Some(t) { return .Some(move t) } }
+    .None
+}
+
+/// The bytes of a sample.
+pub fn Film.read_sample(f: Film, track: u64, index: u64) -> Vec<u8> needs { container.Source } fails { container.Error } {
+    if track >= f.tracks.len() { fail container.Error.NoSuchTrack { index: track } }
+    let .Some(s) = f.tracks[track].samples.get(index) else { fail container.Error.NoSuchSample { index } }
+    container.read_range(s.offset, s.size.to_u64())?
+}
+
+/// What the reader may take of a film that comes from someone else.
+@derive(Copy)
+pub struct Limits { header: u64, samples: u64 }
+
+pub fn open() -> Film needs { container.Source } fails { container.Error } { open_within(.None, false)? }
+
+/// Refuses films in fragments, and those that need more than `limits` before it takes any memory for them.
+pub fn open_limited(limits: Limits) -> Film needs { container.Source } fails { container.Error } { open_within(.Some(limits), false)? }
+
+/// Only the start of a film in fragments, which has no samples yet.
+fn open_start(most: u64) -> Film needs { container.Source } fails { container.Error } { open_within(.Some(Limits { header: most, samples: 0 }), true)? }
+
+fn read_box(at: u64, count: u64, most: u64) -> Vec<u8> needs { container.Source } fails { container.Error } {
+    if count > most { fail container.Error.TooLarge { what: "header box" } }
+    container.read_range(at, count)?
+}
+
+fn open_within(limits: Option<Limits>, start: bool) -> Film needs { container.Source } fails { container.Error } {
+    let size = container.Source.size()
+    let at: u64 = 0
+    let ftyp: Option<Vec<u8>> = .None
+    let moov: Option<Vec<u8>> = .None
+    let moofs: Vec<(u64, Vec<u8>)> = []
+    let film = Film {}
+    let boxes: u64 = 0
+    let header = if limits is .Some(l) { std.num.min<u64>(l.header, MOST_HEADER) } else { MOST_HEADER }
+    while size - at >= 8 {
+        boxes += 1
+        if limits.is_some() && boxes > 4096 { fail container.Error.TooLarge { what: "top-level box count" } }
+        let h = Header.parse(container.Source.read_at(at, std.num.min<u64>(size - at, HEADER_MOST))?)?
+        // One that says it goes on after the end of the file is the last.
+        let end = std.num.min<u64>(at.saturating_add(h.whole ?? size - at), size)
+        let from = at + h.size
+        let count = end.saturating_sub(from)
+        match h.kind.text() {
+            "ftyp" if ftyp.is_none() => ftyp = .Some(read_box(from, count, 65536)?)
+            "moov" if moov.is_none() => {
+                moov = .Some(read_box(from, count, header)?)
+                film.moov_offset = at
+            }
+            "moof" => {
+                if limits.is_some() { fail container.Error.Unsupported { what: "fragmented MP4" } }
+                moofs.push((at, read_box(from, count, MOST_HEADER)?))
+            }
+            _ => {}
+        }
+        at = end
+        if h.whole.is_none() { break }
+    }
+    let .Some(description) = move moov else { fail .NoMoov }
+    film.fragments = moofs.len()
+    if ftyp is .Some(data) {
+        let r = Reader.new(data, "ftyp")
+        film.brand = r.fourcc()?
+        film.minor_version = r.u32() ?? 0
+        while r.remaining() >= 4 { film.brands.push(r.fourcc()?) }
+        film.quicktime = film.brand.text() == "qt  "
+    }
+    let budget = Budget.new(size)
+    if limits is .Some(l) { budget.samples = std.num.min<u64>(budget.samples, l.samples) }
+    let defaults = film.read_moov(description, size, mut budget, if limits.is_some() { .Some(start) } else { .None })?
+    film.read_fragments(moofs, defaults, mut budget)?
+    for i in 0..film.tracks.len() {
+        if film.fragmented && film.fragments > 0 {
+            film.tracks[i].duration = std.num.max<u64>(film.tracks[i].duration, film.tracks[i].samples.length())
+            let (length, scale) = (film.tracks[i].duration, film.tracks[i].timescale)
+            if scale > 0 && film.timescale > 0 { film.duration = std.num.max<u64>(film.duration, rescale(0, length, scale, film.timescale).1) }
+        }
+        film.tracks[i].read_start_frame()
+    }
+    film
+}
+
+/// What the samples of a fragment have when it doesn't say.
+@derive(Copy)
+struct Defaults { id: u32, order: u64, entry: u32 = 0, duration: u32 = 0, size: u32 = 0, flags: u32 = 0 }
+
+/// `wanted` says whether the film has to be in fragments, if that matters.
+fn Film.read_moov(mut f: Film, moov: [u8], size: u64, mut budget: Budget, wanted: Option<bool>) -> Vec<Defaults> fails { container.Error } {
+    let defaults: Vec<Defaults> = []
+    let traks: Vec<container.Span> = []
+    let text_left = MOST_METADATA
+    let all = Boxes.of(moov)
+    while all.next()? is .Some(b) {
+        match b.kind.text() {
+            "cmov" => fail container.Error.Unsupported { what: "compressed movie header (cmov)" }
+            "mvhd" => {
+                let r = Reader.new(b.payload, "mvhd")
+                let long = r.full_header()?.0 == 1
+                r.skip(if long { 16 } else { 8 })?
+                f.timescale = r.u32()?
+                f.duration = r.length(long)?
+            }
+            "trak" => traks.push(b.inner)
+            "mvex" => {
+                f.fragmented = true
+                let more = Boxes.of(b.payload)
+                while more.next_good() is .Some(m) {
+                    if m.kind.text() != "trex" { continue }
+                    let r = Reader.new(m.payload, "trex")
+                    r.full_header()?
+                    defaults.push(Defaults { id: r.u32()?, order: defaults.len(), entry: r.u32()?, duration: r.u32()?, size: r.u32()?, flags: r.u32()? })
+                }
+            }
+            "udta" => f.read_udta(b.payload, mut text_left)
+            "meta" => f.read_meta(b.payload, mut text_left)
+            _ => {}
+        }
+    }
+    if wanted is .Some(w) && f.fragmented != w { fail container.Error.Unsupported { what: if w { "unfragmented init" } else { "fragmented MP4" } } }
+    for s in traks { f.tracks.push(Track.parse(moov[s.from..s.to], f.timescale, f.quicktime, size, mut budget)?) }
+    // The last one that names a track counts.
+    defaults.sort_by { (a: Defaults, b: Defaults) -> std.Ordering => if a.id == b.id { a.order.cmp(b.order) } else { a.id.cmp(b.id) } }
+    defaults
+}
+
+/// A duration, which is longer in version 1 of a box.
+priv fn Reader.length(mut r: Reader, long: bool) -> u64 fails { container.Error } { if long { r.u64()? } else { r.u32()?.to_u64() } }
+
+/// `high * 2^64 + low` in other units, `from` of which are as long as `to` of the new ones. As a high and a low part.
+fn rescale(high: u64, low: u64, from: u32, to: u32) -> (u64, u64) {
+    if from == 0 { return (0, 0) }
+    let d = from.to_u64()
+    let w = low.mul_wide(to.to_u64())
+    let top = high * to.to_u64() + w.hi
+    (top / d, (std.u64.div_rem_wide(std.u64.Wide { hi: top % d, lo: w.lo }, d) ?? (0, 0)).0)
+}
+
+/// The first sample of a timecode track is the number of the first picture.
+fn Track.read_start_frame(mut t: Track) needs { container.Source } {
+    if t.entries.is_empty() || !(t.entries[0].codec is .Timecode(_)) { return }
+    let .Some(s) = t.samples.get(0) else { return }
+    if s.size < 4 { return }
+    let four = container.Source.read_at(s.offset, 4) ?? []
+    if four.len() < 4 { return }
+    let n = four[0].to_u32() << 24 | four[1].to_u32() << 16 | four[2].to_u32() << 8 | four[3].to_u32()
+    match std.mem.replace(mut t.entries[0].codec, Codec.Mp3) {
+        .Timecode(c) => t.entries[0].codec = .Timecode(Timecode { start: .Some(n), ..c })
+        other => t.entries[0].codec = other
+    }
+}
+
+// ---------------------------------------------------------------- tracks
+
+fn language(code: u16) -> str {
+    // Older films have the number of a language on the Macintosh.
+    if code < 0x400 { return if code == 0 { "eng" } else { "und" } }
+    let s = ""
+    for shift in [10u16, 5, 0] {
+        let c = (code >> shift & 0x1F).to_u8() + 0x60
+        if c < 'a' || c > 'z' { return "und" }
+        s.push_byte(c)
+    }
+    s
+}
+
+fn Track.parse(data: [u8], film_scale: u32, quicktime: bool, size: u64, mut budget: Budget) -> Track fails { container.Error } {
+    let t = Track {}
+    let mdia: Option<container.Span> = .None
+    let all = Boxes.of(data)
+    while all.next()? is .Some(b) {
+        match b.kind.text() {
+            "tkhd" => t.read_tkhd(b.payload)?
+            "edts" => if find(b.payload, "elst") is .Some(p) {
+                let r = Reader.new(p, "elst")
+                let long = r.full_header()?.0 == 1
+                let n = r.count(if long { 20 } else { 12 })?
+                for _ in 0..n { t.edits.push(Edit { duration: r.length(long)?, start: if long { r.i64()? } else { r.i32()?.to_i64() }, rate: r.i32()? }) }
+            }
+            "tref" => {
+                let more = Boxes.of(b.payload)
+                while more.next_good() is .Some(x) {
+                    let r = Reader.new(x.payload, "tref")
+                    let ids: Vec<u32> = []
+                    while r.remaining() >= 4 { ids.push(r.u32()?) }
+                    t.references.push((x.kind, move ids))
+                }
+            }
+            "mdia" => mdia = .Some(b.inner)
+            _ => {}
+        }
+    }
+    let .Some(m) = mdia else { fail container.Error.Invalid { message: "trak without mdia" } }
+    let minf: Option<container.Span> = .None
+    let media = Boxes.within(data, m)
+    while media.next()? is .Some(b) {
+        match b.kind.text() {
+            "mdhd" => {
+                let r = Reader.new(b.payload, "mdhd")
+                let long = r.full_header()?.0 == 1
+                r.skip(if long { 16 } else { 8 })?
+                t.timescale = r.u32()?
+                t.duration = r.length(long)?
+                t.language = language(r.u16()?)
+            }
+            "hdlr" => {
+                let r = Reader.new(b.payload, "hdlr")
+                r.skip(8)?
+                t.handler = r.fourcc()?
+                r.skip(12)?
+                t.name = handler_name(r.rest())
+            }
+            "minf" => minf = .Some(b.inner)
+            _ => {}
+        }
+    }
+    t.kind = match t.handler.text() { "vide" => .Video, "soun" => .Audio, "tmcd" => .Timecode, "text" | "sbtl" | "subt" | "clcp" => .Subtitle, _ => .Other }
+    // The empty edits at the start move the track back, the first real one says where in it to begin.
+    let (high, low): (u64, u64) = (0, 0)
+    for e in t.edits {
+        if e.start != -1 {
+            let (top, wait) = rescale(high, low, film_scale, t.timescale)
+            let most = std.i64.MAX.to_u64()
+            t.edit_offset = (if top > 0 || wait > most { most } else { wait }).to_i64().saturating_sub(e.start)
+            break
+        }
+        if low > std.u64.MAX - e.duration { high += 1 }
+        low = low.wrapping_add(e.duration)
+    }
+    if minf is .Some(s) && find(data[s.from..s.to], "stbl") is .Some(stbl) { t.read_stbl(stbl, quicktime, size, mut budget)? }
+    t
+}
+
+fn Track.read_tkhd(mut t: Track, data: [u8]) fails { container.Error } {
+    let r = Reader.new(data, "tkhd")
+    let (version, flags) = r.full_header()?
+    let long = version == 1
+    t.enabled = flags & 1 != 0
+    r.skip(if long { 16 } else { 8 })?
+    t.id = r.u32()?
+    r.skip(4)?
+    t.film_duration = r.length(long)?
+    r.skip(8)?
+    r.skip(2)?
+    t.alternate_group = r.u16()?
+    t.volume = r.i16()?
+    r.skip(2)?
+    for i in 0..9 { t.matrix[i] = r.i32()? }
+    t.width = r.u32()? >> 16
+    t.height = r.u32()? >> 16
+}
+
+/// MP4 ends the name with a zero, QuickTime has its length before it.
+fn handler_name(d: [u8]) -> str {
+    if d.len() > 1 && d[0].to_u64() == d.len() - 1 { return std.text.from_utf8_lossy(d[1..]) }
+    std.text.from_utf8_lossy(d[0..std.bytes.find_byte(d, 0, d.len(), 0)])
+}
+
+/// A table that says for how many samples a value holds.
+struct Steps { all: Vec<(u32, u32)> = [], at: u64 = 0, used: u32 = 0 }
+
+/// The value of the next sample; 0 after the end.
+fn Steps.next(mut s: Steps) -> u32 {
+    while s.at < s.all.len() && s.all[s.at].0 == 0 { s.at += 1 }
+    if s.at >= s.all.len() { return 0 }
+    let (count, value) = s.all[s.at]
+    s.used += 1
+    if s.used >= count {
+        s.at += 1
+        s.used = 0
+    }
+    value
+}
+
+/// All values of the next `n` samples together.
+fn Steps.sum(mut s: Steps, n: u64) -> u64 {
+    let left = n
+    let sum: u64 = 0
+    while left > 0 && s.at < s.all.len() {
+        let (count, value) = s.all[s.at]
+        let k = std.num.min<u64>((count - s.used).to_u64(), left)
+        sum = sum.saturating_add(k.saturating_mul(value.to_u64()))
+        left -= k
+        s.used += k.to_u32()
+        if s.used >= count {
+            s.at += 1
+            s.used = 0
+        }
+    }
+    sum
+}
+
+fn pairs(mut r: Reader) -> Vec<(u32, u32)> fails { container.Error } {
+    let n = r.count(8)?
+    let out = Vec.with_capacity<(u32, u32)>(n)
+    for _ in 0..n { out.push((r.u32()?, r.u32()?)) }
+    out
+}
+
+/// How large each sample is: all the same, or a table with 4, 8, 16 or 32 bits for each.
+struct Sizes { same: u32 = 0, count: u64 = 0, bits: u32 = 32, table: container.Span = container.Span { from: 0, to: 0 } }
+
+fn Sizes.get(z: Sizes, data: [u8], i: u64) -> u32 {
+    if z.same != 0 { return z.same }
+    let at = z.table.from
+    if z.bits == 32 { data[at + 4 * i].to_u32() << 24 | data[at + 4 * i + 1].to_u32() << 16 | data[at + 4 * i + 2].to_u32() << 8 | data[at + 4 * i + 3].to_u32() } else if z.bits == 16 {
+        data[at + 2 * i].to_u32() << 8 | data[at + 2 * i + 1].to_u32()
+    } else if z.bits == 8 { data[at + i].to_u32() } else { (data[at + i / 2] >> (if i % 2 == 0 { 4 } else { 0 }) & 0xF).to_u32() }
+}
+
+/// So many chunks from `first` on have so many samples each.
+@derive(Copy)
+struct Fill { first: u32, samples: u32, entry: u32 }
+
+/// What `stbl` says about the samples of a track.
+struct Tables {
+    durations: Steps = Steps {}
+    shifts: Steps = Steps {}
+    /// Those that need no other, in order, or `.None` for all.
+    sync: Option<Vec<u32>> = .None
+    fills: Vec<Fill> = []
+    sizes: Sizes = Sizes {}
+    chunks: Vec<u64> = []
+}
+
+fn Track.read_stbl(mut t: Track, data: [u8], quicktime: bool, size: u64, mut budget: Budget) fails { container.Error } {
+    let x = Tables {}
+    // The descriptions of groups by kind; the last of a kind counts.
+    let described: Vec<(u32, u64, Vec<Vec<u8>>)> = []
+    let all = Boxes.of(data)
+    while all.next()? is .Some(b) {
+        let r = Reader.new(b.payload, "stbl child")
+        match b.kind.text() {
+            "stsd" => {
+                r.full_header()?
+                let n = r.count(8)?
+                let entries = Boxes.of(r.rest())
+                for _ in 0..n {
+                    let .Some(e) = entries.next()? else { break }
+                    t.entries.push(Entry.parse(e.kind, e.payload, t.handler, quicktime)?)
+                }
+            }
+            "stts" => {
+                r.full_header()?
+                x.durations = Steps { all: pairs(mut r)? }
+            }
+            "ctts" => {
+                r.full_header()?
+                x.shifts = Steps { all: pairs(mut r)? }
+            }
+            "stss" => {
+                r.full_header()?
+                let n = r.count(4)?
+                let list = Vec.with_capacity<u32>(n)
+                for _ in 0..n { list.push(r.u32()?) }
+                list.sort_unstable()
+                x.sync = .Some(move list)
+            }
+            "stsc" => {
+                r.full_header()?
+                let n = r.count(12)?
+                x.fills = []
+                for _ in 0..n { x.fills.push(Fill { first: r.u32()?, samples: r.u32()?, entry: r.u32()? }) }
+            }
+            "stsz" => {
+                r.full_header()?
+                let same = r.u32()?
+                let n = r.u32()?.to_u64()
+                if same == 0 { r.check_count(n, 4)? }
+                // No more of one size than fit in the file.
+                x.sizes = Sizes { same, count: if same == 0 { n } else { std.num.min<u64>(n, size / same.to_u64()) }, table: container.Span { from: b.inner.from + 12, to: b.inner.to } }
+            }
+            "stz2" => {
+                r.full_header()?
+                let bits = r.u32()? & 0xFF
+                let n = r.u32()?.to_u64()
+                if bits != 4 && bits != 8 && bits != 16 { fail container.Error.Invalid { message: "stz2 field size $bits" } }
+                if (n * bits.to_u64() + 7) / 8 > r.remaining() { fail container.Error.Truncated { what: "stz2" } }
+                x.sizes = Sizes { count: n, bits, table: container.Span { from: b.inner.from + 12, to: b.inner.to } }
+            }
+            "stco" | "co64" => {
+                r.full_header()?
+                let long = b.kind.text() == "co64"
+                let n = r.count(if long { 8 } else { 4 })?
+                x.chunks = Vec.with_capacity<u64>(n)
+                for _ in 0..n { x.chunks.push(r.length(long)?) }
+            }
+            "sdtp" => {
+                r.full_header()?
+                t.dependencies = r.rest().to_vec()
+            }
+            "sbgp" => {
+                let version = r.full_header()?.0
+                let kind = r.fourcc()?
+                if version == 1 { r.skip(4)? }
+                t.groups.push(Group { kind, runs: pairs(mut r)?, descriptions: [] })
+            }
+            "sgpd" => {
+                let version = r.full_header()?.0
+                let kind = r.fourcc()?
+                described.push((kind.code, described.len(), descriptions(mut r, version)?))
+            }
+            _ => {}
+        }
+    }
+    described.sort_by { (a: (u32, u64, Vec<Vec<u8>>), b: (u32, u64, Vec<Vec<u8>>)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 0..t.groups.len() {
+        let code = t.groups[i].kind.code
+        let n = std.slice.partition_point(described) { d => d.0 <= code }
+        // Only the first group of a kind gets them.
+        if n > 0 && described[n - 1].0 == code { t.groups[i].descriptions = std.mem.take(mut described[n - 1].2) }
+    }
+    if x.sizes.count == 0 || x.chunks.is_empty() || x.fills.is_empty() { return }
+    for i in 0..x.fills.len() {
+        if x.fills[i].first == 0 || i > 0 && x.fills[i].first <= x.fills[i - 1].first { fail container.Error.Invalid { message: "stsc first_chunk values are not increasing from 1" } }
+    }
+    if x.sizes.same != 0 && !t.entries.is_empty() && t.entries[0].codec is .Pcm(p) { t.read_chunks(mut x, p, mut budget)? } else { t.read_samples(data, move x, mut budget)? }
+}
+
+fn descriptions(mut r: Reader, version: u8) -> Vec<Vec<u8>> fails { container.Error } {
+    let each = if version >= 1 { r.u32()? } else { 0 }
+    if version >= 2 { r.skip(4)? }
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..r.u32()?.to_u64() {
+        let n = if version >= 1 && each == 0 { r.u32()? } else { each }
+        if n == 0 {
+            // Nothing says how long they are, so all that is left is one.
+            out.push(r.rest().to_vec())
+            break
+        }
+        out.push(r.bytes(n.to_u64())?.to_vec())
+    }
+    out
+}
+
+/// Sound that isn't compressed: a sample for each chunk, or several for a very large one.
+fn Track.read_chunks(mut t: Track, mut x: Tables, p: Pcm, mut budget: Budget) fails { container.Error } {
+    t.chunked = true
+    let same = x.sizes.same.to_u64()
+    // Frames come `unit` at a time, which take `bytes`.
+    let (unit, bytes): (u64, u64) = (1, if same > 1 { same } else { p.bytes_per_frame().to_u64() })
+    if t.entries[0].audio is .Some(a) && a.version == 1 && a.bytes_per_frame > 0 && a.samples_per_packet > 0 {
+        unit = a.samples_per_packet.to_u64()
+        bytes = a.bytes_per_frame.to_u64()
+    }
+    let piece = std.num.max<u64>(MOST_PCM / std.num.max<u64>(bytes, 1), 1) * unit
+    if x.chunks.len() > budget.samples { fail container.Error.TooLarge { what: "chunk count" } }
+    let done: u64 = 0
+    let dts: i64 = 0
+    let f: u64 = 0
+    for c in 0..x.chunks.len() {
+        while f + 1 < x.fills.len() && x.fills[f + 1].first.to_u64() <= c + 1 { f += 1 }
+        let left = std.num.min<u64>(x.fills[f].samples.to_u64(), x.sizes.count - done)
+        done += left
+        let offset = x.chunks[c]
+        while left > 0 {
+            if t.samples.len() >= budget.samples { fail container.Error.TooLarge { what: "sample count" } }
+            let whole = (left / unit).saturating_mul(bytes)
+            let frames = if whole > MOST_PCM { piece } else { left }
+            let size = (frames / unit).saturating_mul(bytes)
+            // Each piece is at least half as large as may be, so there are few in a file.
+            if whole > MOST_PCM { budget.take_bytes(size, "PCM chunk size")? }
+            let duration = x.durations.sum(frames)
+            t.samples.push(Sample {
+                offset, size: std.num.min<u64>(size, std.u32.MAX_U64).to_u32(), dts, pts: dts, duration: std.num.min<u64>(duration, std.u32.MAX_U64).to_u32()
+                is_sync: true, entry: x.fills[f].entry
+            })
+            dts = dts.saturating_add(std.num.min<u64>(duration, std.i64.MAX.to_u64()).to_i64())
+            offset = offset.saturating_add(size)
+            left -= frames
+        }
+        if done >= x.sizes.count { break }
+    }
+    budget.take(t.samples.len())?
+}
+
+fn Track.read_samples(mut t: Track, data: [u8], move x: Tables, mut budget: Budget) fails { container.Error } {
+    let same = x.sizes.same.to_u64()
+    let count = if same != 0 { std.num.min<u64>(x.sizes.count, budget.implied / same) } else { x.sizes.count }
+    if count > budget.samples { fail container.Error.TooLarge { what: "sample count" } }
+    // Room only for those that have a place, however many the table claims.
+    let placed: u64 = 0
+    let f: u64 = 0
+    for c in 0..x.chunks.len() {
+        while f + 1 < x.fills.len() && x.fills[f + 1].first.to_u64() <= c + 1 { f += 1 }
+        placed = placed.saturating_add(x.fills[f].samples.to_u64())
+        if placed >= count { break }
+    }
+    t.samples.reserve(std.num.min<u64>(count, placed))
+    let all_sync = x.sync.is_none()
+    let sync = x.sync.unwrap_or([])
+    let next_sync: u64 = 0
+    let i: u64 = 0
+    let dts: i64 = 0
+    f = 0
+    for c in 0..x.chunks.len() {
+        while f + 1 < x.fills.len() && x.fills[f + 1].first.to_u64() <= c + 1 { f += 1 }
+        let offset = x.chunks[c]
+        for _ in 0..std.num.min<u64>(x.fills[f].samples.to_u64(), count - i) {
+            let size = x.sizes.get(data, i)
+            let duration = x.durations.next()
+            let shift = x.shifts.next().cast_signed().to_i64()
+            i += 1
+            while next_sync < sync.len() && sync[next_sync].to_u64() < i { next_sync += 1 }
+            let is_sync = all_sync || next_sync < sync.len() && sync[next_sync].to_u64() == i
+            t.samples.push(Sample { offset, size, dts, pts: dts.saturating_add(shift), duration, is_sync, entry: x.fills[f].entry })
+            offset = offset.saturating_add(size.to_u64())
+            dts = dts.saturating_add(duration.to_i64())
+        }
+        if i >= count { break }
+    }
+    if same != 0 { budget.implied -= i * same }
+    budget.take(i)?
+}
+
+// ---------------------------------------------------------------- fragments
+
+/// Where the samples of the next fragment go: which track has an id, and when its last sample ends.
+struct Ends { tracks: Vec<(u32, u64)>, times: Vec<i64> }
+
+fn Film.read_fragments(mut f: Film, moofs: Vec<(u64, Vec<u8>)>, defaults: Vec<Defaults>, mut budget: Budget) fails { container.Error } {
+    let ends = Ends { tracks: [(f.tracks[i].id, i) for i in 0..f.tracks.len()], times: [] }
+    // The first of those with the same id counts.
+    ends.tracks.sort_by { (a: (u32, u64), b: (u32, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for t in f.tracks { ends.times.push(if t.samples.last() is .Some(s) { s.dts.saturating_add(s.duration.to_i64()) } else { 0 }) }
+    for m in moofs {
+        let end: Option<u64> = .None
+        let all = Boxes.of(m.1)
+        while all.next()? is .Some(b) {
+            if b.kind.text() == "traf" && f.read_traf(m.0, b.payload, end, defaults, mut ends, mut budget)? is .Some(to) { end = .Some(to) }
+        }
+    }
+}
+
+/// Adds the samples of a fragment to their track. `before` is where those of the one before it end, which is where
+/// these start when nothing else is said. `.None` for a track that isn't there.
+fn Film.read_traf(mut f: Film, moof: u64, traf: [u8], before: Option<u64>, defaults: Vec<Defaults>, mut ends: Ends, mut budget: Budget) -> Option<u64> fails { container.Error } {
+    let tfhd: Option<container.Span> = .None
+    let tfdt: Option<container.Span> = .None
+    let truns: Vec<container.Span> = []
+    let all = Boxes.of(traf)
+    while all.next()? is .Some(b) { match b.kind.text() { "tfhd" => tfhd = .Some(b.inner), "tfdt" => tfdt = .Some(b.inner), "trun" => truns.push(b.inner), _ => {} } }
+    let .Some(h) = tfhd else { fail container.Error.Invalid { message: "traf without tfhd" } }
+    let r = Reader.new(traf[h.from..h.to], "tfhd")
+    let flags = r.full_header()?.1
+    let id = r.u32()?
+    let n = std.slice.partition_point(ends.tracks) { t => t.0 < id }
+    if n >= ends.tracks.len() || ends.tracks[n].0 != id { return .None }
+    let track = ends.tracks[n].1
+    let k = std.slice.partition_point(defaults) { d => d.id <= id }
+    let d = if k > 0 && defaults[k - 1].id == id { defaults[k - 1] } else { Defaults { id, order: 0 } }
+    let base = if flags & 1 != 0 { r.u64()? } else if flags & 0x20000 != 0 { moof } else { before ?? moof }
+    if flags & 2 != 0 { d.entry = r.u32()? }
+    if flags & 8 != 0 { d.duration = r.u32()? }
+    if flags & 0x10 != 0 { d.size = r.u32()? }
+    if flags & 0x20 != 0 { d.flags = r.u32()? }
+    if tfdt is .Some(s) {
+        let q = Reader.new(traf[s.from..s.to], "tfdt")
+        let long = q.full_header()?.0 == 1
+        ends.times[track] = std.num.min<u64>(q.length(long)?, std.i64.MAX.to_u64()).to_i64()
+    }
+    let at = base
+    for s in truns {
+        let q = Reader.new(traf[s.from..s.to], "trun")
+        at = f.tracks[track].samples.read_trun(mut q, base, at, d, mut ends.times[track], mut budget)?
+    }
+    .Some(at)
+}
+
+/// Adds the samples of one run and says where they end. `base` is what its own place is counted from.
+fn Samples.read_trun(mut s: Samples, mut r: Reader, base: u64, at: u64, d: Defaults, mut dts: i64, mut budget: Budget) -> u64 fails { container.Error } {
+    let (version, flags) = r.full_header()?
+    let each: u64 = 0
+    for bit in [0x100u32, 0x200, 0x400, 0x800] { if flags & bit != 0 { each += 4 } }
+    let n = r.u32()?.to_u64()
+    if each > 0 { r.check_count(n, each)? } else { budget.take_bytes(n.saturating_mul(std.num.max<u64>(d.size.to_u64(), 1)), "trun sample count")? }
+    budget.take(n)?
+    let offset = if flags & 1 != 0 { base.wrapping_add(r.i32()?.to_i64().to_u64()) } else { at }
+    let first: Option<u32> = if flags & 4 != 0 { .Some(r.u32()?) } else { .None }
+    s.reserve(n)
+    for i in 0..n {
+        let duration = if flags & 0x100 != 0 { r.u32()? } else { d.duration }
+        let size = if flags & 0x200 != 0 { r.u32()? } else { d.size }
+        let own = if flags & 0x400 != 0 { r.u32()? } else { d.flags }
+        if i == 0 { own = first ?? own }
+        let shift: i64 = 0
+        if flags & 0x800 != 0 { shift = if version == 0 { r.u32()?.to_i64() } else { r.i32()?.to_i64() } }
+        s.push(Sample { offset, size, dts, pts: dts.saturating_add(shift), duration, is_sync: own & 0x1_0000 == 0, entry: d.entry })
+        offset = offset.saturating_add(size.to_u64())
+        dts = dts.saturating_add(duration.to_i64())
+    }
+    offset
+}
+
+// ---------------------------------------------------------------- titles
+
+/// Adds an entry unless `left` is used up.
+fn Film.add_text(mut f: Film, key: str, value: [u8], mut left: u64) {
+    let text = std.text.from_utf8_lossy(value)
+    let cost = key.len() + text.len() + METADATA_ENTRY
+    if cost > left { return }
+    left -= cost
+    f.metadata.push((key.clone(), move text))
+}
+
+fn Film.read_udta(mut f: Film, data: [u8], mut left: u64) {
+    let all = Boxes.of(data)
+    while all.next_good() is .Some(b) {
+        let p = b.payload
+        if b.kind.text() == "meta" { f.read_meta(p, mut left) } else if b.kind.code >> 24 == 0xA9 && p.len() >= 4 {
+            let n = p[0].to_u64() << 8 | p[1].to_u64()
+            if n <= p.len() - 4 { f.add_text(b.kind.text(), p[4..4 + n], mut left) }
+        }
+    }
+}
+
+/// iTunes' list, and QuickTime's, which has its keys beside it.
+fn Film.read_meta(mut f: Film, data: [u8], mut left: u64) {
+    // QuickTime's box has no version and flags.
+    let body = if data.len() >= 8 && data[4..8] == b"hdlr" { data } else { data[std.num.min<u64>(4, data.len())..] }
+    let keys: Vec<str> = []
+    if find(body, "keys") is .Some(k) { read_keys(k, mut keys) catch { _ => {} } }
+    let .Some(list) = find(body, "ilst") else { return }
+    let all = Boxes.of(list)
+    while all.next_good() is .Some(b) {
+        let .Some(d) = find(b.payload, "data") else { continue }
+        // Only text, which is kind 1, or 0 when that isn't known.
+        if d.len() < 8 || d[1] != 0 || d[2] != 0 || d[3] > 1 { continue }
+        let n = b.kind.code.to_u64()
+        if n >= 1 && n <= keys.len() { f.add_text(keys[n - 1], d[8..], mut left) } else { f.add_text(b.kind.text(), d[8..], mut left) }
+    }
+}
+
+fn read_keys(data: [u8], mut keys: Vec<str>) fails { container.Error } {
+    let r = Reader.new(data, "keys")
+    r.full_header()?
+    for _ in 0..r.count(8)? {
+        let n = r.u32()?.to_u64()
+        r.skip(4)?
+        keys.push(std.text.from_utf8_lossy(r.bytes(n.saturating_sub(8))?))
+    }
+}

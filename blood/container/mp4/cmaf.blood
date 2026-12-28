@@ -1,0 +1,334 @@
+/// MP4 in fragments for streaming over HTTP (HLS): the start of a track and its segments, written and read back. What
+/// comes out depends on nothing but what goes in, and everything has a limit.
+///
+/// Ported from `crates/container/src/isobmff/cmaf.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mp4.cmaf
+
+pub const MOST_SEGMENT: u64 = 67_108_864
+/// Samples in a segment that is written, and in one that is read.
+pub const MOST_SAMPLES: u64 = 65_536
+pub const MOST_READ_SAMPLES: u64 = 8192
+/// Bytes of a start that is read.
+pub const MOST_START: u64 = 1_048_576
+
+fn invalid(what: str) -> container.Error { container.Error.Invalid { message: what.clone() } }
+
+/// What an entry says about Dolby sound, with its rate and how many samples a frame has, from a frame of it (ETSI TS
+/// 102 366, annex F). Frames of E-AC-3 that need another one are refused.
+pub fn dolby(frame: [u8], enhanced: bool) -> (container.mp4.Codec, u32, u32) fails { container.Error } {
+    try { read_dolby(frame, enhanced)? } catch {
+        container.BitError.Eof | container.BitError.InvalidExpGolomb | container.BitError.InvalidNalLengthSize => fail invalid("Dolby syncframe")
+        e => fail e
+    }
+}
+
+fn read_dolby(frame: [u8], enhanced: bool) -> (container.mp4.Codec, u32, u32) fails { container.Error, container.BitError } {
+    let r = container.BitReader.new(frame)
+    let w = container.BitWriter.new()
+    if r.read_bits(16)? != 0x0B77 { fail invalid("Dolby syncframe") }
+    if !enhanced {
+        r.skip(16)?
+        let rate_code = r.read_bits(2)?
+        let size_code = r.read_bits(6)?
+        let version = r.read_bits(5)?
+        let mode = r.read_bits(3)?
+        let channels = r.read_bits(3)?
+        if version > 8 || size_code > 37 { fail invalid("Dolby syncframe") }
+        if channels & 1 != 0 && channels != 1 { r.read_bits(2)? }
+        if channels & 4 != 0 { r.read_bits(2)? }
+        if channels == 2 { r.read_bits(2)? }
+        let low = r.read_bits(1)?
+        if rate_code == 3 { fail invalid("Dolby syncframe") }
+        w.write_bits(rate_code, 2)
+        w.write_bits(version, 5)
+        w.write_bits(mode, 3)
+        w.write_bits(channels, 3)
+        w.write_bits(low, 1)
+        w.write_bits(size_code / 2, 5)
+        w.write_bits(0, 5)
+        return (.Ac3 { dac3: w.finish() }, RATES[rate_code.to_u64()], 1536)
+    }
+    if r.read_bits(2)? != 0 || r.read_bits(3)? != 0 { fail container.Error.Unsupported { what: "dependent E-AC-3" } }
+    let size = (r.read_bits(11)? + 1) * 2
+    if size.to_u64() != frame.len() { fail invalid("Dolby syncframe") }
+    let rate_code = r.read_bits(2)?
+    let next = r.read_bits(2)?.to_u64()
+    if rate_code == 3 && next == 3 { fail invalid("Dolby syncframe") }
+    let (rate, blocks): (u32, u32) = if rate_code == 3 { (RATES[next] / 2, 6) } else { (RATES[rate_code.to_u64()], BLOCKS[next]) }
+    let channels = r.read_bits(3)?
+    let low = r.read_bits(1)?
+    let version = r.read_bits(5)?
+    if version < 11 || version > 16 { fail invalid("Dolby syncframe") }
+    let samples = blocks * 256
+    let per_second = size.to_u64() * 8 * rate.to_u64()
+    let kbps = (per_second + samples.to_u64() * 1000 - 1) / (samples.to_u64() * 1000)
+    if kbps > 8191 { fail invalid("Dolby syncframe") }
+    w.write_bits(kbps.to_u32(), 13)
+    w.write_bits(0, 3)
+    w.write_bits(rate_code, 2)
+    w.write_bits(version, 5)
+    w.write_bits(0, 5)
+    w.write_bits(channels, 3)
+    w.write_bits(low, 1)
+    w.write_bits(0, 8)
+    (.Eac3 { dec3: w.finish() }, rate, samples)
+}
+
+const RATES: [u32; 3] = [48000, 44100, 32000]
+const BLOCKS: [u32; 4] = [1, 2, 3, 6]
+
+/// The start of a stream. The tracks count from 1; streams for HLS have one each.
+pub fn write_start(tracks: Vec<container.mp4.TrackPlan>) -> Vec<u8> fails { container.Error } {
+    if tracks.is_empty() || tracks.len() > 32 { fail container.Error.TooLarge { what: "CMAF tracks" } }
+    let size: u64 = 0
+    for t in tracks {
+        check(t)?
+        match t.entry.codec {
+            .Avc(c) => {
+                for n in c.sps { size += n.len() }
+                for n in c.pps { size += n.len() }
+                size += c.more.len()
+            }
+            .Hevc(c) => for a in c.arrays { for n in a.units { size += n.len() } }
+            _ => {}
+        }
+        if size > 1_048_576 { fail container.Error.TooLarge { what: "CMAF configuration" } }
+    }
+    let w = container.mp4.FragmentWriter.new(container.mp4.Plan { brand: .Cmaf })
+    for t in tracks {
+        let plan = t.clone()
+        // The parameter sets are in the entry only, which these names say.
+        match t.entry.codec {
+            .Avc(_) => plan.entry.format = container.mp4.FourCc.of("avc1")
+            .Hevc(h) => {
+                let own = h.clone()
+                for i in 0..own.arrays.len() { own.arrays[i].complete = true }
+                plan.entry.format = container.mp4.FourCc.of("hvc1")
+                plan.entry.codec = .Hevc(own)
+            }
+            _ => {}
+        }
+        w.add_track(plan)?
+    }
+    w.finish()?
+}
+
+fn units_ok(units: Vec<Vec<u8>>) -> bool {
+    if units.is_empty() || units.len() > 31 { return false }
+    for n in units { if n.is_empty() || n.len() > 65535 { return false } }
+    true
+}
+
+fn length_ok(n: u8) -> bool { n == 1 || n == 2 || n == 4 }
+
+fn hevc_ok(c: container.mp4.Hevc) -> bool {
+    if !length_ok(c.length_size) || c.arrays.len() > 32 { return false }
+    let kinds: u64 = 0
+    for a in c.arrays {
+        if !units_ok(a.units) { return false }
+        kinds = kinds | 1u64 << (a.kind & 63).to_u64()
+    }
+    kinds >> 32 & 7 == 7
+}
+
+/// Fails unless the track can be streamed.
+pub fn check(t: container.mp4.TrackPlan) fails { container.Error } {
+    let e = t.entry
+    let format = e.format.text()
+    let fits = match e.codec {
+        .Avc(c) => length_ok(c.length_size) && units_ok(c.sps) && units_ok(c.pps) && c.more.len() <= 65535
+        .Hevc(c) => hevc_ok(c)
+        .Aac(c) => c.config.len() <= 64 && (container.mp4.read_asc(c.config) ?? (0, 0, 0)).1 > 0 && format == "mp4a"
+        .Ac3 { dac3 } => dac3.len() == 3 && format == "ac-3"
+        .Eac3 { dec3 } => dec3.len() >= 5 && dec3.len() <= 64 && format == "ec-3"
+        _ => false
+    }
+    let picture = e.codec is .Avc(_) || e.codec is .Hevc(_)
+    let plain = t.timescale > 0 && t.language.len() <= 64 && t.edits.is_empty() && t.start.is_none() && (if t.name is .Some(n) { n.len() <= 256 } else { true })
+    let shape = if e.video is .Some(v) {
+        picture && e.audio.is_none() && v.width > 0 && v.height > 0 && v.compressor.len() <= 255 && !(v.color is .Some(.Icc { profile, .. }) && profile.len() > 65536)
+    } else if e.audio is .Some(a) { !picture && a.sample_rate >= 1.0 && a.sample_rate <= 65535.0 && a.channels >= 1 && a.channels <= 32 && a.version == 0 } else { false }
+    if !fits || !plain || !shape { fail container.Error.Write { message: "invalid CMAF track" } }
+}
+
+/// A HEVC picture without the parameter sets that the start has already. Others are refused, as they need a new start.
+pub fn strip_sets(c: container.mp4.Hevc, data: [u8]) -> Vec<u8> fails { container.Error } {
+    if !length_ok(c.length_size) || data.len() > MOST_SEGMENT { fail container.Error.TooLarge { what: "HEVC sample" } }
+    let out = std.bytes.Bytes.new()
+    let width = c.length_size.to_u64()
+    let at: u64 = 0
+    for _ in 0..4096 {
+        if at == data.len() {
+            if out.is_empty() { fail container.Error.Write { message: "empty HEVC AU" } }
+            return out.into_vec()
+        }
+        if data.len() - at < width { fail container.Error.Truncated { what: "HEVC NAL length" } }
+        let size: u64 = 0
+        for i in 0..width { size = size << 8 | data[at + i].to_u64() }
+        let from = at + width
+        if size > data.len() - from { fail container.Error.Truncated { what: "HEVC NAL" } }
+        let unit = data[from..from + size]
+        if size < 2 || unit[0] & 0x80 != 0 || unit[1] & 7 == 0 { fail invalid("HEVC NAL header") }
+        let kind = unit[0] >> 1 & 63
+        if kind < 32 || kind > 34 { out.push_bytes(data[at..from + size]) } else if !has_unit(c, kind, unit) { fail container.Error.Unsupported { what: "in-band HEVC configuration change" } }
+        at = from + size
+    }
+    fail container.Error.TooLarge { what: "HEVC NAL count" }
+}
+
+fn has_unit(c: container.mp4.Hevc, kind: u8, unit: [u8]) -> bool {
+    for a in c.arrays { if a.kind == kind { for n in a.units { if n[..] == unit { return true } } } }
+    false
+}
+
+/// One segment of one track, whose samples lie in `data` one after the other. `time` is when the first is decoded.
+pub fn write_segment(number: u32, time: u64, data: [u8], pieces: Vec<container.mp4.Piece>) -> Vec<u8> fails { container.Error } {
+    if number == 0 || pieces.is_empty() || pieces.len() > MOST_SAMPLES { fail container.Error.Write { message: "invalid CMAF sequence/sample count" } }
+    let size: u64 = 0
+    let end = time
+    for p in pieces {
+        size = size.saturating_add(p.size)
+        if size > MOST_SEGMENT { fail container.Error.TooLarge { what: "CMAF media" } }
+        if p.size == 0 || p.duration == 0 { fail container.Error.Write { message: "empty CMAF sample" } }
+        let far = p.shift.unsigned_abs().to_u64()
+        if p.shift < 0 && far > end || p.shift > 0 && far > std.u64.MAX - end { fail container.Error.Write { message: "invalid CMAF PTS" } }
+        if p.duration.to_u64() > std.u64.MAX - end { fail container.Error.TooLarge { what: "CMAF timestamp" } }
+        end += p.duration.to_u64()
+    }
+    if size != data.len() { fail container.Error.Write { message: "CMAF samples and media differ in size" } }
+    let b = std.bytes.Bytes.with_capacity(size + 96 + 16 * pieces.len())
+    let moof = container.mp4.begin(mut b, "moof")
+    let at = container.mp4.begin_full(mut b, "mfhd", 0, 0)
+    b.push_u32_be(number)
+    container.mp4.close(mut b, at)
+    let traf = container.mp4.begin(mut b, "traf")
+    at = container.mp4.begin_full(mut b, "tfhd", 0, 0x20000)
+    b.push_u32_be(1)
+    container.mp4.close(mut b, at)
+    at = container.mp4.begin_full(mut b, "tfdt", 1, 0)
+    b.push_u64_be(time)
+    container.mp4.close(mut b, at)
+    at = container.mp4.begin_full(mut b, "trun", 1, 0xF01)
+    b.push_u32_be(pieces.len().to_u32())
+    // All before the media takes 96 bytes, and 16 for each sample.
+    b.push_u32_be((96 + 16 * pieces.len()).to_u32())
+    let first = pieces[0].shift.to_i64()
+    let since: u64 = 0
+    for p in pieces {
+        // One that shows before the first can't be decoded after a jump here, which players have to know.
+        let leading = p.shift.to_i64() < first && since < (first - p.shift.to_i64()).to_u64()
+        b.push_u32_be(p.duration)
+        b.push_u32_be(p.size.to_u32())
+        b.push_u32_be((if p.is_sync { 0x0200_0000u32 } else { 0x0101_0000 }) | if leading { 0x0400_0000 } else { 0 })
+        b.push_u32_be(p.shift.to_u32())
+        since += p.duration.to_u64()
+    }
+    container.mp4.close(mut b, at)
+    container.mp4.close(mut b, traf)
+    container.mp4.close(mut b, moof)
+    container.mp4.leaf(mut b, "mdat", data)
+    b.into_vec()
+}
+
+/// Reads what `write_start` made for one track, and refuses all else.
+pub fn read_start(data: [u8]) -> container.mp4.Track fails { container.Error } {
+    if data.len() > MOST_START { fail container.Error.TooLarge { what: "CMAF init" } }
+    let top = exactly(data, container.Span { from: 0, to: data.len() }, ["ftyp", "moov"])?
+    if data[top[0].from..top[0].to] != b"iso6\0\0\0\x01iso6cmfcmp41" { fail invalid("CMAF init: brand") }
+    let film = provide { container.Source.Memory(data) } { container.mp4.open_start(MOST_START)? }
+    let mvex: Option<container.Span> = .None
+    let all = container.mp4.Boxes.within(data, top[1])
+    while all.next_good() is .Some(b) { if b.kind.text() == "mvex" && mvex.is_none() { mvex = .Some(b.inner) } }
+    let .Some(inside) = mvex else { fail invalid("CMAF init: mvex") }
+    let trex = exactly(data, inside, ["trex"])?[0]
+    if data[trex.from..trex.to] != b"\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0" { fail invalid("CMAF init: trex") }
+    if film.tracks.len() != 1 { fail invalid("CMAF init: track count") }
+    let t = film.tracks[0].clone()
+    if t.entries.len() != 1 { fail invalid("CMAF init: sample descriptions") }
+    let e = t.entries[0]
+    let (kind, format): (container.mp4.Kind, str) = match e.codec {
+        .Avc(_) => (.Video, "avc1"), .Hevc(_) => (.Video, "hvc1"), .Aac(_) => (.Audio, "mp4a"), .Ac3 { .. } => (.Audio, "ac-3"), .Eac3 { .. } => (.Audio, "ec-3")
+        _ => fail invalid("CMAF init: codec")
+    }
+    if t.id != 1 || t.kind != kind || e.format.text() != format || t.duration != 0 || !t.samples.is_empty() || !t.edits.is_empty() { fail invalid("CMAF init: track") }
+    check(container.mp4.TrackPlan { entry: e.clone(), timescale: t.timescale }) catch { _ => fail invalid("CMAF init: sample description") }
+    t
+}
+
+/// Reads what `write_segment` made: where in `data` each sample is, and when it plays. They fill the media without a gap.
+pub fn read_segment(data: [u8], number: u32) -> Vec<container.mp4.Sample> fails { container.Error } {
+    if data.len() > 104 + 16 * MOST_READ_SAMPLES + MOST_SEGMENT { fail container.Error.TooLarge { what: "CMAF segment" } }
+    let top = exactly(data, container.Span { from: 0, to: data.len() }, ["moof", "mdat"])?
+    let moof = exactly(data, top[0], ["mfhd", "traf"])?
+    let traf = exactly(data, moof[1], ["tfhd", "tfdt", "trun"])?
+    let r = container.mp4.Reader.new(data[moof[0].from..moof[0].to], "mfhd")
+    if number == 0 || r.full_header()? != (0, 0) || r.u32()? != number || r.remaining() > 0 { fail invalid("CMAF segment: sequence") }
+    r = container.mp4.Reader.new(data[traf[0].from..traf[0].to], "tfhd")
+    if r.full_header()? != (0, 0x20000) || r.u32()? != 1 || r.remaining() > 0 { fail invalid("CMAF segment: tfhd") }
+    r = container.mp4.Reader.new(data[traf[1].from..traf[1].to], "tfdt")
+    if r.full_header()? != (1, 0) { fail invalid("CMAF segment: tfdt") }
+    let time = r.u64()?
+    if time > std.i64.MAX.to_u64() { fail invalid("CMAF segment: decode time") }
+    if r.remaining() > 0 { fail invalid("CMAF segment: tfdt") }
+    r = container.mp4.Reader.new(data[traf[2].from..traf[2].to], "trun")
+    if r.full_header()? != (1, 0xF01) { fail invalid("CMAF segment: trun flags") }
+    let n = r.u32()?.to_u64()
+    let far = r.i32()?.to_i64()
+    if n == 0 || n > MOST_READ_SAMPLES || r.remaining() != n * 16 { fail invalid("CMAF segment: sample count") }
+    let media = top[1]
+    if far != media.from.to_i64() || media.to - media.from > MOST_SEGMENT { fail invalid("CMAF segment: data offset") }
+    let dts = time.to_i64()
+    let at = media.from
+    let out = Vec.with_capacity<container.mp4.Sample>(n)
+    for _ in 0..n {
+        let (duration, size, flags, shift) = (r.u32()?, r.u32()?, r.u32()?, r.i32()?)
+        // `dts` is 0 or more, so only a later time can be too large.
+        let most = std.i64.MAX - dts
+        if size.to_u64() > media.to - at || shift.to_i64() > most || dts + shift.to_i64() < 0 || duration.to_i64() > most { fail invalid("CMAF segment: sample bounds") }
+        let own = flags & 0xFBFF_FFFF
+        if duration == 0 || size == 0 || own != 0x0200_0000 && own != 0x0101_0000 { fail invalid("CMAF segment: sample") }
+        out.push(container.mp4.Sample { offset: at, size, dts, pts: dts + shift.to_i64(), duration, is_sync: flags & 0x1_0000 == 0, entry: 1 })
+        at += size.to_u64()
+        dts += duration.to_i64()
+    }
+    if at != media.to { fail invalid("CMAF segment: sample sizes") }
+    out
+}
+
+/// What is in the boxes that fill `part`, which have to be of these kinds, in this order, with plain headers.
+fn exactly(data: [u8], part: container.Span, kinds: [str]) -> Vec<container.Span> fails { container.Error } {
+    let out: Vec<container.Span> = []
+    let all = container.mp4.Boxes.within(data, part)
+    while all.next()? is .Some(b) {
+        // A size of 0 stands for all that is left.
+        let open = data[b.from..b.from + 4] == [0u8, 0, 0, 0]
+        if out.len() >= kinds.len() || b.kind.text() != kinds[out.len()] || b.inner.from - b.from != 8 || open { fail container.Error.Invalid { message: "CMAF: unexpected box '${b.kind.text()}'" } }
+        out.push(b.inner)
+    }
+    if out.len() != kinds.len() || out[out.len() - 1].to != part.to { fail container.Error.Truncated { what: "CMAF box" } }
+    out
+}
+
+/// When to decode the picture number `ordinal` of a film with pictures of the same length that only says when they show,
+/// and how much later it shows. All show later by as many pictures as can be out of order, so that no time is below 0.
+pub fn timestamp(start: i64, pts: i64, ordinal: u64, duration: u32, depth: u32) -> (u64, i32) fails { container.Error } {
+    if duration == 0 || depth > 16 || ordinal > MOST_SAMPLES { fail invalid("CMAF timing") }
+    let after = (ordinal * duration.to_u64()).to_i64()
+    if start > 0 && std.i64.MAX - start < after {
+        // Past what fits in 63 bits, but not in 64.
+        let dts = start.to_u64() + after.to_u64()
+        let shift = depth.to_i64() * duration.to_i64() - (dts - std.i64.MAX.to_u64()).to_i64()
+        if pts < 0 || shift < std.i64.MIN + (std.i64.MAX - pts) { fail invalid("CMAF timing") }
+        return (dts, narrow(shift - (std.i64.MAX - pts))?)
+    }
+    let dts = start + after
+    if dts < 0 { fail invalid("CMAF timing") }
+    // `pts` is at least -2^63 and the rest is small, so this is taken apart to stay in 64 bits.
+    let late = pts.saturating_sub(dts)
+    (dts.to_u64(), narrow(late.saturating_add(depth.to_i64() * duration.to_i64()))?)
+}
+
+fn narrow(n: i64) -> i32 fails { container.Error } {
+    if n > std.i32.MAX.to_i64() || n < std.i32.MIN.to_i64() { fail invalid("CMAF timing") }
+    n.to_i32()
+}

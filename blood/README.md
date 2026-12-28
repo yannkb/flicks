@@ -10,19 +10,19 @@ A rewrite of [Flicks](https://github.com/anomalyco/flicks) from Rust to Blood, c
 - Notices stay: see `../THIRD_PARTY_NOTICES`. No GPL code.
 
 ## Licence
-12 crates are MIT OR Apache-2.0 (94,744 lines): their ports carry the same licence and may be published.
-The other 12 (36,345 lines) are UNLICENSED: a port of them stays on this Mac until Anomaly licenses or allows it.
+12 crates are MIT OR Apache-2.0 (94,744 lines): their ports carry the same licence.
+The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, as the owner of this fork reported on 28/12/2026. It is not under an open licence: all rights stay with Anomaly.
 
 ## Order
 
-| Step | Crates | Rust lines | May be published | State |
+| Step | Crates | Rust lines | Open licence | State |
 |---|---|---|---|---|
-| 1 | `container`: bits, MP4, Matroska | 14,496 | yes | bits done |
+| 1 | `container`: bits, MP4, Matroska | 14,496 | yes | bits and MP4 done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
-| 6 | the protocol, from a description and not from `client` | 2,625 | yes | |
+| 6 | `client`: the protocol | 2,625 | no | |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
@@ -37,3 +37,12 @@ Apple silicon, 60 MB of random bytes, median of 5 runs, Blood against Rust (28/1
 | Escape, unescape, find NAL units | 172 ms | 142 ms | yes |
 
 100,000 random cases of every bit operation give the same 72 MB of text.
+
+MP4, against the same functions in Rust:
+
+- 149 films in every shape ffmpeg makes (9 video and 19 audio codecs, whole and in fragments, MP4 and MOV) read the same: every field, every sample.
+- 47,537 damaged copies of them read the same, with the same errors, and none ends the program.
+- Each of the 149 films and of 4,500 damaged ones written again in 9 ways, and as a stream, gives the same bytes (1 GB).
+- A film of 2 hours with 496,938 samples opens in 11.5 ms (Rust 12.1), in fragments in 40 ms (Rust 114).
+
+`compare/films.py` makes the films. Differences on purpose: films are written in memory only, and titles longer than 65,535 bytes are cut instead of breaking the file.

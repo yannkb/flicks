@@ -1,0 +1,263 @@
+/// The other half is `crates/container/examples/mp4.rs`.
+namespace compare.mp4
+
+fn hex(mut o: std.bytes.Bytes, d: [u8]) {
+    for b in d { o.push_hex(b.to_u64(), 2, .Lower) }
+    o.push_byte(' ')
+}
+
+fn b(on: bool) -> str { if on { "1" } else { "0" } }
+
+fn put_codec(mut o: std.bytes.Bytes, c: container.mp4.Codec) {
+    o.push_str("  ${c.name()} ")
+    match c {
+        .Avc(a) => {
+            o.push_str("${a.profile} ${a.compatibility} ${a.level} ${a.length_size} ")
+            for s in a.sps { hex(mut o, s) }
+            o.push_str("| ")
+            for s in a.pps { hex(mut o, s) }
+            o.push_str("| ")
+            hex(mut o, a.more)
+        }
+        .Hevc(h) => {
+            o.push_str("${h.profile_space} ${b(h.tier)} ${h.profile} ${h.compatibility} ${h.constraints} ${h.level} ${h.min_segmentation} ${h.parallelism} ${h.chroma_format} ${h.luma_depth} ${h.chroma_depth} ${h.average_frame_rate} ${h.constant_frame_rate} ${h.temporal_layers} ${b(h.temporal_nested)} ${h.length_size} ")
+            for a in h.arrays {
+                o.push_str("${b(a.complete)} ${a.kind} ")
+                for n in a.units { hex(mut o, n) }
+            }
+        }
+        .Av1(a) => {
+            o.push_str("${a.profile} ${a.level} ${b(a.tier)} ${b(a.high_depth)} ${b(a.twelve_bit)} ${b(a.monochrome)} ${b(a.subsampling_x)} ${b(a.subsampling_y)} ${a.sample_position} ${if a.initial_delay is .Some(d) { "$d" } else { "-1" }} ")
+            hex(mut o, a.obus)
+        }
+        .Vp9(v) => {
+            o.push_str("${v.profile} ${v.level} ${v.depth} ${v.subsampling} ${b(v.full_range)} ${v.primaries} ${v.transfer} ${v.matrix} ")
+            hex(mut o, v.init)
+        }
+        .Apv(a) => {
+            o.push_str("${a.profile} ${a.level} ${a.band} ${a.width} ${a.height} ${a.chroma_format} ${a.depth_less_8} ${a.capture_distance} ${b(a.capture_distance_ignored)} ${b(a.has_color)} ${a.primaries} ${a.transfer} ${a.matrix} ${b(a.full_range)} ")
+            hex(mut o, a.record)
+        }
+        .Aac(a) => {
+            hex(mut o, a.config)
+            o.push_str("${a.object_type} ${a.sample_rate} ${a.channel_config} ${a.channels()} ${a.most_bitrate} ${a.average_bitrate} ${a.buffer} ")
+        }
+        .Pcm(p) => o.push_str("${p.bits} ${b(p.float)} ${b(p.big_endian)} ${b(p.signed)} ${p.channels} ${p.sample_rate.to_bits()} ${p.bytes_per_frame()} ")
+        .Alac { cookie } => hex(mut o, cookie)
+        .Opus(x) => {
+            o.push_str("${x.channels} ${x.pre_skip} ${x.input_rate} ${x.gain} ${x.mapping_family} ")
+            hex(mut o, x.mapping)
+        }
+        .Flac(f) => {
+            hex(mut o, f.blocks)
+            o.push_str("${f.sample_rate} ${f.channels} ${f.bits} ${f.samples} ")
+        }
+        .Ac3 { dac3 } => hex(mut o, dac3)
+        .Eac3 { dec3 } => hex(mut o, dec3)
+        .Timecode(t) => o.push_str("${t.flags} ${t.timescale} ${t.frame_duration} ${t.frames_per_second} ${if t.start is .Some(n) { "$n" } else { "-1" }} ${if t.name is .Some(n) { n.clone() } else { "-" }} ${t.text(t.start ?? 12345)} ")
+        .Unknown { raw } => hex(mut o, raw)
+        .ProRes | .Jpeg | .Dnx | .Mp3 => {}
+    }
+    o.push_byte('\n')
+}
+
+fn put_entry(mut o: std.bytes.Bytes, e: container.mp4.Entry) {
+    o.push_str("  entry ${e.format.text()} ${e.data_reference}")
+    if e.bitrate is .Some(r) { o.push_str(" btrt ${r.buffer} ${r.most} ${r.average}") }
+    if e.video is .Some(v) {
+        o.push_str(" video ${v.width} ${v.height} ${v.horizontal_resolution} ${v.vertical_resolution} ${v.frame_count} ${v.compressor} ${v.depth} ${v.vendor.text()} ${v.temporal_quality} ${v.spatial_quality}")
+        if v.color is .Some(c) {
+            match c {
+                .Nclx { primaries, transfer, matrix, full_range } => o.push_str(" nclx $primaries $transfer $matrix ${b(full_range)}")
+                .Nclc { primaries, transfer, matrix } => o.push_str(" nclc $primaries $transfer $matrix")
+                .Icc { kind, profile } => {
+                    o.push_str(" icc ${kind.text()} ")
+                    hex(mut o, profile)
+                }
+            }
+        }
+        if v.pixel_aspect is .Some(p) { o.push_str(" pasp ${p.0} ${p.1}") }
+        if v.clean_aperture is .Some(c) { o.push_str(" clap ${c.width.0} ${c.width.1} ${c.height.0} ${c.height.1} ${c.horizontal.0} ${c.horizontal.1} ${c.vertical.0} ${c.vertical.1}") }
+        if v.fields is .Some(x) { o.push_str(" fiel ${x.0} ${x.1}") }
+        if v.gamma is .Some(x) { o.push_str(" gama $x") }
+        if v.mastering is .Some(m) { o.push_str(" mdcv ${m.green.0} ${m.green.1} ${m.blue.0} ${m.blue.1} ${m.red.0} ${m.red.1} ${m.white.0} ${m.white.1} ${m.brightest} ${m.darkest}") }
+        if v.light is .Some(x) { o.push_str(" clli ${x.0} ${x.1}") }
+    }
+    if e.audio is .Some(a) {
+        o.push_str(" audio ${a.version} ${a.channels} ${a.sample_size} ${a.sample_rate.to_bits()} ${a.compression} ${a.samples_per_packet} ${a.bytes_per_packet} ${a.bytes_per_frame} ${a.bytes_per_sample} ${a.bits_per_channel} ${a.lpcm_flags} ${a.const_bytes_per_packet} ${a.const_frames_per_packet} ${if a.little_endian is .Some(x) { b(x) } else { "-1" }}")
+    }
+    o.push_byte('\n')
+    put_codec(mut o, e.codec)
+}
+
+fn put_track(mut o: std.bytes.Bytes, t: container.mp4.Track) {
+    let kind: u64 = match t.kind { .Video => 0, .Audio => 1, .Timecode => 2, .Subtitle => 3, .Other => 4 }
+    o.push_str(" track ${t.id} $kind ${t.handler.text()} ${t.name} ${t.timescale} ${t.duration} ${t.film_duration} ${t.language} ${t.width} ${t.height} ${b(t.enabled)} ${t.alternate_group} ${t.volume} ${if t.turns() is .Some(n) { "$n" } else { "-1" }} ${t.edit_offset} ${b(t.chunked)}\n")
+    for m in t.matrix { o.push_str(" $m") }
+    for e in t.edits { o.push_str(" edit ${e.duration} ${e.start} ${e.rate}") }
+    for r in t.references {
+        o.push_str(" ref ${r.0.text()}")
+        for i in r.1 { o.push_str(" $i") }
+    }
+    o.push_byte(' ')
+    hex(mut o, t.dependencies)
+    for g in t.groups {
+        o.push_str("group ${g.kind.text()}")
+        for r in g.runs { o.push_str(" ${r.0} ${r.1}") }
+        o.push_byte(' ')
+        for x in g.descriptions { hex(mut o, x) }
+    }
+    o.push_byte('\n')
+    for e in t.entries { put_entry(mut o, e) }
+    for i in 0..t.samples.len() {
+        if t.samples.get(i) is .Some(s) { o.push_str("   ${s.offset} ${s.size} ${s.dts} ${s.pts} ${s.duration} ${b(s.is_sync)} ${s.entry}\n") }
+    }
+    for x in [std.i64.MIN, 0, 1000, 90000, 1_000_000, std.i64.MAX] { o.push_str(" ${if t.sample_at(x) is .Some(n) { "$n" } else { "-1" }} ${t.samples.sync_before(x.to_u64())}") }
+    o.push_byte('\n')
+}
+
+fn dump(mut o: std.bytes.Bytes, d: [u8]) {
+    provide { container.Source.Memory(d) } {
+        try {
+            let f = container.mp4.open()?
+            o.push_str("film ${f.brand.text()} ${f.minor_version} ${b(f.quicktime)} ${f.timescale} ${f.duration} ${b(f.fragmented)} ${f.moov_offset} ${f.fragments}")
+            for x in f.brands { o.push_str(" ${x.text()}") }
+            o.push_byte('\n')
+            for x in f.metadata { o.push_str(" text ${x.0}=${x.1}\n") }
+            o.push_str(" title ${f.title() ?? "-"}\n")
+            for t in f.tracks { put_track(mut o, t) }
+        } catch { e => o.push_str("error ${e.message()}\n") }
+    }
+}
+
+fn put(mut o: std.bytes.Bytes, what: str, r: Result<Vec<u8>, container.Error>) {
+    match r {
+        .Ok(d) => {
+            o.push_str("$what ${d.len()}\n")
+            o.push_bytes(d)
+        }
+        .Err(e) => o.push_str("$what error ${e.message()}\n")
+    }
+}
+
+fn part(d: [u8], s: container.mp4.Sample) -> [u8] { if s.offset <= d.len() && s.size.to_u64() <= d.len() - s.offset { d[s.offset..s.offset + s.size.to_u64()] } else { d[0..0] } }
+
+fn rewrite(mut o: std.bytes.Bytes, d: [u8]) {
+    let film = provide { container.Source.Memory(d) } { try container.mp4.open() }
+    let .Ok(f) = film else { return }
+    for brand in [container.mp4.Brand.Mp4, .Mov, .Cmaf] { for way in 0..3 { rewrite_as(mut o, d, f, brand, way) } }
+    for t in f.tracks { if !t.entries.is_empty() { stream(mut o, d, t) } }
+}
+
+fn rewrite_as(mut o: std.bytes.Bytes, d: [u8], f: container.mp4.Film, brand: container.mp4.Brand, way: u64) {
+    let whole = container.mp4.FilmWriter.new(container.mp4.Plan { brand, timescale: f.timescale, metadata: f.metadata.clone() })
+    let parts = container.mp4.FragmentWriter.new(container.mp4.Plan { brand, timescale: f.timescale, metadata: f.metadata.clone() })
+    let ids: Vec<(u64, u64)> = []
+    let most: u64 = 0
+    for i in 0..f.tracks.len() {
+        if f.tracks[i].entries.is_empty() { continue }
+        let c = container.mp4.TrackPlan { entry: f.tracks[i].entries[0].clone(), timescale: f.tracks[i].timescale, language: f.tracks[i].language.clone() }
+        if way == 1 { c.edits = f.tracks[i].edits.clone() } else {
+            for e in f.tracks[i].edits { c.start = .Some(e.start) }
+            c.name = .Some(f.tracks[i].name.clone())
+        }
+        try {
+            ids.push((if way == 2 { parts.add_track(c)? } else { whole.add_track(c)? }, i))
+            most = std.num.max<u64>(most, f.tracks[i].samples.len())
+        } catch { e => o.push_str("track ${e.message()}\n") }
+    }
+    if way == 0 && !ids.is_empty() {
+        try {
+            let n = whole.add_timecode(0, container.mp4.Timecode { flags: 1, timescale: 30000, frame_duration: 1001, frames_per_second: 30, name: .Some("reel") }, 1000)?
+            o.push_str("timecode Some($n)\n")
+        } catch { _ => o.push_str("timecode None\n") }
+    }
+    for i in 0..most {
+        for k in ids {
+            let .Some(s) = f.tracks[k.1].samples.get(i) else { continue }
+            let shift = (s.pts - s.dts).to_i32()
+            try { if way == 2 { parts.write(k.0, part(d, s), s.duration, shift, s.is_sync)? } else { whole.write(k.0, part(d, s), s.duration, shift, s.is_sync)? } } catch { e => o.push_str("sample ${e.message()}\n") }
+        }
+        if way == 2 && i % 10 == 9 { parts.flush() catch { e => o.push_str("flush ${e.message()}\n") } }
+    }
+    put(mut o, "film", if way == 2 { try parts.finish() } else { try whole.finish(way == 1) })
+}
+
+fn stream(mut o: std.bytes.Bytes, d: [u8], t: container.mp4.Track) {
+    let e = t.entries[0]
+    let media = std.bytes.Bytes.new()
+    let pieces: Vec<container.mp4.Piece> = []
+    for i in 0..std.num.min<u64>(t.samples.len(), 40) {
+        let .Some(s) = t.samples.get(i) else { continue }
+        media.push_bytes(part(d, s))
+        pieces.push(container.mp4.Piece { size: part(d, s).len(), duration: s.duration, shift: (s.pts - s.dts).to_i32(), is_sync: s.is_sync })
+    }
+    let first = if t.samples.get(0) is .Some(s) { part(d, s) } else { d[0..0] }
+    for enhanced in [false, true] {
+        try {
+            let (c, rate, n) = container.mp4.cmaf.dolby(first, enhanced)?
+            o.push_str("dolby $rate $n")
+            put_codec(mut o, c)
+        } catch { e => o.push_str("dolby ${e.message()}\n") }
+    }
+    let start = try container.mp4.cmaf.write_start([container.mp4.TrackPlan { entry: e.clone(), timescale: t.timescale }])
+    if start is .Ok(b) {
+        try {
+            let back = container.mp4.cmaf.read_start(b)?
+            o.push_str("start ${back.id} ${back.timescale}")
+            put_codec(mut o, back.entries[0].codec)
+        } catch { e => o.push_str("start ${e.message()}\n") }
+    }
+    put(mut o, "start", start)
+    if e.codec is .Hevc(c) { for i in 0..pieces.len() { if t.samples.get(i) is .Some(s) { put(mut o, "stripped", try container.mp4.cmaf.strip_sets(c, part(d, s))) } } }
+    let seg = try container.mp4.cmaf.write_segment(7, if t.samples.get(0) is .Some(s) { s.dts.to_u64() } else { 0 }, media.view_of(), pieces)
+    if seg is .Ok(b) {
+        try { for s in container.mp4.cmaf.read_segment(b, 7)? { o.push_str("${s.offset} ${s.size} ${s.dts} ${s.pts} ${s.duration} ${if s.is_sync { "1" } else { "0" }}\n") } } catch { e => o.push_str("segment ${e.message()}\n") }
+    }
+    put(mut o, "segment", seg)
+    for i in 0..pieces.len() {
+        let .Some(s) = t.samples.get(i) else { continue }
+        try {
+            let (a, x) = container.mp4.cmaf.timestamp(t.edit_offset, s.pts, i, s.duration, 2)?
+            o.push_str("time $a $x\n")
+        } catch { e => o.push_str("time ${e.message()}\n") }
+    }
+}
+
+fn time(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let length = std.sys.Fs.stat(path)?.len
+    for _ in 0..7 {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { container.Source.File(fd, length) } {
+            let at = std.perf.now_ns()
+            let f = container.mp4.open() ?? container.mp4.Film {}
+            let opened = std.perf.now_ns() - at
+            let n: u64 = 0
+            let sum: u64 = 0
+            for t in f.tracks {
+                for i in 0..t.samples.len() {
+                    if t.samples.get(i) is .Some(s) {
+                        n += 1
+                        sum = sum.wrapping_add(s.offset ^ s.pts.to_u64())
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("open ${opened / 1000} us, open and list ${(std.perf.now_ns() - at) / 1000} us, $n samples, $sum")
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "time" { return time(args[1])? }
+        let o = std.bytes.Bytes.new()
+        if args[0] == "pack" || args[0] == "writepack" {
+            let d = std.sys.Fs.read(args[1])?
+            let r = std.bytes.Reader.new(d)
+            while r.u32_be() is .Some(n) { if r.take(n.to_u64()) is .Some(film) { if args[0] == "pack" { dump(mut o, film) } else { rewrite(mut o, film) } } }
+        } else if args[0] == "write" { for i in 1..args.len() { rewrite(mut o, std.sys.Fs.read(args[i])?) } } else { for path in args { dump(mut o, std.sys.Fs.read(path)?) } }
+        std.sys.Stdio.write_out(o)?
+    }
+}

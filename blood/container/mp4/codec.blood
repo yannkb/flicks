@@ -1,0 +1,710 @@
+/// What a track is made of: its entries in `stsd` and the records codecs keep in them.
+///
+/// Ported from `crates/container/src/isobmff/codec.rs` (craft-libs, MIT OR Apache-2.0).
+namespace container.mp4
+
+/// One description of the samples of a track.
+@derive(Eq, Show)
+pub struct Entry {
+    /// `avc1`, `mp4a` and so on.
+    format: FourCc
+    data_reference: u16
+    codec: Codec
+    video: Option<Video> = .None
+    audio: Option<Audio> = .None
+    bitrate: Option<BitRate> = .None
+}
+
+/// What all entries with a picture say.
+@derive(Eq, Show)
+pub struct Video {
+    width: u16 = 0
+    height: u16 = 0
+    /// In pixels per inch, as 16.16 fixed point.
+    horizontal_resolution: u32 = 0
+    vertical_resolution: u32 = 0
+    frame_count: u16 = 0
+    compressor: str = ""
+    depth: u16 = 0
+    vendor: FourCc = FourCc {}
+    temporal_quality: u32 = 0
+    spatial_quality: u32 = 0
+    color: Option<Color> = .None
+    /// How wide and how high a pixel is.
+    pixel_aspect: Option<(u32, u32)> = .None
+    clean_aperture: Option<CleanAperture> = .None
+    /// How many fields a picture has, and in which order.
+    fields: Option<(u8, u8)> = .None
+    /// As 16.16 fixed point.
+    gamma: Option<u32> = .None
+    mastering: Option<Mastering> = .None
+    /// The brightest pixel and the brightest picture on average, in cd/m²; 0 when unknown.
+    light: Option<(u16, u16)> = .None
+}
+
+/// The screen a film was made on (SMPTE ST 2086): colours in steps of 0.00002, as green, blue, red and white, and
+/// light in steps of 0.0001 cd/m².
+@derive(Copy, Eq, Show)
+pub struct Mastering { green: (u16, u16), blue: (u16, u16), red: (u16, u16), white: (u16, u16), brightest: u32, darkest: u32 }
+
+@derive(Eq, Show)
+pub enum Color {
+    Nclx { primaries: u16, transfer: u16, matrix: u16, full_range: bool }
+    /// QuickTime's.
+    Nclc { primaries: u16, transfer: u16, matrix: u16 }
+    Icc { kind: FourCc, profile: Vec<u8> }
+}
+
+/// The part of the picture to show, each as a fraction.
+@derive(Copy, Eq, Show)
+pub struct CleanAperture { width: (u32, u32), height: (u32, u32), horizontal: (i32, u32), vertical: (i32, u32) }
+
+@derive(Copy, Eq, Show)
+pub struct BitRate { buffer: u32, most: u32, average: u32 }
+
+/// What all entries with sound say, with what versions 1 and 2 of QuickTime add.
+@derive(Eq, Show)
+pub struct Audio {
+    version: u16 = 0
+    channels: u32 = 0
+    /// Bits of one sample; 16 for most compressed formats.
+    sample_size: u16 = 0
+    sample_rate: f64 = 0.0
+    compression: i16 = 0
+    samples_per_packet: u32 = 0
+    bytes_per_packet: u32 = 0
+    bytes_per_frame: u32 = 0
+    bytes_per_sample: u32 = 0
+    bits_per_channel: u32 = 0
+    lpcm_flags: u32 = 0
+    const_bytes_per_packet: u32 = 0
+    const_frames_per_packet: u32 = 0
+    /// What an `enda` box says.
+    little_endian: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub enum Codec {
+    Avc(Avc)
+    Hevc(Hevc)
+    Av1(Av1)
+    Vp9(Vp9)
+    ProRes
+    Jpeg
+    Dnx
+    Apv(Apv)
+    Aac(Aac)
+    /// Any layer of MPEG-1 or 2 sound: only the frames say which.
+    Mp3
+    Pcm(Pcm)
+    Alac { cookie: Vec<u8> }
+    Opus(Opus)
+    Flac(Flac)
+    Ac3 { dac3: Vec<u8> }
+    Eac3 { dec3: Vec<u8> }
+    Timecode(Timecode)
+    /// Any other, with all of its entry after the header.
+    Unknown { raw: Vec<u8> }
+}
+
+pub fn Codec.name(c: Codec) -> str {
+    match c {
+        .Avc(_) => "h264", .Hevc(_) => "hevc", .Av1(_) => "av1", .Vp9(_) => "vp9", .ProRes => "prores", .Jpeg => "mjpeg", .Dnx => "dnxhd"
+        .Apv(_) => "apv", .Aac(_) => "aac", .Mp3 => "mp3", .Pcm(_) => "pcm", .Alac { .. } => "alac", .Opus(_) => "opus", .Flac(_) => "flac"
+        .Ac3 { .. } => "ac3", .Eac3 { .. } => "eac3", .Timecode(_) => "timecode", .Unknown { .. } => "unknown"
+    }
+}
+
+// ---------------------------------------------------------------- records
+
+/// `avcC` (ISO/IEC 14496-15, 5.3.3).
+@derive(Eq, Show)
+pub struct Avc {
+    profile: u8
+    compatibility: u8
+    level: u8
+    /// How many bytes the length before each NAL unit has.
+    length_size: u8
+    sps: Vec<Vec<u8>>
+    pps: Vec<Vec<u8>>
+    /// What high profiles add at the end.
+    more: Vec<u8>
+}
+
+/// `n` pieces that have their length in 2 bytes before them.
+fn pieces(mut r: Reader, n: u64) -> Vec<Vec<u8>> fails { container.Error } {
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..n {
+        let size = r.u16()?.to_u64()
+        out.push(r.bytes(size)?.to_vec())
+    }
+    out
+}
+
+pub fn Avc.parse(data: [u8]) -> Avc fails { container.Error } {
+    let r = Reader.new(data, "avcC")
+    r.skip(1)?
+    let (profile, compatibility, level) = (r.u8()?, r.u8()?, r.u8()?)
+    let length_size = (r.u8()? & 3) + 1
+    let n = (r.u8()? & 0x1F).to_u64()
+    let sps = pieces(mut r, n)?
+    n = r.u8()?.to_u64()
+    let pps = pieces(mut r, n)?
+    Avc { profile, compatibility, level, length_size, sps, pps, more: r.rest().to_vec() }
+}
+
+/// NAL units of one kind in `hvcC`.
+@derive(Eq, Show)
+pub struct HevcArray { complete: bool, kind: u8, units: Vec<Vec<u8>> }
+
+/// `hvcC` (ISO/IEC 14496-15, 8.3.3).
+@derive(Eq, Show)
+pub struct Hevc {
+    profile_space: u8
+    tier: bool
+    profile: u8
+    compatibility: u32
+    /// 48 bits.
+    constraints: u64
+    level: u8
+    min_segmentation: u16
+    parallelism: u8
+    chroma_format: u8
+    luma_depth: u8
+    chroma_depth: u8
+    average_frame_rate: u16
+    constant_frame_rate: u8
+    temporal_layers: u8
+    temporal_nested: bool
+    length_size: u8
+    arrays: Vec<HevcArray>
+}
+
+pub fn Hevc.parse(data: [u8]) -> Hevc fails { container.Error } {
+    let r = Reader.new(data, "hvcC")
+    r.skip(1)?
+    let first = r.u8()?
+    let compatibility = r.u32()?
+    let high = r.u16()?.to_u64()
+    let constraints = high << 32 | r.u32()?.to_u64()
+    let level = r.u8()?
+    let min_segmentation = r.u16()? & 0xFFF
+    let parallelism = r.u8()? & 3
+    let chroma_format = r.u8()? & 3
+    let luma_depth = (r.u8()? & 7) + 8
+    let chroma_depth = (r.u8()? & 7) + 8
+    let average_frame_rate = r.u16()?
+    let x = r.u8()?
+    let arrays: Vec<HevcArray> = []
+    for _ in 0..r.u8()?.to_u64() {
+        let kind = r.u8()?
+        let n = r.u16()?.to_u64()
+        r.check_count(n, 2)?
+        arrays.push(HevcArray { complete: kind & 0x80 != 0, kind: kind & 0x3F, units: pieces(mut r, n)? })
+    }
+    Hevc {
+        profile_space: first >> 6, tier: first & 0x20 != 0, profile: first & 0x1F, compatibility, constraints, level, min_segmentation, parallelism
+        chroma_format, luma_depth, chroma_depth, average_frame_rate, constant_frame_rate: x >> 6, temporal_layers: x >> 3 & 7
+        temporal_nested: x & 4 != 0, length_size: (x & 3) + 1, arrays
+    }
+}
+
+/// `av1C`.
+@derive(Eq, Show)
+pub struct Av1 {
+    profile: u8
+    level: u8
+    tier: bool
+    high_depth: bool
+    twelve_bit: bool
+    monochrome: bool
+    subsampling_x: bool
+    subsampling_y: bool
+    sample_position: u8
+    /// One less than it is.
+    initial_delay: Option<u8>
+    /// The OBUs that configure the decoder.
+    obus: Vec<u8>
+}
+
+pub fn Av1.parse(data: [u8]) -> Av1 fails { container.Error } {
+    let r = Reader.new(data, "av1C")
+    if r.u8()? & 0x80 == 0 { fail container.Error.Invalid { message: "av1C marker bit not set" } }
+    let (a, b, d) = (r.u8()?, r.u8()?, r.u8()?)
+    Av1 {
+        profile: a >> 5, level: a & 0x1F, tier: b & 0x80 != 0, high_depth: b & 0x40 != 0, twelve_bit: b & 0x20 != 0, monochrome: b & 0x10 != 0
+        subsampling_x: b & 8 != 0, subsampling_y: b & 4 != 0, sample_position: b & 3, initial_delay: if d & 0x10 != 0 { .Some(d & 0xF) } else { .None }
+        obus: r.rest().to_vec()
+    }
+}
+
+/// `vpcC`.
+@derive(Eq, Show)
+pub struct Vp9 {
+    profile: u8
+    level: u8
+    depth: u8
+    subsampling: u8
+    full_range: bool
+    primaries: u8 = 0
+    transfer: u8 = 0
+    matrix: u8 = 0
+    init: Vec<u8> = []
+}
+
+pub fn Vp9.parse(data: [u8]) -> Vp9 fails { container.Error } {
+    let r = Reader.new(data, "vpcC")
+    let version = r.full_header()?.0
+    let (profile, level, a) = (r.u8()?, r.u8()?, r.u8()?)
+    if version == 0 {
+        // A draft, with other bits.
+        let b = r.u8()?
+        return Vp9 { profile, level, depth: a >> 4, subsampling: b >> 4, full_range: b & 1 != 0 }
+    }
+    let (primaries, transfer, matrix) = (r.u8()?, r.u8()?, r.u8()?)
+    let n = r.u16()?.to_u64()
+    Vp9 { profile, level, depth: a >> 4, subsampling: a >> 1 & 7, full_range: a & 1 != 0, primaries, transfer, matrix, init: r.bytes(n)?.to_vec() }
+}
+
+/// `esds` of MPEG-4 sound.
+@derive(Eq, Show)
+pub struct Aac {
+    /// The AudioSpecificConfig, and the kind of coding, rate and channels it starts with; 0 when it can't be read.
+    config: Vec<u8> = []
+    object_type: u8 = 0
+    sample_rate: u32 = 0
+    channel_config: u8 = 0
+    most_bitrate: u32 = 0
+    average_bitrate: u32 = 0
+    buffer: u32 = 0
+}
+
+const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+/// How many channels it has (ISO/IEC 14496-3, table 1.19); 0 when that is said elsewhere.
+pub fn Aac.channels(a: Aac) -> u32 {
+    let c = a.channel_config
+    if c >= 1 && c <= 6 { c.to_u32() } else if c == 11 { 7 } else if c == 7 || c == 12 || c == 14 { 8 } else if c == 13 { 24 } else { 0 }
+}
+
+/// The object type, rate and channel configuration an AudioSpecificConfig starts with.
+pub fn read_asc(config: [u8]) -> (u8, u32, u8) fails { container.BitError } {
+    let r = container.BitReader.new(config)
+    let kind = r.read_bits(5)?
+    if kind == 31 { kind = 32 + r.read_bits(6)? }
+    let i = r.read_bits(4)?.to_u64()
+    let rate = if i == 15 { r.read_bits(24)? } else if i < AAC_RATES.len() { AAC_RATES[i] } else { fail container.BitError.Eof }
+    (kind.to_u8(), rate, r.read_bits(4)?.to_u8())
+}
+
+/// Sound that isn't compressed.
+@derive(Copy, Eq, Show)
+pub struct Pcm { bits: u16 = 0, float: bool = false, big_endian: bool = false, signed: bool = true, channels: u32 = 0, sample_rate: f64 = 0.0 }
+
+/// For all channels together.
+pub fn Pcm.bytes_per_frame(p: Pcm) -> u32 { ((p.bits.to_u32() + 7) / 8).saturating_mul(std.num.max<u32>(p.channels, 1)) }
+
+/// `dOps`.
+@derive(Eq, Show)
+pub struct Opus {
+    channels: u8
+    pre_skip: u16
+    input_rate: u32
+    gain: i16
+    mapping_family: u8
+    /// How many streams, how many of them are pairs, and which channel is where, unless the family is 0.
+    mapping: Vec<u8>
+}
+
+pub fn Opus.parse(data: [u8]) -> Opus fails { container.Error } {
+    let r = Reader.new(data, "dOps")
+    r.skip(1)?
+    let (channels, pre_skip, input_rate, gain, mapping_family) = (r.u8()?, r.u16()?, r.u32()?, r.i16()?, r.u8()?)
+    Opus { channels, pre_skip, input_rate, gain, mapping_family, mapping: r.rest().to_vec() }
+}
+
+/// `dfLa`.
+@derive(Eq, Show)
+pub struct Flac {
+    /// The metadata blocks with their headers.
+    blocks: Vec<u8> = []
+    sample_rate: u32 = 0
+    channels: u8 = 0
+    bits: u8 = 0
+    samples: u64 = 0
+}
+
+pub fn Flac.parse(data: [u8]) -> Flac fails { container.Error } {
+    let r = Reader.new(data, "dfLa")
+    r.full_header()?
+    let f = Flac { blocks: r.rest().to_vec() }
+    let first = r.u32()?
+    if first >> 24 & 0x7F == 0 {
+        let info = r.bytes(std.num.min<u64>((first & 0xFF_FFFF).to_u64(), 34))?
+        if info.len() >= 18 {
+            let b = container.BitReader.new(info[10..18])
+            f.sample_rate = b.read_bits(20) ?? 0
+            f.channels = (b.read_bits(3) ?? 0).to_u8() + 1
+            f.bits = (b.read_bits(5) ?? 0).to_u8() + 1
+            f.samples = b.read_bits_u64(36) ?? 0
+        }
+    }
+    f
+}
+
+/// QuickTime's `tmcd`.
+@derive(Eq, Show)
+pub struct Timecode {
+    /// Bit 0 leaves numbers out to keep up with the clock, 1 ends at 24 hours, 2 may be negative, 3 only counts.
+    flags: u32 = 0
+    timescale: u32 = 0
+    frame_duration: u32 = 0
+    /// Rounded up, so 30 for 29.97.
+    frames_per_second: u8 = 0
+    /// The number of the first picture, which its first sample says.
+    start: Option<u32> = .None
+    /// Of the tape.
+    name: Option<str> = .None
+}
+
+pub fn Timecode.drops(t: Timecode) -> bool { t.flags & 1 != 0 }
+
+/// `HH:MM:SS:FF`, with `;` before the pictures when numbers are left out.
+pub fn Timecode.text(t: Timecode, frame: u32) -> str {
+    let fps = std.num.max<u64>(t.frames_per_second.to_u64(), 1)
+    let f = frame.to_u64()
+    if t.drops() && fps >= 30 {
+        // Two numbers less each minute at 30 pictures a second, but not each tenth minute.
+        let drop = fps / 30 * 2
+        let minute = fps * 60 - drop
+        let ten = minute * 10 + drop
+        let left = f % ten
+        f += drop * 9 * (f / ten) + if left > drop { drop * ((left - drop) / minute) } else { 0 }
+    }
+    "${pad(f / fps / 3600 % 24)}:${pad(f / fps / 60 % 60)}:${pad(f / fps % 60)}${if t.drops() { ";" } else { ":" }}${pad(f % fps)}"
+}
+
+fn pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `apvC`.
+@derive(Eq, Show)
+pub struct Apv {
+    profile: u8 = 0
+    level: u8 = 0
+    band: u8 = 0
+    width: u32 = 0
+    height: u32 = 0
+    chroma_format: u8 = 0
+    /// Bits of a sample, less 8.
+    depth_less_8: u8 = 0
+    capture_distance: u8 = 0
+    capture_distance_ignored: bool = false
+    has_color: bool = false
+    primaries: u8 = 0
+    transfer: u8 = 0
+    matrix: u8 = 0
+    full_range: bool = false
+    /// The record as it is.
+    record: Vec<u8> = []
+}
+
+/// Reads the box, or the record in it alone.
+pub fn Apv.parse(data: [u8]) -> Apv fails { container.Error } {
+    if data.len() >= 5 && data[0..4] == [0u8, 0, 0, 0] && data[4] == 1 { return Apv.from_record(data[4..])? }
+    if !data.is_empty() && data[0] == 1 { return Apv.from_record(data)? }
+    let r = Reader.new(data, "apvC")
+    let version = r.full_header()?.0
+    if version != 0 { fail container.Error.Invalid { message: "unsupported apvC FullBox version $version" } }
+    Apv.from_record(r.rest())?
+}
+
+fn Apv.from_record(record: [u8]) -> Apv fails { container.Error } {
+    let r = Reader.new(record, "apvC")
+    let version = r.u8()?
+    if version != 1 { fail container.Error.Invalid { message: "unsupported APVDecoderConfigurationRecord version $version" } }
+    let entries = r.u8()?
+    let a = Apv { record: record.to_vec() }
+    if entries < 1 || r.remaining() < 2 { return a }
+    r.skip(1)?
+    if r.u8()? < 1 || r.remaining() < 14 { return a }
+    let flags = r.u8()?
+    a.has_color = flags & 2 != 0
+    a.capture_distance_ignored = flags & 1 != 0
+    a.profile = r.u8()?
+    a.level = r.u8()?
+    a.band = r.u8()?
+    a.width = r.u32()?
+    a.height = r.u32()?
+    let format = r.u8()?
+    a.chroma_format = format >> 4
+    a.depth_less_8 = format & 0xF
+    a.capture_distance = r.u8()?
+    if a.has_color && r.remaining() >= 4 {
+        a.primaries = r.u8()?
+        a.transfer = r.u8()?
+        a.matrix = r.u8()?
+        a.full_range = r.u8()? & 0x80 != 0
+    }
+    a
+}
+
+// ---------------------------------------------------------------- entries
+
+fn has_picture(format: str) -> bool {
+    match format {
+        "avc1" | "avc3" | "hvc1" | "hev1" | "av01" | "vp09" | "vp08" | "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" | "apv1" | "jpeg" | "mjpa" | "mjpb" => true
+        "AVdn" | "AVdh" | "mp4v" | "encv" | "raw " | "2vuy" | "v210" => true
+        _ => false
+    }
+}
+
+fn has_sound(format: str) -> bool {
+    match format {
+        "mp4a" | "lpcm" | "sowt" | "twos" | "in24" | "in32" | "fl32" | "fl64" | "ipcm" | "fpcm" | "alac" | "Opus" | "fLaC" | "ac-3" | "ec-3" | ".mp3" | ".mp2" => true
+        "enca" | "ulaw" | "alaw" | "NONE" => true
+        _ => false
+    }
+}
+
+/// Reads one entry of `stsd`. QuickTime and MP4 mean different things by the version of an entry with sound.
+fn Entry.parse(format: FourCc, data: [u8], handler: FourCc, quicktime: bool) -> Entry fails { container.Error } {
+    let r = Reader.new(data, "sample entry")
+    r.skip(6)?
+    let data_reference = r.u16()?
+    let f = format.text()
+    let track = handler.text()
+    if f == "tmcd" || track == "tmcd" && !has_picture(f) { return Entry { format, data_reference, codec: .Timecode(Timecode.parse(mut r)?) } }
+    // `raw ` is both pictures and sound of 8 bits, so there the track decides.
+    let picture = has_picture(f) && !(f == "raw " && track == "soun") || track == "vide" && !has_sound(f)
+    if picture { return Entry.parse_video(format, data_reference, data, mut r)? }
+    if has_sound(f) || track == "soun" { return Entry.parse_audio(format, data_reference, data, mut r, quicktime)? }
+    Entry { format, data_reference, codec: .Unknown { raw: data.to_vec() } }
+}
+
+fn Timecode.parse(mut r: Reader) -> Timecode fails { container.Error } {
+    r.skip(4)?
+    let t = Timecode { flags: r.u32()?, timescale: r.u32()?, frame_duration: r.u32()?, frames_per_second: r.u8()? }
+    r.skip(1)?
+    let all = Boxes.of(r.rest())
+    while all.next_good() is .Some(b) {
+        let p = b.payload
+        if b.kind.text() == "name" && p.len() >= 4 {
+            let n = p[0].to_u64() << 8 | p[1].to_u64()
+            t.name = .Some(std.text.from_utf8_lossy(if n <= p.len() - 4 { p[4..4 + n] } else { p[4..] }))
+        }
+    }
+    t
+}
+
+fn Entry.parse_video(format: FourCc, data_reference: u16, data: [u8], mut r: Reader) -> Entry fails { container.Error } {
+    let f = format.text()
+    r.skip(4)?
+    let v = Video { vendor: r.fourcc()?, temporal_quality: r.u32()?, spatial_quality: r.u32()?, width: r.u16()?, height: r.u16()?, horizontal_resolution: r.u32()?, vertical_resolution: r.u32()? }
+    r.skip(4)?
+    v.frame_count = r.u16()?
+    let name = r.bytes(32)?
+    v.compressor = std.text.from_utf8_lossy(name[1..1 + std.num.min<u64>(name[0].to_u64(), 31)])
+    v.depth = r.u16()?
+    r.skip(2)?
+    let codec: Option<Codec> = .None
+    let bitrate: Option<BitRate> = .None
+    let all = Boxes.of(r.rest())
+    while all.next_good() is .Some(b) {
+        let p = b.payload
+        let c = Reader.new(p, b.kind.text())
+        match b.kind.text() {
+            "avcC" if f == "avc1" || f == "avc3" => codec = .Some(.Avc(Avc.parse(p)?))
+            "hvcC" if f == "hvc1" || f == "hev1" => codec = .Some(.Hevc(Hevc.parse(p)?))
+            "av1C" if f == "av01" => codec = .Some(.Av1(Av1.parse(p)?))
+            "vpcC" if f == "vp09" => codec = .Some(.Vp9(Vp9.parse(p)?))
+            "apvC" if f == "apv1" => codec = .Some(.Apv(Apv.parse(p)?))
+            "colr" => v.color = try { .Some(Color.parse(mut c)?) } catch { _ => .None }
+            "mdcv" => v.mastering = try { .Some(Mastering.parse(mut c)?) } catch { _ => .None }
+            "clli" if p.len() >= 4 => v.light = .Some((c.u16()?, c.u16()?))
+            "pasp" => v.pixel_aspect = .Some((c.u32()?, c.u32()?))
+            "clap" => v.clean_aperture = .Some(CleanAperture { width: (c.u32()?, c.u32()?), height: (c.u32()?, c.u32()?), horizontal: (c.i32()?, c.u32()?), vertical: (c.i32()?, c.u32()?) })
+            "fiel" => v.fields = .Some((c.u8()?, c.u8()?))
+            "gama" => v.gamma = .Some(c.u32()?)
+            "btrt" => bitrate = .Some(BitRate.parse(mut c)?)
+            _ => {}
+        }
+    }
+    let found: Codec = if move codec is .Some(c) { c } else {
+        match f {
+            "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => .ProRes
+            "jpeg" | "mjpa" | "mjpb" => .Jpeg
+            "AVdn" | "AVdh" => .Dnx
+            "apv1" => .Apv(Apv {})
+            _ => .Unknown { raw: data.to_vec() }
+        }
+    }
+    Entry { format, data_reference, codec: move found, video: .Some(move v), bitrate }
+}
+
+fn Mastering.parse(mut r: Reader) -> Mastering fails { container.Error } {
+    r.check_count(1, 24)?
+    Mastering { green: (r.u16()?, r.u16()?), blue: (r.u16()?, r.u16()?), red: (r.u16()?, r.u16()?), white: (r.u16()?, r.u16()?), brightest: r.u32()?, darkest: r.u32()? }
+}
+
+fn BitRate.parse(mut r: Reader) -> BitRate fails { container.Error } { BitRate { buffer: r.u32()?, most: r.u32()?, average: r.u32()? } }
+
+fn Color.parse(mut r: Reader) -> Color fails { container.Error } {
+    let kind = r.fourcc()?
+    match kind.text() {
+        "nclx" => .Nclx { primaries: r.u16()?, transfer: r.u16()?, matrix: r.u16()?, full_range: (r.u8() ?? 0) & 0x80 != 0 }
+        "nclc" => .Nclc { primaries: r.u16()?, transfer: r.u16()?, matrix: r.u16()? }
+        _ => .Icc { kind, profile: r.rest().to_vec() }
+    }
+}
+
+/// The first of the boxes found that is of a kind.
+fn pick(data: [u8], found: Vec<(FourCc, container.Span)>, kind: str) -> Option<[u8]> {
+    let want = FourCc.of(kind)
+    for x in found { if x.0 == want { return .Some(data[x.1.from..x.1.to]) } }
+    .None
+}
+
+fn Entry.parse_audio(format: FourCc, data_reference: u16, data: [u8], mut r: Reader, quicktime: bool) -> Entry fails { container.Error } {
+    let f = format.text()
+    let a = Audio { version: r.u16()? }
+    r.skip(6)?
+    a.channels = r.u16()?.to_u32()
+    a.sample_size = r.u16()?
+    a.compression = r.i16()?
+    r.skip(2)?
+    a.sample_rate = r.u32()?.to_f64() / 65536.0
+    if quicktime && a.version == 1 {
+        a.samples_per_packet = r.u32()?
+        a.bytes_per_packet = r.u32()?
+        a.bytes_per_frame = r.u32()?
+        a.bytes_per_sample = r.u32()?
+    } else if quicktime && a.version == 2 {
+        r.skip(4)?
+        a.sample_rate = r.f64()?
+        a.channels = r.u32()?
+        if a.channels > 65535 { fail container.Error.Invalid { message: "QuickTime v2 sound entry with ${a.channels} channels" } }
+        r.skip(4)?
+        a.bits_per_channel = r.u32()?
+        a.lpcm_flags = r.u32()?
+        a.const_bytes_per_packet = r.u32()?
+        a.const_frames_per_packet = r.u32()?
+    }
+    // QuickTime puts some of the boxes in one called `wave`.
+    let found: Vec<(FourCc, container.Span)> = []
+    let all = Boxes.within(data, container.Span { from: r.position(), to: data.len() })
+    while all.next_good() is .Some(b) {
+        if b.kind.text() == "wave" {
+            let more = Boxes.within(data, b.inner)
+            while more.next_good() is .Some(w) { found.push((w.kind, w.inner)) }
+        } else { found.push((b.kind, b.inner)) }
+    }
+    if pick(data, found, "enda") is .Some(p) { a.little_endian = .Some(if p.len() >= 2 { p[0] != 0 || p[1] != 0 } else { !p.is_empty() && p[0] != 0 }) }
+    let bitrate: Option<BitRate> = .None
+    if pick(data, found, "btrt") is .Some(p) {
+        let c = Reader.new(p, "btrt")
+        bitrate = try { .Some(BitRate.parse(mut c)?) } catch { _ => .None }
+    }
+    let codec: Codec = match f {
+        "mp4a" => if pick(data, found, "esds") is .Some(p) { read_esds(p)? } else { .Unknown { raw: data.to_vec() } }
+        ".mp3" | ".mp2" => .Mp3
+        "alac" => if pick(data, found, "alac") is .Some(p) && p.len() >= 4 { .Alac { cookie: p[4..].to_vec() } } else { .Unknown { raw: data.to_vec() } }
+        "Opus" => if pick(data, found, "dOps") is .Some(p) { .Opus(Opus.parse(p)?) } else { .Unknown { raw: data.to_vec() } }
+        "fLaC" => if pick(data, found, "dfLa") is .Some(p) { .Flac(Flac.parse(p)?) } else { .Unknown { raw: data.to_vec() } }
+        "ac-3" => .Ac3 { dac3: if pick(data, found, "dac3") is .Some(p) { p.to_vec() } else { [] } }
+        "ec-3" => .Eac3 { dec3: if pick(data, found, "dec3") is .Some(p) { p.to_vec() } else { [] } }
+        "lpcm" | "sowt" | "twos" | "in24" | "in32" | "fl32" | "fl64" | "raw " | "NONE" => .Pcm(Pcm.of(f, a)?)
+        "ipcm" | "fpcm" => {
+            let p = Pcm { bits: a.sample_size, float: f == "fpcm", big_endian: true, channels: a.channels, sample_rate: a.sample_rate }
+            if pick(data, found, "pcmC") is .Some(x) {
+                let c = Reader.new(x, "pcmC")
+                c.full_header()?
+                p.big_endian = c.u8()? & 1 == 0
+                p.bits = c.u8()?.to_u16()
+            }
+            .Pcm(p)
+        }
+        _ => .Unknown { raw: data.to_vec() }
+    }
+    Entry { format, data_reference, codec: move codec, audio: .Some(move a), bitrate }
+}
+
+/// What QuickTime means by the name of a format that isn't compressed.
+fn Pcm.of(format: str, a: Audio) -> Pcm fails { container.Error } {
+    let p = Pcm { channels: a.channels, sample_rate: a.sample_rate }
+    match format {
+        "lpcm" => {
+            if a.bits_per_channel > 65535 { fail container.Error.Invalid { message: "lpcm with ${a.bits_per_channel} bits per channel" } }
+            p.bits = if a.bits_per_channel == 0 { a.sample_size } else { a.bits_per_channel.to_u16() }
+            p.float = a.lpcm_flags & 1 != 0
+            p.big_endian = a.lpcm_flags & 2 != 0
+            p.signed = a.lpcm_flags & 4 != 0 || p.float
+        }
+        "sowt" | "twos" => {
+            p.bits = if a.sample_size == 0 { 16 } else { a.sample_size }
+            p.big_endian = format == "twos"
+        }
+        "raw " | "NONE" => {
+            p.bits = if a.sample_size == 0 { 8 } else { a.sample_size }
+            p.signed = p.bits != 8
+            p.big_endian = true
+        }
+        _ => {
+            p.bits = if format == "in24" { 24 } else if format == "fl64" { 64 } else { 32 }
+            p.float = format == "fl32" || format == "fl64"
+            p.big_endian = !(a.little_endian ?? false)
+        }
+    }
+    p
+}
+
+/// The tag and length an MPEG-4 descriptor starts with.
+fn descriptor(mut r: Reader) -> (u8, u64) fails { container.Error } {
+    let tag = r.u8()?
+    let size: u64 = 0
+    for _ in 0..4 {
+        let b = r.u8()?
+        size = size << 7 | (b & 0x7F).to_u64()
+        if b & 0x80 == 0 { break }
+    }
+    (tag, std.num.min<u64>(size, r.remaining()))
+}
+
+fn read_esds(data: [u8]) -> Codec fails { container.Error } {
+    let whole = Reader.new(data, "esds")
+    whole.full_header()?
+    let (tag, size) = descriptor(mut whole)?
+    if tag != 3 { fail container.Error.Invalid { message: "esds: expected ES_Descriptor, got tag $tag" } }
+    let r = Reader.new(whole.bytes(size)?, "ES_Descriptor")
+    r.skip(2)?
+    let flags = r.u8()?
+    if flags & 0x80 != 0 { r.skip(2)? }
+    if flags & 0x40 != 0 {
+        let n = r.u8()?.to_u64()
+        r.skip(n)?
+    }
+    if flags & 0x20 != 0 { r.skip(2)? }
+    while r.remaining() > 0 {
+        let (kind, n) = descriptor(mut r)?
+        let body = r.bytes(n)?
+        if kind != 4 { continue }
+        let d = Reader.new(body, "DecoderConfigDescriptor")
+        let coding = d.u8()?
+        d.skip(1)?
+        let a = Aac { buffer: d.u24()?, most_bitrate: d.u32()?, average_bitrate: d.u32()? }
+        while d.remaining() > 0 {
+            let (t, m) = descriptor(mut d)?
+            let config = d.bytes(m)?
+            if t == 5 {
+                a.config = config.to_vec()
+                break
+            }
+        }
+        if coding == 0x69 || coding == 0x6B { return .Mp3 }
+        let (kind, rate, channels) = read_asc(a.config) ?? (0, 0, 0)
+        a.object_type = kind
+        a.sample_rate = rate
+        a.channel_config = channels
+        return .Aac(move a)
+    }
+    fail container.Error.Invalid { message: "esds without DecoderConfigDescriptor" }
+}

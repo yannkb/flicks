@@ -1,0 +1,746 @@
+/// Ported from the tests in `crates/container/src/isobmff` and `crates/container/tests`.
+namespace container.mp4
+
+fn film(d: [u8]) -> Film fails { container.Error } { provide { container.Source.Memory(d) } { open()? } }
+
+fn sample(d: [u8], f: Film, track: u64, index: u64) -> Vec<u8> fails { container.Error } { provide { container.Source.Memory(d) } { f.read_sample(track, index)? } }
+
+/// Where `kind` first is in `d`.
+fn place(d: [u8], kind: str) -> u64 fails { container.Error } {
+    let want = std.bytes.of_str(kind)
+    for i in 0..d.len() - 3 { if d[i..i + 4] == want[..] { return i } }
+    fail .Truncated { what: kind.clone() }
+}
+
+fn at(t: Samples, index: u64) -> Sample fails { container.Error } {
+    let .Some(s) = t.get(index) else { fail .NoSuchSample { index } }
+    s
+}
+
+fn next(mut b: Boxes) -> BoxRef fails { container.Error } {
+    let .Some(x) = b.next()? else { fail .Truncated { what: "boxes" } }
+    x
+}
+
+fn set_u32(mut d: Vec<u8>, at: u64, v: u32) { for i in 0..4 { d[at + i] = (v >> (24 - 8 * i.to_u32())).to_u8() } }
+
+fn get_u32(d: Vec<u8>, at: u64) -> u32 { d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32() }
+
+fn repeated(b: u8, n: u64) -> Vec<u8> { [b for _ in 0..n] }
+
+fn avc_entry() -> Entry { Entry.avc(Avc.new([[0x67u8, 0x42, 0, 0x1E]], [[0x68u8, 0xCE]], 4), 64, 48) }
+
+// ---------------------------------------------------------------- boxes
+
+test "every form of a header" {
+    let h = Header.parse([0u8, 0, 0, 16, 'f', 'r', 'e', 'e'])?
+    assert h == Header { kind: FourCc.of("free"), size: 8, whole: .Some(16) }
+    assert Header.parse([0u8, 0, 0, 0, 'm', 'd', 'a', 't'])?.whole.is_none()
+    let long = Header.parse([0u8, 0, 0, 1, 'm', 'd', 'a', 't', 0, 0, 0, 0, 0, 0, 0, 100])?
+    assert long.size == 16 && long.whole == .Some(100)
+    let own = std.bytes.Bytes.from_vec([0u8, 0, 0, 30, 'u', 'u', 'i', 'd'])
+    zeros(mut own, 16)
+    assert Header.parse(own.view_of())?.size == 24
+    // Smaller than its header, cut off, and a `uuid` box without room for its kind.
+    assert (try Header.parse([0u8, 0, 0, 4, 'f', 'r', 'e', 'e'])).is_err()
+    assert (try Header.parse([0u8, 0, 0])).is_err()
+    own.put_u32_be(0, 20)
+    assert (try Header.parse(own.view_of())).is_err()
+}
+
+test "boxes beside and in each other" {
+    let b = std.bytes.Bytes.new()
+    leaf(mut b, "aaaa", [1u8, 2])
+    let at = begin(mut b, "bbbb")
+    leaf(mut b, "cccc", [])
+    close(mut b, at)
+    // How QuickTime ends a list.
+    b.push_u32_be(0)
+    let d = b.view_of()
+    let all = Boxes.of(d)
+    let first = next(mut all)?
+    assert first.payload == [1u8, 2]
+    let second = next(mut all)?
+    assert second.from == 10 && second.inner == container.Span { from: 18, to: 26 }
+    assert all.next()?.is_none()
+    assert find(d, "bbbb") is .Some(p) && p.len() == 8
+    let inner = Boxes.within(d, second.inner)
+    assert inner.next()? is .Some(c) && c.from == 18
+    // One that is too large fails once, and is the last.
+    let bad = Boxes.of([0u8, 0, 0, 99, 'x', 'x', 'x', 'x', 0])
+    assert (try bad.next()).is_err()
+    assert bad.next()?.is_none()
+}
+
+test "a last box that is cut off" {
+    let b = std.bytes.Bytes.new()
+    leaf(mut b, "ftyp", b"jp2 ")
+    b.push_bytes([0u8, 0, 0, 14, 'j', 'p', '2', 'c', 0xFF, 0x4F])
+    let strict = Boxes.of(b.view_of())
+    strict.next()?
+    assert (try strict.next()).is_err()
+    let lenient = Boxes.of(b.view_of()).with_cuts()
+    assert lenient.next()? is .Some(x) && !x.cut
+    assert lenient.next()? is .Some(y) && y.cut && y.payload == [0xFFu8, 0x4F]
+    assert lenient.next()?.is_none()
+}
+
+test "sizes that can't be are refused" {
+    let all: Vec<Vec<u8>> = [
+        [0xFFu8, 0xFF, 0xFF, 0xFF, 'a', 'b', 'c', 'd'], [0u8, 0, 0, 1, 'a', 'b', 'c', 'd', 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        [0u8, 0, 0, 1, 'a', 'b', 'c', 'd', 0, 0, 0, 0, 0, 0, 0, 3], [0u8, 0, 0, 1, 'u', 'u', 'i', 'd', 0, 0, 0, 0, 0, 0, 0, 30], [0u8, 0, 0, 0, 'u', 'u', 'i', 'd', 1, 2, 3]
+        [0u8, 0, 0, 7, 'a', 'b', 'c', 'd']
+    ]
+    for d in all {
+        for cuts in [false, true] {
+            let b = if cuts { Boxes.of(d).with_cuts() } else { Boxes.of(d) }
+            let n = 0u64
+            while b.next_good().is_some() { n += 1 }
+            assert n <= 1
+        }
+    }
+    // Parts outside of the data are cut.
+    let d = [0u8, 0, 0, 0, 0, 0, 0, 0]
+    let backwards = Boxes.within(d, container.Span { from: 6, to: 2 })
+    assert backwards.next()?.is_none()
+    let after = Boxes.within(d, container.Span { from: 50, to: 60 })
+    assert after.next()?.is_none()
+}
+
+test "the reader stays in its data" {
+    let few = Reader.new([0u8, 0, 0, 5, 1], "t")
+    assert (try few.count(1)).is_err()
+    let many = Reader.new([0xFFu8, 0xFF, 0xFF, 0xFF], "t")
+    assert (try many.count(std.u64.MAX)).is_err()
+    let r = Reader.new([1u8, 2, 3, 4, 5], "t")
+    assert r.u24()? == 0x010203
+    assert (try r.u32()) == .Err(container.Error.Truncated { what: "t" })
+    assert r.position() == 3 && r.rest() == [4u8, 5]
+}
+
+// ---------------------------------------------------------------- codecs
+
+fn round_trip(e: Entry, quicktime: bool, handler: str) -> Entry fails { container.Error } {
+    let b = std.bytes.Bytes.new()
+    e.write(mut b, quicktime)?
+    let all = Boxes.of(b.view_of())
+    let x = next(mut all)?
+    Entry.parse(x.kind, x.payload, FourCc.of(handler), quicktime)?
+}
+
+test "H.264 with all that can be said about a picture" {
+    let c = Avc.new([[0x67u8, 0x64, 0, 0x1F, 0xAC]], [[0x68u8, 0xEB]], 4)
+    assert c.profile == 0x64 && Avc.parse(c.bytes())? == c
+    let e = Entry.avc(c, 1920, 1080)
+    let v = e.video.clone() ?? Video {}
+    v.color = .Some(.Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false })
+    v.pixel_aspect = .Some((4, 3))
+    v.fields = .Some((2, 9))
+    v.clean_aperture = .Some(CleanAperture { width: (1920, 1), height: (1080, 1), horizontal: (-2, 1), vertical: (0, 1) })
+    v.mastering = .Some(Mastering.bt2020(1000.0, 0.0001))
+    v.light = .Some((1000, 400))
+    e.video = .Some(v)
+    e.bitrate = .Some(BitRate { buffer: 1, most: 2, average: 3 })
+    assert round_trip(e, false, "vide")? == e
+}
+
+test "HEVC, AV1, VP9 and Opus records" {
+    let h = Hevc {
+        profile_space: 0, tier: false, profile: 1, compatibility: 0x6000_0000, constraints: 0x9000_0000_0000, level: 93, min_segmentation: 0, parallelism: 0
+        chroma_format: 1, luma_depth: 8, chroma_depth: 8, average_frame_rate: 0, constant_frame_rate: 0, temporal_layers: 1, temporal_nested: true, length_size: 4
+        arrays: [
+            HevcArray { complete: true, kind: 32, units: [[0x40u8, 1]] }, HevcArray { complete: true, kind: 33, units: [[0x42u8, 1, 2]] }
+            HevcArray { complete: true, kind: 34, units: [[0x44u8, 1]] }
+        ]
+    }
+    assert Hevc.parse(h.bytes())? == h && h.units(33) == [[0x42u8, 1, 2]]
+    let a = Av1 { profile: 1, level: 8, tier: false, high_depth: true, twelve_bit: false, monochrome: false, subsampling_x: false, subsampling_y: false, sample_position: 0, initial_delay: .None, obus: [1u8, 2] }
+    assert Av1.parse(a.bytes())? == a
+    let v = Vp9 { profile: 2, level: 31, depth: 10, subsampling: 1, full_range: true, primaries: 9, transfer: 16, matrix: 9 }
+    assert Vp9.parse(v.bytes())? == v
+    let o = Opus { channels: 2, pre_skip: 312, input_rate: 48000, gain: 0, mapping_family: 0, mapping: [] }
+    assert Opus.parse(o.bytes())? == o
+}
+
+test "AAC says its channels as an index" {
+    let wanted: [(u32, u32); 10] = [(0, 0), (1, 1), (6, 6), (7, 8), (8, 0), (11, 7), (12, 8), (13, 24), (14, 8), (15, 0)]
+    for (index, channels) in wanted {
+        let c = 2u32 << 11 | 3u32 << 7 | index << 3
+        assert Aac.of([(c >> 8).to_u8(), c.to_u8()]).channels() == channels
+    }
+    assert read_asc([0x11u8, 0x90])? == (2, 48000, 2)
+    assert (try read_asc([])).is_err()
+    let e = Entry.aac([0x12u8, 0x10], 2, 44100)
+    assert e.codec is .Aac(a) && a.object_type == 2 && a.sample_rate == 44100 && a.channel_config == 2
+    assert round_trip(e, false, "soun")? == e && round_trip(e, true, "soun")? == e
+}
+
+test "MPEG sound of QuickTime, whatever its track says" {
+    for name in [".mp3", ".mp2"] {
+        for handler in ["soun", "\0\0\0\0"] {
+            let back = round_trip(Entry.of_audio(FourCc.of(name), .Mp3, 2, 48000.0, 16), true, handler)?
+            assert back.codec == .Mp3 && back.audio is .Some(a) && a.channels == 2 && a.sample_rate == 48000.0
+        }
+    }
+}
+
+/// An `lpcm` entry of version 2.
+fn lpcm(channels: u32, bits: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(6)
+    for x in [1u16, 2, 0, 0, 0, 2, 16, 0, 0] { b.push_u16_be(x) }
+    b.push_u32_be(65536)
+    b.push_u32_be(72)
+    b.push_u64_be(48000.0f64.to_bits())
+    for x in [channels, 0, bits, 0, 0, 1] { b.push_u32_be(x) }
+    b.into_vec()
+}
+
+test "sound that isn't compressed has limits" {
+    assert Pcm { bits: 16, channels: 2 }.bytes_per_frame() == 4
+    assert Pcm { bits: 24, channels: 0 }.bytes_per_frame() == 3
+    assert Pcm { bits: 16, channels: std.u32.MAX }.bytes_per_frame() == std.u32.MAX
+    for (channels, bits, good) in [(2u32, 16u32, true), (std.u32.MAX, 16, false), (65536, 16, false), (65535, 16, true), (2, 0x1_0010, false), (2, 0x1_0000, false), (2, 24, true)] {
+        let e = try Entry.parse(FourCc.of("lpcm"), lpcm(channels, bits), FourCc.of("soun"), true)
+        assert e.is_ok() == good
+        if e is .Ok(x) { assert x.codec is .Pcm(p) && p.bits.to_u32() == bits && p.channels == channels }
+    }
+}
+
+test "sound that isn't compressed comes back as it was" {
+    for (bits, float, big_endian, quicktime) in [(16u16, false, false, true), (16, false, true, true), (24, false, false, true), (32, true, false, true), (24, false, true, false), (32, true, false, false)] {
+        let p = Pcm { bits, float, big_endian, channels: 2, sample_rate: 48000.0 }
+        assert round_trip(Entry.pcm(p), quicktime, "soun")?.codec == .Pcm(p)
+    }
+    for (bits, signed, sample_rate, name) in [(16u16, true, 48000.0f64, "twos"), (16, true, 96000.0, "lpcm"), (16, false, 48000.0, "lpcm"), (8, false, 48000.0, "raw "), (8, true, 48000.0, "twos"), (8, false, 192000.0, "lpcm")] {
+        let p = Pcm { bits, big_endian: true, signed, channels: 2, sample_rate }
+        let back = round_trip(Entry.pcm(p), true, "soun")?
+        assert back.format.text() == name && back.codec == .Pcm(p) && back.audio is .Some(a) && a.sample_rate == sample_rate
+    }
+}
+
+test "timecode and ProRes" {
+    let t = Timecode { flags: 1, timescale: 30000, frame_duration: 1001, frames_per_second: 30, name: .Some("reel") }
+    let e = Entry { format: FourCc.of("tmcd"), data_reference: 1, codec: .Timecode(t.clone()) }
+    assert round_trip(e, true, "tmcd")? == e
+    assert t.text(107892) == "01:00:00;00"
+    assert Timecode { frames_per_second: 24 }.text(86400) == "01:00:00:00"
+    let p = Entry.of_video(FourCc.of("apch"), .ProRes, 1920, 1080)
+    assert round_trip(p, true, "vide")? == p
+}
+
+// ---------------------------------------------------------------- films
+
+test "languages" {
+    assert language(0x55C4) == "und" && language(0) == "eng" && language(0x15C7) == "eng"
+    assert pack_language("und") == 0x55C4 && pack_language("eng") == 0x15C7 && pack_language("EN") == 0x55C4
+}
+
+test "a table of steps" {
+    let s = Steps { all: [(2u32, 10u32), (0, 99), (3, 5)] }
+    assert s.next() == 10 && s.sum(3) == 20 && s.next() == 5 && s.next() == 0
+}
+
+test "films without a description, or with one that is compressed" {
+    let b = std.bytes.Bytes.new()
+    leaf(mut b, "free", [0u8, 0, 0, 0])
+    assert (try film(b.view_of())) == .Err(.NoMoov)
+    let at = begin(mut b, "moov")
+    leaf(mut b, "cmov", [])
+    close(mut b, at)
+    assert (try film(b.view_of())) is .Err(.Unsupported { .. })
+}
+
+test "titles of QuickTime and iTunes" {
+    let b = std.bytes.Bytes.new()
+    let at = begin_code(mut b, FourCc { code: 0xA96E_616D })
+    b.push_u32_be(2u32 << 16)
+    b.push_str("hi")
+    close(mut b, at)
+    let meta = begin_full(mut b, "meta", 0, 0)
+    leaf(mut b, "hdlr", repeated(0, 24))
+    let list = begin(mut b, "ilst")
+    let item = begin_code(mut b, FourCc { code: 0xA941_5254 })
+    let data = begin(mut b, "data")
+    b.push_u64_be(1u64 << 32)
+    b.push_str("me")
+    for x in [data, item, list, meta] { close(mut b, x) }
+    let f = Film {}
+    let left = MOST_METADATA
+    f.read_udta(b.view_of(), mut left)
+    assert f.title() == .Some("hi") && f.text("©ART") == .Some("me")
+}
+
+test "titles have a limit, whatever they claim" {
+    let b = std.bytes.Bytes.zeroed(4)
+    leaf(mut b, "hdlr", repeated(0, 24))
+    let keys = begin_full(mut b, "keys", 0, 0)
+    b.push_u32_be(1)
+    b.push_u32_be(8 + 65536)
+    b.push_str("mdta")
+    b.push_bytes(repeated('k', 65536))
+    close(mut b, keys)
+    let list = begin(mut b, "ilst")
+    for _ in 0..1000 {
+        let item = begin_code(mut b, FourCc { code: 1 })
+        let data = begin(mut b, "data")
+        b.push_u64_be(1u64 << 32)
+        b.push_str("v")
+        close(mut b, data)
+        close(mut b, item)
+    }
+    close(mut b, list)
+    let f = Film {}
+    let left = MOST_METADATA
+    f.read_meta(b.view_of(), mut left)
+    assert !f.metadata.is_empty() && f.metadata.len() < 1000 && f.metadata[0].0.len() == 65536
+    let sum = 0u64
+    for m in f.metadata { sum += m.0.len() + m.1.len() }
+    assert sum <= MOST_METADATA
+    // What isn't UTF-8 takes three times the room once it is text, and that is what counts.
+    let c = std.bytes.Bytes.new()
+    let at = begin_code(mut c, FourCc { code: 0xA96E_616D })
+    c.push_u32_be(1000u32 << 16)
+    c.push_bytes(repeated(0xFF, 1000))
+    close(mut c, at)
+    let g = Film {}
+    left = 3000 + METADATA_ENTRY + 5
+    g.read_udta(c.view_of(), mut left)
+    assert g.metadata.len() == 1 && left == 0
+}
+
+test "samples come back from their compact form" {
+    let table = Samples {}
+    let wanted: Vec<Sample> = []
+    let (offset, dts): (u64, i64) = (100, 0)
+    // Over the bounds of words and runs, backwards and far ahead, with jumps in time, other entries, and shifts that
+    // don't fit in 32 bits.
+    for i in 0..1200 {
+        if i % 73 == 0 { offset = 0 }
+        if i % 97 == 0 { offset += std.u32.MAX_U64 + 100 }
+        if i % 101 == 0 { dts += 300 }
+        let duration: u32 = if i % 31 == 0 { 10 } else { 40 }
+        let shift: i64 = if i == 900 { std.u32.MAX_U64.to_i64() } else { ((i % 3).to_i64() - 1) * 80 }
+        let s = Sample { offset, size: (i % 200).to_u32(), dts, pts: dts + shift, duration, is_sync: i % 17 == 0, entry: (i / 100).to_u32() + 1 }
+        table.push(s)
+        wanted.push(s)
+        offset += s.size.to_u64() + if i % 3 == 0 { 100 } else { 0 }
+        dts += duration.to_i64()
+    }
+    for i in 0..1200 { assert table.get(i) == .Some(wanted[i]) }
+    assert table.get(1200).is_none()
+    for target in [std.i64.MIN, -1i64, 0, 10, 10_000, 30_000, 50_000, std.i64.MAX] {
+        // The last one shown by then, or the first of all.
+        let best: Option<(i64, u64)> = .None
+        let first = (std.i64.MAX, 0u64)
+        for i in 0..1200 {
+            let pts = wanted[i].pts
+            if pts < first.0 { first = (pts, i) }
+            if pts <= target && (if best is .Some(b) { pts >= b.0 } else { true }) { best = .Some((pts, i)) }
+        }
+        assert table.at_pts(target) == .Some(if best is .Some(b) { b.1 } else { first.1 })
+    }
+}
+
+/// A film made by hand, with boxes no writer here makes: `uuid`, `wide`, sizes of 4 bits, times before 0, groups, and
+/// an edit list that starts with nothing. `sizes` is what `stsz` says instead.
+fn handmade(sizes: Option<(u32, u32)>) -> Vec<u8> fails { container.Error } {
+    let b = std.bytes.Bytes.new()
+    leaf(mut b, "ftyp", b"isom\0\0\0\0isom")
+    leaf(mut b, "uuid", repeated(0xAB, 23))
+    leaf(mut b, "wide", [])
+    leaf(mut b, "skip", [1u8, 2, 3])
+    let media = b.len() + 16
+    b.push_u32_be(1)
+    b.push_str("mdat")
+    b.push_u64_be(26)
+    b.push_bytes([1u8, 1, 1, 2, 3, 3, 4, 4, 4, 4])
+    let moov = begin(mut b, "moov")
+    put_words(mut b, "mvhd", 0, [0u32, 0, 1000, 500], 80)
+    let trak = begin(mut b, "trak")
+    let tkhd = begin_full(mut b, "tkhd", 0, 0)
+    for x in [0u32, 0, 7, 0, 500] { b.push_u32_be(x) }
+    zeros(mut b, 52)
+    b.push_u32_be(320 << 16)
+    b.push_u32_be(240 << 16)
+    close(mut b, tkhd)
+    let edts = begin(mut b, "edts")
+    put_words(mut b, "elst", 1, [2u32, 0, 100, 0xFFFF_FFFF, 0xFFFF_FFFF, 0x10000, 0, 400, 0, 20, 0x10000], 0)
+    close(mut b, edts)
+    let mdia = begin(mut b, "mdia")
+    put_words(mut b, "mdhd", 0, [0u32, 0, 100, 40, 0x15C7_0000], 0)
+    let hdlr = begin_full(mut b, "hdlr", 0, 0)
+    b.push_str("\0\0\0\0vide")
+    zeros(mut b, 12)
+    b.push_str("Video\0")
+    close(mut b, hdlr)
+    let minf = begin(mut b, "minf")
+    let stbl = begin(mut b, "stbl")
+    let stsd = begin_full(mut b, "stsd", 0, 0)
+    b.push_u32_be(1)
+    Entry.jpeg(320, 240).write(mut b, false)?
+    close(mut b, stsd)
+    put_words(mut b, "stts", 0, [1u32, 4, 10], 0)
+    put_words(mut b, "ctts", 1, [2u32, 2, 0xFFFF_FFFB, 2, 5], 0)
+    put_words(mut b, "stss", 0, [2u32, 3, 1], 0)
+    put_words(mut b, "stsc", 0, [2u32, 1, 3, 1, 2, 1, 1], 0)
+    if sizes is .Some(s) { put_words(mut b, "stsz", 0, [s.0, s.1], 0) } else { leaf(mut b, "stz2", [0u8, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0x31, 0x24]) }
+    put_words(mut b, "co64", 0, [2u32, 0, media.to_u32(), 0, media.to_u32() + 6], 0)
+    leaf(mut b, "sdtp", [0u8, 0, 0, 0, 0x20, 0x10, 0x10, 0x10])
+    put_words(mut b, "sbgp", 0, [0x726F_6C6Cu32, 1, 4, 1], 0)
+    leaf(mut b, "sgpd", b"\x01\0\0\0roll\0\0\0\x02\0\0\0\x01\xFF\xFF")
+    for at in [stbl, minf, mdia, trak, moov] { close(mut b, at) }
+    // The last one goes up to the end.
+    b.push_bytes(b"\0\0\0\0free\x09\x09\x09\x09\x09")
+    b.into_vec()
+}
+
+fn put_words(mut b: std.bytes.Bytes, kind: str, version: u8, words: [u32], more: u64) {
+    let at = begin_full(mut b, kind, version, 0)
+    for x in words { b.push_u32_be(x) }
+    zeros(mut b, more)
+    close(mut b, at)
+}
+
+test "a film made by hand" {
+    let d = handmade(.None)?
+    let f = film(d)?
+    let t = f.tracks[0]
+    assert f.brand.text() == "isom" && t.id == 7 && t.kind == .Video && t.timescale == 100 && t.language == "eng" && t.width == 320 && t.height == 240 && t.name == "Video"
+    let all = [at(t.samples, i)? for i in 0..4]
+    assert [s.size for s in all] == [3u32, 1, 2, 4] && [s.offset - all[0].offset for s in all] == [0u64, 3, 4, 6]
+    assert [s.pts for s in all] == [-5i64, 5, 25, 35] && [s.is_sync for s in all] == [true, false, true, false]
+    assert sample(d, f, 0, 0)? == [1u8, 1, 1] && sample(d, f, 0, 1)? == [2u8] && sample(d, f, 0, 2)? == [3u8, 3] && sample(d, f, 0, 3)? == [4u8, 4, 4, 4]
+    // Nothing for 100 units of the film, which are 10 of the track, then the track from 20 on.
+    assert t.edits.len() == 2 && t.edit_offset == -10 && t.dependencies.len() == 4
+    assert t.groups[0].kind.text() == "roll" && t.groups[0].descriptions == [[0xFFu8, 0xFF]]
+    assert (try sample(d, f, 0, 4)) == .Err(.NoSuchSample { index: 4 }) && (try sample(d, f, 1, 0)) == .Err(.NoSuchTrack { index: 1 })
+}
+
+test "counts that can't be stay small" {
+    // Four thousand million samples of a byte, in a small file whose chunks have room for four.
+    let d = handmade(.Some((1, std.u32.MAX)))?
+    assert film(d)?.tracks[0].samples.len() == 4
+    // With room for all, they stop at the size of the file, for all tracks together.
+    let at = place(d, "stsc")?
+    set_u32(mut d, at + 16, std.u32.MAX)
+    let trak = place(d, "trak")? - 4
+    let size = get_u32(d, trak)
+    let moov = place(d, "moov")? - 4
+    let whole = std.bytes.Bytes.from_vec(d[..trak].to_vec())
+    for _ in 0..4 { whole.push_bytes(d[trak..trak + size.to_u64()]) }
+    whole.push_bytes(d[trak + size.to_u64()..])
+    whole.put_u32_be(moov, get_u32(d, moov) + 3 * size)
+    let f = film(whole.view_of())?
+    let sum = 0u64
+    for t in f.tracks { sum += t.samples.len() }
+    assert f.tracks.len() == 4 && f.tracks[0].samples.len() > whole.len() / 2 && sum <= whole.len()
+    // A table that has more entries than its box, and a box that is larger than the one it is in.
+    d = handmade(.None)?
+    set_u32(mut d, place(d, "stts")? + 8, std.u32.MAX)
+    assert (try film(d)) is .Err(.Truncated { .. })
+    d = handmade(.None)?
+    set_u32(mut d, place(d, "stsc")? - 4, 0x7FFF_FFFF)
+    assert (try film(d)).is_err()
+}
+
+test "a last box that is too large ends the film" {
+    let d = handmade(.None)?
+    let b = std.bytes.Bytes.from_vec(d[..d.len() - 13].to_vec())
+    b.push_bytes(b"\0\0\0\x01free\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF")
+    zeros(mut b, 16)
+    assert film(b.view_of())?.tracks[0].samples.len() == 4
+}
+
+test "a film from elsewhere gets no more than it may take" {
+    let d = handmade(.None)?
+    assert limited(d, 65536, 4).is_ok()
+    assert limited(d, 1, 4) is .Err(.TooLarge { .. }) && limited(d, 65536, 3) is .Err(.TooLarge { .. })
+    let b = std.bytes.Bytes.from_vec([0u8, 0, 0, 8, 'm', 'o', 'o', 'f'])
+    b.push_bytes(d)
+    assert limited(b.view_of(), 65536, 4) is .Err(.Unsupported { .. })
+}
+
+fn limited(d: [u8], header: u64, samples: u64) -> Result<Film, container.Error> { provide { container.Source.Memory(d) } { try open_limited(Limits { header, samples }) } }
+
+/// `data`, and zeros after it up to `length`.
+layer Padded(data: [u8], length: u64): container.Source {
+    fn size() -> u64 { length }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } { [if at + i < data.len() { data[at + i] } else { 0u8 } for i in 0..count] }
+}
+
+test "how many samples a film may have grows with it" {
+    assert Budget.new(1000).samples == SAMPLES_ALWAYS && Budget.new(64 << 20).samples == 16 << 20 && Budget.new(std.u64.MAX).samples == MOST_SAMPLES
+    let d = handmade(.Some((1, std.u32.MAX)))?
+    provide { Padded(d, 64 << 20) } { assert (try open()) is .Err(.TooLarge { .. }) }
+}
+
+test "4 GB of sound in one chunk come as many samples" {
+    let w = FilmWriter.new(Plan { brand: .Mov })
+    let t = w.add_track(TrackPlan { entry: Entry.pcm(Pcm { bits: 8, signed: false, channels: 1, sample_rate: 48000.0 }), timescale: 48000 })?
+    w.write(t, [0u8, 0, 0, 0], 0, 0, true)?
+    let d = w.finish(true)?
+    set_u32(mut d, place(d, "stts")? + 12, std.u32.MAX)
+    set_u32(mut d, place(d, "stsz")? + 12, std.u32.MAX)
+    set_u32(mut d, place(d, "stsc")? + 16, std.u32.MAX)
+    let small = 0u64
+    let f = film(d)?
+    for i in 0..f.tracks[0].samples.len() { small += at(f.tracks[0].samples, i)?.size.to_u64() }
+    assert small <= d.len()
+    let g = provide { Padded(d, d.len() + std.u32.MAX_U64) } { open()? }
+    assert g.tracks[0].samples.len() == 256
+    let (bytes, time, end) = (0u64, 0u64, at(g.tracks[0].samples, 0)?.offset)
+    for i in 0..256 {
+        let s = at(g.tracks[0].samples, i)?
+        assert s.size.to_u64() <= MOST_PCM && s.offset == end && s.dts == time.to_i64()
+        bytes += s.size.to_u64()
+        time += s.duration.to_u64()
+        end += s.size.to_u64()
+    }
+    assert bytes == std.u32.MAX_U64 && time == std.u32.MAX_U64
+}
+
+// ---------------------------------------------------------------- writing
+
+test "a film with picture and sound comes back whole" {
+    for fast in [false, true] {
+        let w = FilmWriter.new(Plan { brand: .Mp4 })
+        let v = w.add_track(TrackPlan { entry: avc_entry(), timescale: 12800 })?
+        let a = w.add_track(TrackPlan { entry: Entry.pcm(Pcm { bits: 16, channels: 2, sample_rate: 48000.0 }), timescale: 48000 })?
+        for i in 0..10 {
+            w.write(v, repeated(i.to_u8(), 100 + i), 512, if i % 2 == 0 { 1024 } else { 0 }, i % 5 == 0)?
+            w.write(a, repeated(i.to_u8(), 400), 0, 0, true)?
+        }
+        let d = w.finish(fast)?
+        let f = film(d)?
+        assert f.tracks.len() == 2 && f.tracks[0].samples.len() == 10 && f.tracks[1].samples.len() == 10 && f.tracks[1].chunked
+        for i in 0..10 {
+            let s = at(f.tracks[0].samples, i)?
+            assert s.size.to_u64() == 100 + i && s.dts == 512 * i.to_i64() && s.is_sync == (i % 5 == 0) && sample(d, f, 0, i)? == repeated(i.to_u8(), 100 + i)
+        }
+        let s = at(f.tracks[1].samples, 3)?
+        assert s.size == 400 && s.duration == 100 && sample(d, f, 1, 3)? == repeated(3, 400)
+        assert !fast || f.moov_offset < at(f.tracks[0].samples, 0)?.offset
+    }
+}
+
+test "another entry has to fit the track" {
+    let w = FilmWriter.new(Plan { brand: .Mov })
+    let pcm = Pcm { bits: 16, channels: 2, sample_rate: 48000.0 }
+    let a = w.add_track(TrackPlan { entry: Entry.pcm(pcm), timescale: 48000 })?
+    let f = w.add_track(TrackPlan { entry: Entry.flac(repeated(0, 34))?, timescale: 48000 })?
+    w.replace_entry(a, Entry.pcm(Pcm { big_endian: true, ..pcm }))?
+    assert (try w.replace_entry(a, Entry.pcm(Pcm { bits: 24, ..pcm }))).is_err() && (try w.replace_entry(a, avc_entry())).is_err()
+    let v = w.add_track(TrackPlan { entry: avc_entry(), timescale: 90000 })?
+    w.replace_entry(v, avc_entry())?
+    assert (try w.replace_entry(v, Entry.jpeg(64, 64))).is_err()
+    w.replace_entry(f, Entry.flac(repeated(1, 34))?)?
+    assert (try w.replace_entry(f, Entry.pcm(pcm))).is_err() && (try w.replace_entry(5, avc_entry())) == .Err(.NoSuchTrack { index: 5 })
+}
+
+test "a film in fragments" {
+    let w = FragmentWriter.new(Plan { brand: .Mp4 })
+    let v = w.add_track(TrackPlan { entry: avc_entry(), timescale: 1000 })?
+    for i in 0..6 {
+        w.write(v, repeated(i.to_u8(), 10), 40, if i % 2 == 1 { -1 } else { 0 }, i % 3 == 0)?
+        if i % 3 == 2 { w.flush()? }
+    }
+    let d = w.finish()?
+    let f = film(d)?
+    assert f.fragmented && f.fragments == 2 && f.tracks[0].samples.len() == 6 && f.tracks[0].samples.sync_before(5) == 3
+    for i in 0..6 {
+        let s = at(f.tracks[0].samples, i)?
+        assert s.dts == 40 * i.to_i64() && s.pts == s.dts - (i % 2).to_i64() && s.is_sync == (i % 3 == 0) && sample(d, f, 0, i)? == repeated(i.to_u8(), 10)
+    }
+}
+
+test "which sample shows when" {
+    let w = FilmWriter.new(Plan { brand: .Mp4 })
+    let t = w.add_track(TrackPlan { entry: avc_entry(), timescale: 25 })?
+    // Decoded as I0 P3 B1 B2, I4 P7 B5 B6, so they show at 1, 4, 2, 3, 5, 8, 6, 7.
+    let shifts = [1i32, 3, 0, 0, 1, 3, 0, 0]
+    for i in 0..8 { w.write(t, [i.to_u8()], 1, shifts[i], i % 4 == 0)? }
+    let s = film(w.finish(false)?)?.tracks[0].samples.clone()
+    for (time, index) in [(0i64, 0u64), (2, 2), (4, 1), (7, 7), (100, 5)] { assert s.at_pts(time) == .Some(index) }
+    assert s.sync_before(3) == 0 && s.sync_before(4) == 4 && s.sync_before(7) == 4
+}
+
+test "empty samples need a table of sizes" {
+    for n in [1u64, 3] {
+        let w = FilmWriter.new(Plan { brand: .Mp4 })
+        w.add_track(TrackPlan { entry: avc_entry(), timescale: 1000 })?
+        for _ in 0..n { w.write(0, [], 1, 0, false)? }
+        assert film(w.finish(false)?)?.tracks[0].samples.len() == n
+    }
+}
+
+test "past 4 GB places take 8 bytes and the media a long header" {
+    let w = FilmWriter.new(Plan { brand: .Mp4 })
+    w.add_track(TrackPlan { entry: Entry.jpeg(64, 64), timescale: 30 })?
+    w.write(0, b"abc", 1, 0, true)?
+    let near = w.moov(1000, false)?
+    let far = w.moov(1u64 << 32, false)?
+    assert far.len() == near.len() + 4
+    place(near.view_of(), "stco")?
+    place(far.view_of(), "co64")?
+    assert mdat_header(0xFFFF_FFF7, .Mp4).view_of() == b"\0\0\0\x08free\xFF\xFF\xFF\xFFmdat"
+    assert mdat_header(0xFFFF_FFF8, .Mp4).view_of() == b"\0\0\0\x01mdat\0\0\0\x01\0\0\0\x08"
+}
+
+// ---------------------------------------------------------------- streaming
+
+fn aac_plan() -> TrackPlan { TrackPlan { entry: Entry.aac([0x11u8, 0x90], 2, 48000), timescale: 48000 } }
+
+fn avc_plan() -> TrackPlan { TrackPlan { entry: Entry.avc(Avc.new([[0x67u8, 0x64, 0, 0x1F]], [[0x68u8]], 4), 64, 64), timescale: 90000 } }
+
+/// Five samples of 3 to 7 bytes that show out of order.
+fn segment() -> Vec<u8> fails { container.Error } {
+    let data: Vec<u8> = []
+    let pieces: Vec<Piece> = []
+    for i in 0..5 {
+        for _ in 0..3 + i { data.push(i.to_u8()) }
+        pieces.push(Piece { size: 3 + i, duration: 1000, shift: 2000 - 500 * i.to_i32(), is_sync: i == 0 })
+    }
+    container.mp4.cmaf.write_segment(9, 3000, data, pieces)?
+}
+
+/// Whether the samples lie one after the other in the data.
+fn lie_well(d: [u8], samples: Vec<Sample>) -> bool {
+    let end = 0u64
+    for s in samples {
+        if s.offset < end || s.size == 0 || s.duration == 0 || s.pts < 0 { return false }
+        end = s.offset + s.size.to_u64()
+    }
+    end <= d.len() && samples.len() <= container.mp4.cmaf.MOST_READ_SAMPLES
+}
+
+test "a segment is read as it was written, and nothing else is" {
+    let d = segment()?
+    assert lie_well(d, container.mp4.cmaf.read_segment(d, 9)?) && (try container.mp4.cmaf.read_segment(d, 0)).is_err() && (try container.mp4.cmaf.read_segment(d, 8)).is_err()
+    for n in 0..d.len() { assert (try container.mp4.cmaf.read_segment(d[..n], 9)).is_err() }
+    for i in 0..d.len() * 8 {
+        let x = d.clone()
+        x[i / 8] = x[i / 8] ^ 1u8 << (i % 8).to_u8()
+        if (try container.mp4.cmaf.read_segment(x, 9)) is .Ok(s) { assert lie_well(x, s) }
+    }
+    for at in 0..d.len() - 3 {
+        for v in [0u32, 1, 7, 8, 0x7FFF_FFFF, 0x8000_0000, std.u32.MAX] {
+            let x = d.clone()
+            set_u32(mut x, at, v)
+            if (try container.mp4.cmaf.read_segment(x, 9)) is .Ok(s) { assert lie_well(x, s) }
+        }
+    }
+    let two = d.clone()
+    two.append_copy(d)
+    assert (try container.mp4.cmaf.read_segment(two, 9)).is_err()
+}
+
+test "segments have limits" {
+    let one = Piece { size: 1, duration: 1 }
+    assert (try container.mp4.cmaf.write_segment(0, 0, [1u8], [one])).is_err() && (try container.mp4.cmaf.write_segment(1, std.u64.MAX, [1u8], [one])).is_err()
+    let n = container.mp4.cmaf.MOST_READ_SAMPLES
+    assert container.mp4.cmaf.read_segment(container.mp4.cmaf.write_segment(1, 0, repeated(1, n), [one for _ in 0..n])?, 1)?.len() == n
+    assert (try container.mp4.cmaf.read_segment(container.mp4.cmaf.write_segment(1, 0, repeated(1, n + 1), [one for _ in 0..n + 1])?, 1)).is_err()
+    let most = container.mp4.cmaf.MOST_SAMPLES + 1
+    assert (try container.mp4.cmaf.write_segment(1, 0, repeated(1, most), [one for _ in 0..most])).is_err()
+    // A time past 63 bits is refused, not taken for one before 0.
+    assert (try container.mp4.cmaf.read_segment(container.mp4.cmaf.write_segment(1, std.i64.MAX.to_u64(), [1u8], [one])?, 1)).is_err()
+    assert (try container.mp4.cmaf.read_segment(repeated(0, 104 + 16 * n + container.mp4.cmaf.MOST_SEGMENT + 1), 1)) is .Err(.TooLarge { .. })
+}
+
+test "the start of a stream is read as it was written, and nothing else is" {
+    for p in [avc_plan(), aac_plan()] {
+        let d = container.mp4.cmaf.write_start([p.clone()])?
+        let t = container.mp4.cmaf.read_start(d)?
+        assert t.id == 1 && t.timescale == p.timescale && t.entries[0].codec == p.entry.codec
+        assert (try container.mp4.cmaf.read_segment(d, 1)).is_err() && (try container.mp4.cmaf.read_start(segment()?)).is_err()
+        for n in 0..d.len() { assert (try container.mp4.cmaf.read_start(d[..n])).is_err() }
+        for i in 0..d.len() * 8 {
+            let x = d.clone()
+            x[i / 8] = x[i / 8] ^ 1u8 << (i % 8).to_u8()
+            if (try container.mp4.cmaf.read_start(x)) is .Ok(s) { assert s.id == 1 && s.samples.is_empty() && s.entries.len() == 1 && s.timescale > 0 }
+        }
+        // With a segment after it, it is a film.
+        let whole = d.clone()
+        whole.append_copy(segment()?)
+        assert (try container.mp4.cmaf.read_start(whole)).is_err() && film(whole)?.tracks[0].samples.get(0) is .Some(s) && s.dts == 3000
+    }
+    assert (try container.mp4.cmaf.write_start([])).is_err() && (try container.mp4.cmaf.read_start(container.mp4.cmaf.write_start([avc_plan(), aac_plan()])?)).is_err()
+    assert (try container.mp4.cmaf.read_start(repeated(0, container.mp4.cmaf.MOST_START + 1))) is .Err(.TooLarge { .. })
+}
+
+test "a start with samples in it is refused before they are read" {
+    let d = container.mp4.cmaf.write_start([avc_plan()])?
+    let w = FilmWriter.new(Plan { brand: .Mp4 })
+    w.add_track(avc_plan())?
+    for _ in 0..1000 { w.write(0, [1u8, 2, 3], 3000, 0, true)? }
+    let whole = w.finish(false)?
+    let b = std.bytes.Bytes.from_vec(d[..place(d, "moov")? - 4].to_vec())
+    let moov = begin(mut b, "moov")
+    for (from, kind) in [(d.clone(), "mvhd"), (whole, "trak"), (d.clone(), "mvex")] {
+        let at = place(from, kind)? - 4
+        b.push_bytes(from[at..at + get_u32(from, at).to_u64()])
+    }
+    close(mut b, moov)
+    assert (try container.mp4.cmaf.read_start(b.view_of())) == .Err(.TooLarge { what: "sample count" })
+}
+
+test "times of a stream that only says when pictures show" {
+    // Shown 0, 2, 1 with pictures of 40 that can be one out of order.
+    assert container.mp4.cmaf.timestamp(0, 0, 0, 40, 1)? == (0, 40) && container.mp4.cmaf.timestamp(0, 80, 1, 40, 1)? == (40, 80) && container.mp4.cmaf.timestamp(0, 40, 2, 40, 1)? == (80, 0)
+    assert (try container.mp4.cmaf.timestamp(-1, 0, 0, 40, 1)).is_err() && (try container.mp4.cmaf.timestamp(0, 0, 0, 0, 1)).is_err() && (try container.mp4.cmaf.timestamp(0, 0, 0, 1, 17)).is_err()
+    assert container.mp4.cmaf.timestamp(std.i64.MAX, std.i64.MAX, 1, 40, 1)? == (std.i64.MAX.to_u64() + 40, 0)
+    assert (try container.mp4.cmaf.timestamp(std.i64.MAX, std.i64.MIN, 1, 40, 1)).is_err() && (try container.mp4.cmaf.timestamp(0, std.i64.MIN, 0, 40, 1)).is_err()
+}
+
+test "damaged films never end the program" {
+    let w = FragmentWriter.new(Plan { brand: .Mp4 })
+    w.add_track(aac_plan())?
+    for i in 0..12 {
+        w.write(0, repeated(i.to_u8(), 9), 1024, -1, i % 4 == 0)?
+        if i % 4 == 3 { w.flush()? }
+    }
+    let v = FilmWriter.new(Plan { brand: .Mov })
+    v.add_track(avc_plan())?
+    v.add_track(TrackPlan { entry: Entry.pcm(Pcm { bits: 16, channels: 1, sample_rate: 8000.0 }), timescale: 8000 })?
+    v.add_timecode(0, Timecode { flags: 1, timescale: 30000, frame_duration: 1001, frames_per_second: 30 }, 1000)?
+    for i in 0..20 {
+        v.write(0, repeated(i.to_u8(), 20), 3000, (i % 3).to_i32(), i % 10 == 0)?
+        v.write(1, repeated(i.to_u8(), 16), 0, 0, true)?
+    }
+    let state = 0x5EED_0001u64
+    let good = 0u64
+    for whole in [handmade(.None)?, w.finish()?, v.finish(true)?] {
+        for n in 0..whole.len() { if (try film(whole[..n])).is_ok() { good += 1 } }
+        for _ in 0..3000 {
+            let d = whole.clone()
+            for _ in 0..1 + below(mut state, 4) {
+                let at = below(mut state, d.len() - 4)
+                match below(mut state, 4) {
+                    0 => d[at] = d[at] ^ 1u8 << below(mut state, 8).to_u8()
+                    1 => d[at] = below(mut state, 256).to_u8()
+                    2 => set_u32(mut d, at, [0u32, 1, std.u32.MAX, 0x8000_0000][below(mut state, 4)])
+                    _ => set_u32(mut d, at, below(mut state, std.u32.MAX_U64).to_u32())
+                }
+            }
+            let .Ok(f) = try film(d) else { continue }
+            good += 1
+            for i in 0..f.tracks.len() {
+                let count = f.tracks[i].samples.len()
+                for k in [0u64, count / 2, count] {
+                    try sample(d, f, i, k)
+                    assert f.tracks[i].samples.sync_before(k) <= k
+                }
+                for time in [std.i64.MIN, 0i64, std.i64.MAX] { assert f.tracks[i].sample_at(time).is_some() == (count > 0) }
+            }
+        }
+    }
+    assert good > 1000
+}
+
+/// The next number below `n` of a row that is the same each time.
+fn below(mut state: u64, n: u64) -> u64 {
+    state = state ^ state >> 12
+    state = state ^ state << 25
+    state = state ^ state >> 27
+    state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+}
