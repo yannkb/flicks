@@ -1,0 +1,6 @@
+/// Reads and writes the files films come in. Ported from `crates/container` (MIT OR Apache-2.0).
+Package {
+    name: "container"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
+}

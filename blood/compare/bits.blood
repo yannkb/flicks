@@ -1,0 +1,115 @@
+/// The other half is `crates/container/examples/bits.rs`.
+namespace compare.bits
+
+fn list(mut out: std.bytes.Bytes, d: [u8]) {
+    out.push_byte('[')
+    for i in 0..d.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_u64(d[i].to_u64())
+    }
+    out.push_str("] ")
+}
+
+fn name(e: container.BitError) -> str { match e { .Eof => "Eof", .InvalidExpGolomb => "InvalidExpGolomb", .InvalidNalLengthSize => "InvalidNalLengthSize" } }
+
+/// Takes one step of a case and prints what came of it.
+fn step(mut out: std.bytes.Bytes, mut r: container.BitReader, op: u8, n: u32) fails { container.BitError } {
+    match op % 10 {
+        0 => out.push_u64(r.read_ue()?.to_u64())
+        1 => out.push_i64(r.read_se()?.to_i64())
+        2 => out.push_u64(r.read_te(n % 3)?.to_u64())
+        3 => out.push_u64(r.read_bits(n)?.to_u64())
+        4 => out.push_u64(r.read_bits_u64(n % 65)?)
+        5 => out.push_u64(r.peek(n).to_u64())
+        6 => {
+            r.skip(n.to_u64())?
+            out.push_u64(0)
+        }
+        7 => out.push_u64(r.read_ue_plus(n)?.to_u64())
+        8 => {
+            r.byte_align()
+            out.push_u64(r.position())
+        }
+        _ => {
+            out.push_str(if r.more_rbsp_data() { "1 " } else { "0 " })
+            out.push_u64(r.bits_left())
+        }
+    }
+}
+
+fn one(mut out: std.bytes.Bytes, c: [u8]) {
+    let r = container.BitReader.new(c[24..64])
+    for k in 0..12 {
+        try { step(mut out, mut r, c[2 * k], c[2 * k + 1].to_u32() % 70)? } catch { e => out.push_str(name(e)) }
+        out.push_byte(' ')
+    }
+    // Few different values, so that start codes and escapes come up.
+    let low = [b % 5 for b in c]
+    for s in container.annexb_nals(low) { list(mut out, low[s.from..s.to]) }
+    list(mut out, container.escape_rbsp(low))
+    list(mut out, container.unescape_rbsp(low))
+    try { for s in container.length_prefixed_nals(low, (c[0] % 6).to_u64())? { list(mut out, low[s.from..s.to]) } } catch { e => {
+        out.push_str(name(e))
+        out.push_byte(' ')
+    } }
+    let w = container.BitWriter.new()
+    for k in 0..12 {
+        let (a, b) = (c[2 * k].to_u32(), c[2 * k + 1].to_u32())
+        let v = a << 24 | b << 16 | b << 8 | a
+        match a % 5 {
+            0 => w.write_ue(v)
+            1 => w.write_se(v.cast_signed())
+            2 => w.write_bytes(c[2 * k..2 * k + 2])
+            3 => w.rbsp_trailing()
+            _ => w.write_bits(v, b % 70)
+        }
+    }
+    out.push_u64(w.bit_len())
+    out.push_byte(' ')
+    list(mut out, w.bytes())
+    out.push_u64(std.hash.crc32(w.finish()).to_u64())
+    out.push_byte('\n')
+}
+
+fn ms(from: u64) -> str { "${(std.perf.now_ns() - from) / 100000}e-1 ms" }
+
+fn time(d: [u8]) needs { std.sys.Stdio } {
+    for round in 0..5 {
+        let at = std.perf.now_ns()
+        let r = container.BitReader.new(d)
+        let sum: u32 = 0
+        let n: u32 = 0
+        while (try r.read_bits(n % 13 + 1)) is .Ok(v) {
+            sum = sum.wrapping_add(v)
+            n = n.wrapping_add(1)
+        }
+        let bits = ms(at)
+        at = std.perf.now_ns()
+        let q = container.BitReader.new(d)
+        let codes: u64 = 0
+        while true {
+            match try q.read_ue() {
+                .Ok(v) => codes = codes.wrapping_add(v.to_u64())
+                .Err(e) => if e == .Eof { break }
+            }
+        }
+        let ue = ms(at)
+        at = std.perf.now_ns()
+        let escaped = container.escape_rbsp(d)
+        let back = container.unescape_rbsp(escaped)
+        let nals = container.annexb_nals(escaped).len()
+        std.sys.Stdio.eprintln("$round bits $bits  codes $ue  escape ${ms(at)}  | $sum $codes ${escaped.len()} ${back.len()} $nals")
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let d = std.sys.Fs.read(args[0])?
+        if args.len() > 1 { time(d) } else {
+            let out = std.bytes.Bytes.new()
+            for i in 0..d.len() / 64 { one(mut out, d[64 * i..64 * i + 64]) }
+            std.sys.Stdio.write_out(out)?
+        }
+    }
+}

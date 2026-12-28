@@ -1,0 +1,6 @@
+/// Prints what the port makes of a file, to hold against the same program in Rust.
+Package {
+    name: "compare"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }]
+}

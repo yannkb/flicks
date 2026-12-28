@@ -1,0 +1,157 @@
+namespace container
+
+fn ue(data: [u8]) -> u32 fails { BitError } {
+    let r = BitReader.new(data)
+    r.read_ue()?
+}
+
+fn se(data: [u8]) -> i32 fails { BitError } {
+    let r = BitReader.new(data)
+    r.read_se()?
+}
+
+/// The NAL units themselves.
+fn units(data: [u8], all: Vec<Span>) -> Vec<Vec<u8>> { [data[s.from..s.to].to_vec() for s in all] }
+
+test "bits come out from the highest down" {
+    let r = BitReader.new([0xACu8, 0x53])
+    assert r.read_bits(1)? == 1 && r.read_bits(3)? == 0b010 && r.read_bits(8)? == 0b1100_0101
+    assert r.bits_left() == 4
+    assert (try r.read_bits(5)) == .Err(.Eof)
+}
+
+test "Exp-Golomb codes of the specification" {
+    // 1, 010, 011, 00100 and 00101 are 0 to 4.
+    let w = BitWriter.new()
+    for v in 0..5 { w.write_ue(v.to_u32()) }
+    assert w.bit_len() == 1 + 3 + 3 + 5 + 5
+    let bytes = w.finish()
+    assert bytes == [0b1010_0110u8, 0b0100_0010, 0b1000_0000]
+    let r = BitReader.new(bytes)
+    for v in 0..5 { assert r.read_ue()? == v.to_u32() }
+}
+
+test "signed codes keep their value up to both ends" {
+    let all: [i32; 9] = [0, 1, -1, 2, -2, 1000, -1000, std.i32.MAX, std.i32.MIN]
+    let w = BitWriter.new()
+    for v in all { w.write_se(v) }
+    let bytes = w.finish()
+    let r = BitReader.new(bytes)
+    for v in all { assert r.read_se()? == v }
+}
+
+test "codes at the edge of 32 bits" {
+    // 32 zeros, a one and the 32 bits after it: 2^32 is -2^31 with a sign and too large without.
+    let most: [u8; 9] = [0, 0, 0, 0, 0x80, 0, 0, 0, 0x80]
+    assert se(most)? == std.i32.MIN
+    assert (try ue(most)) == .Err(.InvalidExpGolomb)
+    // 2^32 - 1 would be +2^31.
+    let below: [u8; 9] = [0, 0, 0, 0, 0x80, 0, 0, 0, 0]
+    assert (try se(below)) == .Err(.InvalidExpGolomb)
+    assert ue(below)? == std.u32.MAX
+    assert (try ue([0u8, 0, 0, 0, 0, 0xFF])) == .Err(.InvalidExpGolomb)
+}
+
+test "bytes that keep a NAL unit from looking like a start code" {
+    let raw: [u8; 10] = [0, 0, 1, 0, 0, 0, 5, 0, 0, 3]
+    let escaped = escape_rbsp(raw)
+    assert escaped == [0u8, 0, 3, 1, 0, 0, 3, 0, 5, 0, 0, 3, 3]
+    assert unescape_rbsp(escaped) == raw
+}
+
+test "NAL units in both kinds of stream" {
+    let stream: [u8; 19] = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 9, 9]
+    let all = units(stream, annexb_nals(stream))
+    assert all.len() == 3 && all[0] == [0x67u8, 1, 2] && all[1] == [0x68u8, 3] && all[2] == [0x65u8, 9, 9]
+    assert annexb_nals([0u8, 0, 1]).is_empty() && annexb_nals([]).is_empty() && annexb_nals([0u8, 0]).is_empty()
+    let sample: [u8; 11] = [0, 0, 0, 2, 0x67, 1, 0, 0, 0, 1, 0x68]
+    let two = units(sample, length_prefixed_nals(sample, 4)?)
+    assert two.len() == 2 && two[0] == [0x67u8, 1] && two[1] == [0x68u8]
+}
+
+test "lengths that can't be are refused" {
+    for width in [0u64, 5, 8, std.u64.MAX] {
+        assert (try length_prefixed_nals([], width)) == .Err(.InvalidNalLengthSize)
+        assert (try length_prefixed_nals([0u8, 0, 0], width)) == .Err(.InvalidNalLengthSize)
+    }
+    assert length_prefixed_nals([0u8, 0, 1, 7], 3)? == [Span { from: 3, to: 4 }]
+    assert (try length_prefixed_nals([0xFFu8, 0xFF, 0xFF, 0xFF, 1], 4)) == .Err(.Eof)
+}
+
+test "what comes before the trailing bits" {
+    let r = BitReader.new([0b1100_0000u8])
+    assert r.more_rbsp_data()
+    r.skip(1)?
+    assert !r.more_rbsp_data()
+    let long = Vec.filled<u8>(65536, 0)
+    assert !BitReader.new(long).more_rbsp_data() && !BitReader.new([]).more_rbsp_data()
+    long[0] = 0b1010_0000
+    let s = BitReader.new(long)
+    assert s.more_rbsp_data()
+    s.skip(2)?
+    assert !s.more_rbsp_data()
+}
+
+test "a field written one less doesn't run over" {
+    let w = BitWriter.new()
+    w.write_ue(7)
+    w.write_ue(std.u32.MAX - 1)
+    w.rbsp_trailing()
+    let bytes = w.finish()
+    let r = BitReader.new(bytes)
+    assert r.read_ue_plus(1)? == 8
+    assert (try r.read_ue_plus(2)) == .Err(.InvalidExpGolomb)
+}
+
+test "widths above 32 bits" {
+    let w = BitWriter.new()
+    w.write_bits(0xABCD_EF01, 40)
+    w.write_bits(1, 60)
+    let bytes = w.finish()
+    assert bytes.len() == 13 && bytes[0..5] == [0u8, 0xAB, 0xCD, 0xEF, 0x01]
+    let r = BitReader.new(bytes)
+    assert r.peek(40) == 0xABCD_EF01 && r.read_bits(40)? == 0xABCD_EF01
+    assert r.peek(60) == 1 && r.read_bits_u64(60)? == 1
+    assert r.bits_left() == 4 && (try r.read_bits(40)) == .Err(.Eof)
+    let most = BitWriter.new()
+    most.write_bits(std.u32.MAX, std.u32.MAX)
+    assert most.finish() == [0u8, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]
+}
+
+test "a place far past the end reads as nothing instead of ending the program" {
+    let r = BitReader.new([1u8, 2])
+    for at in [16u64, 17, 1000, std.u64.MAX - 3, std.u64.MAX] {
+        r.seek_bits(at)
+        assert r.bits_left() == 0 && r.peek(32) == 0 && r.peek(std.u32.MAX) == 0 && (try r.read_bits(1)) == .Err(.Eof)
+        r.byte_align()
+    }
+}
+
+test "what is written is read again" {
+    verify.property(seed: 1, trials: 300) { mut t =>
+        let fields: Vec<(u32, u32)> = []
+        for _ in 0..t.pick(200) { fields.push((t.draw<u32>(), t.pick(32).to_u32() + 1)) }
+        let codes: Vec<u32> = []
+        for _ in 0..t.pick(50) { codes.push(t.draw<u32>()) }
+        let w = BitWriter.new()
+        for f in fields { w.write_bits(f.0, f.1) }
+        for c in codes { w.write_ue(c) }
+        let bytes = w.finish()
+        let r = BitReader.new(bytes)
+        let same = true
+        for f in fields { if (r.read_bits(f.1) ?? 0).to_u64() != f.0.to_u64() % (1u64 << f.1) { same = false } }
+        for c in codes { if (try r.read_ue()) != .Ok(c) { same = false } }
+        same
+    }
+}
+
+test "escaping goes back and leaves no start code" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let data: Vec<u8> = []
+        for _ in 0..t.pick(300) { data.push(t.pick(4).to_u8()) }
+        let escaped = escape_rbsp(data)
+        let good = unescape_rbsp(escaped) == data
+        for i in 2..std.num.max<u64>(escaped.len(), 2) { if escaped[i - 2] == 0 && escaped[i - 1] == 0 && escaped[i] < 3 { good = false } }
+        good
+    }
+}
