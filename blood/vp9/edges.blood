@@ -1,0 +1,349 @@
+/// Smooths the edges of blocks (8.8), row by row, and gives away the rows that are done.
+///
+/// Squares of 64x64 are smoothed one after the other, and each changes up to 8 samples of those to the left and above. So a
+/// row can go on with a square once the one above it and the next are done: several rows run at once, each two squares
+/// behind the one above.
+///
+/// Ported from `crates/vp9/src/{loopfilter,decoder}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// The last picture that was decoded, whose edges may still have to be smoothed.
+struct Past {
+    /// Its place, and whether its rows aren't there yet.
+    at: u64
+    waits: bool = true
+    size: Size
+    cols: u64
+    rows: u64
+    tiles: Vec<Tile>
+    smooths: bool
+    /// How much, for each segment, picture it is from, and whether it moved.
+    levels: [[[u8; 2]; 4]; 8] = [[[0; 2]; 4]; 8]
+    sharp: u32 = 0
+}
+
+/// Sets how much is smoothed (8.8.1).
+fn Past.set_levels(mut p: Past, s: Smooth, segments: Segments) {
+    p.sharp = s.sharp
+    let shift = (s.level >> 5).to_i32()
+    for i in 0..8u64 {
+        let level = s.level.to_i32()
+        if segments.owns(i.to_u8(), OWN_LEVEL) { level = std.num.clamp<i32>(if segments.alone { segments.value[i][OWN_LEVEL] } else { level + segments.value[i][OWN_LEVEL] }, 0, 63) }
+        for ref in 0..4u64 {
+            for k in 0..2u64 {
+                let more = if !s.changes { 0 } else if ref == 0 { s.by_ref[0] << shift } else { (s.by_ref[ref] << shift) + (s.by_mode[k] << shift) }
+                p.levels[i][ref][k] = std.num.clamp<i32>(level + more, 0, 63).to_u8()
+            }
+        }
+    }
+}
+
+/// The last 8 lines of a square, for the row after it.
+linear struct Bottom { ready: std.sync.Latch, lines: std.sync.Mutex<Vec<i16>> }
+
+/// How far the rows of a picture are. Rows wait in `done` for their last lines.
+linear struct Wave { next: std.sync.Atomic<u64>, wide: u64, bottoms: Vec<Bottom>, done: Vec<std.sync.Mutex<Option<Row>>> }
+
+fn Wave.new(p: Past) -> Wave {
+    let (wide, high) = ((p.cols + 7) / 8, p.size.rows())
+    let bottoms: Vec<Bottom> = Vec.new_linear()
+    let done: Vec<std.sync.Mutex<Option<Row>>> = Vec.new_linear()
+    if p.smooths { for _ in 0..wide * high { bottoms.push_linear(Bottom { ready: std.sync.Latch.new(1), lines: std.sync.Mutex.new([]) }) } }
+    for _ in 0..high { done.push_linear(std.sync.Mutex.new(Option.None)) }
+    Wave { next: std.sync.Atomic.new(0u64), wide, bottoms, done }
+}
+
+fn Wave.close(move w: Wave) {
+    let Wave { bottoms, done, .. } = move w
+    std.Vec.drain_with(move bottoms) { move b =>
+        let Bottom { lines, .. } = move b
+        std.sync.Mutex.into_inner(move lines)
+        return
+    }
+    std.Vec.drain_with(move done) { move d =>
+        std.sync.Mutex.into_inner(move d)
+        return
+    }
+}
+
+/// Smooths rows until others have taken the rest. One only waits for rows before it, which others took already.
+fn Past.smooth_rows(p: Past, w: Wave, slots: [Slot]) {
+    while true {
+        let r = w.next.fetch_add(1, .AcqRel)
+        if r >= p.size.rows() { return }
+        p.smooth_row(w, slots, r)
+    }
+}
+
+/// The samples of a row, from all tiles.
+fn Past.row(p: Past, r: u64) -> Row {
+    let planes: Vec<Vec<i16>> = []
+    for plane in 0..3u64 {
+        let (half, step) = (half_of(plane), p.size.step(plane))
+        let high = 64u64 >> half
+        let out = std.Vec.filled((BEFORE + high) * step + 16, 0i16)
+        for t in p.tiles {
+            let wide = t.wide >> half
+            if wide == 0 { continue }
+            for y in 0..high {
+                let (from, to) = ((r * high + y) * wide, (BEFORE + y) * step + (t.from * 8 >> half))
+                std.slice.copy_from(mut out[to..to + wide], t.planes[plane][from..from + wide])
+            }
+        }
+        planes.push(move out)
+    }
+    Row { planes: move planes }
+}
+
+/// Copies the 8 lines of a square from line `from` on into `out`, or back.
+fn Row.copy_bottom(r: Row, z: Size, c: u64, from: [u64; 3]) -> Vec<i16> {
+    let out = std.Vec.filled(BEFORE * 128, 0i16)
+    let at: u64 = 0
+    for plane in 0..3u64 {
+        let (n, step) = (64u64 >> half_of(plane), z.step(plane))
+        for y in from[plane]..from[plane] + BEFORE {
+            std.slice.copy_from(mut out[at..at + n], r.planes[plane][y * step + c * n..y * step + c * n + n])
+            at += n
+        }
+    }
+    out
+}
+
+fn Row.set_top(mut r: Row, z: Size, c: u64, lines: [i16]) {
+    let at: u64 = 0
+    for plane in 0..3u64 {
+        let (n, step) = (64u64 >> half_of(plane), z.step(plane))
+        for y in 0..BEFORE {
+            std.slice.copy_from(mut r.planes[plane][y * step + c * n..y * step + c * n + n], lines[at..at + n])
+            at += n
+        }
+    }
+}
+
+fn Past.smooth_row(p: Past, w: Wave, slots: [Slot], r: u64) {
+    let row = p.row(r)
+    if !p.smooths {
+        slots[r].put(move row)
+        return
+    }
+    for c in 0..w.wide {
+        if r > 0 {
+            let b = (r - 1) * w.wide + c
+            w.bottoms[b].ready.wait()
+            w.bottoms[b].lines.with { mut lines => row.set_top(p.size, c, lines) }
+        }
+        p.smooth_square(mut row, r, c)
+        // This was the last change to the square before.
+        if c > 0 { p.share(w, row, r, c - 1) }
+        if c > 0 { w.bottoms[r * w.wide + c - 1].ready.count_down() }
+    }
+    if r > 0 {
+        // The one above gets its last lines back.
+        let above: Option<Row> = w.done[r - 1].with { mut x => std.mem.replace(mut x, Option.None) }
+        if move above is .Some(a) {
+            for plane in 0..3u64 {
+                let (n, step) = (64u64 >> half_of(plane), p.size.step(plane))
+                std.slice.copy_from(mut a.planes[plane][n * step..(n + BEFORE) * step], row.planes[plane][0..BEFORE * step])
+            }
+            slots[r - 1].put(move a)
+        }
+    }
+    if r + 1 == p.size.rows() {
+        slots[r].put(move row)
+        return
+    }
+    p.share(w, row, r, w.wide - 1)
+    w.done[r].with { mut x => x = .Some(move row) }
+    w.bottoms[r * w.wide + w.wide - 1].ready.count_down()
+}
+
+fn Past.share(p: Past, w: Wave, row: Row, r: u64, c: u64) {
+    let lines = row.copy_bottom(p.size, c, [64, 32, 32])
+    w.bottoms[r * w.wide + c].lines.with { mut x => x = move lines }
+}
+
+// ---------------------------------------------------------------- one square
+
+/// Smooths the edges in square `c` of a row: for each plane first those between columns, then those between lines (8.8.2).
+fn Past.smooth_square(p: Past, mut row: Row, r: u64, c: u64) {
+    let i: u64 = 0
+    while p.tiles[i].to <= c * 8 { i += 1 }
+    for plane in 0..3u64 {
+        p.smooth_columns(mut row.planes[plane], p.tiles[i], plane, r * 8, c * 8)
+        p.smooth_lines(mut row.planes[plane], p.tiles[i], plane, r * 8, c * 8)
+    }
+}
+
+/// What an edge of a block needs: how far it reaches (0 to 2), and the limits (8.8.4).
+@derive(Copy)
+struct Edge { reach: u64, limit: i16, border: i16, sharp: i16 }
+
+/// Whether edge `edge` of a square is smoothed, for the block `m` after it, and how. `starts` says that the block begins there,
+/// `inner` that edges between its transforms count.
+@inline
+@overflow(wrap)
+fn Past.edge(p: Past, m: Cell, plane: u64, edge: u64, starts: bool, inner: bool, last: bool) -> Option<Edge> {
+    let size = m.size.to_u64()
+    let shape = if plane == 0 { m.shape.to_u64() } else if size < EIGHT { 0 } else { std.num.min<u64>(m.shape.to_u64(), size / 3 - 1) }
+    if !starts && !(inner && edge & ((1u64 << shape) - 1) == 0 && (m.refs[0] <= 0 || !m.skipped)) { return .None }
+    let moved = m.way == NEAREST || m.way == NEAR || m.way == NEW
+    let level = p.levels[m.segment.to_u64() & 7][std.num.max<i8>(m.refs[0], 0).to_u64()][if moved { 1 } else { 0 }].to_u32()
+    if level == 0 { return .None }
+    let limit = level >> (if p.sharp > 4 { 2 } else if p.sharp > 0 { 1 } else { 0 })
+    if p.sharp > 0 { limit = std.num.min<u32>(limit, 9 - p.sharp) }
+    limit = std.num.max<u32>(limit, 1)
+    let shift = p.size.bits - 8
+    let reach = if shape == 0 && edge % 8 == 0 { 1 } else { std.num.min<u64>(shape, 2) }
+    .Some(Edge { reach: if reach == 2 && last { 1 } else { reach }, limit: (limit << shift).to_i16(), border: ((2 * (level + 2) + limit) << shift).to_i16(), sharp: ((level >> 4) << shift).to_i16() })
+}
+
+/// Edges between columns. `y0` and `x0` are the first cell.
+@overflow(wrap)
+fn Past.smooth_columns(p: Past, mut d: [i16], t: Tile, plane: u64, y0: u64, x0: u64) {
+    let (half, step) = (half_of(plane), p.size.step(plane))
+    let by = 1u64 << half
+    let row = y0
+    while row < std.num.min<u64>(y0 + 8, p.rows) {
+        // Of an odd last cell, the colours only have 4 lines.
+        let few = plane > 0 && row + 1 == p.rows
+        let at = (BEFORE + ((row - y0) * 8 >> half)) * step + (x0 * 8 >> half)
+        for edge in 0..16u64 >> half {
+            let col = x0 + (edge * by >> 1)
+            if col >= p.cols { break }
+            if col == 0 && edge == 0 { continue }
+            let m = t.cells[t.cell(row, col & ~(by - 1))]
+            // Blocks of colours have at least 8x8 samples.
+            let wide = std.num.max<u64>((1u64 << WIDE[m.size.to_u64()]) + 1 >> 1, by)
+            if p.edge(m, plane, edge, (edge * by) & (2 * wide - 1) == 0, true, plane > 0 && col + 1 == p.cols) is .Some(e) { smooth_column(mut d, at + edge * 4, step, e, p.size.bits, few) }
+        }
+        row = row + by
+    }
+}
+
+/// Edges between lines.
+@overflow(wrap)
+fn Past.smooth_lines(p: Past, mut d: [i16], t: Tile, plane: u64, y0: u64, x0: u64) {
+    let (half, step) = (half_of(plane), p.size.step(plane))
+    let by = 1u64 << half
+    for edge in 0..16u64 >> half {
+        let row = y0 + (edge * by >> 1)
+        if row >= p.rows { break }
+        if row == 0 && edge == 0 { continue }
+        let at = (BEFORE + edge * 4) * step + (x0 * 8 >> half)
+        let col = x0
+        while col < std.num.min<u64>(x0 + 8, p.cols) {
+            let few = plane > 0 && col + 1 == p.cols
+            let m = t.cells[t.cell(row & ~(by - 1), col)]
+            let high = std.num.max<u64>((1u64 << HIGH_OF[m.size.to_u64()]) + 1 >> 1, by)
+            // Of an odd last cell, the colours have no edges between their transforms on odd lines.
+            if p.edge(m, plane, edge, (edge * by) & (2 * high - 1) == 0, !(few && edge & 1 == 1), plane > 0 && row + 1 == p.rows) is .Some(e) { smooth_line(mut d, at + ((col - x0) * 8 >> half), step, e, p.size.bits, few) }
+            col = col + by
+        }
+    }
+}
+
+@inline
+fn eight(v: i16) -> simd<i16, 8> { std.simd.i16x8.splat(v) }
+
+/// The first 4 of 8.
+const FEW: [bool; 8] = [true, true, true, true, false, false, false, false]
+
+/// Smooths 8 lines across an edge between columns, or 4. `at` is the first sample after it.
+@overflow(wrap)
+fn smooth_column(mut d: [i16], at: u64, step: u64, e: Edge, bits: u32, few: bool) {
+    let v: [simd<i16, 8>; 16] = [eight(0); 16]
+    let n: u64 = if e.reach == 2 { 2 } else { 1 }
+    let from = at - 4 * n
+    // Turned around, 8 by 8.
+    for part in 0..n {
+        let m: [i16; 64] = [0; 64]
+        for y in 0..8u64 { std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(d, from + part * 8 + y * step), mut m, y * 8) }
+        for x in 0..8u64 { v[8 - 4 * n + part * 8 + x] = std.simd.i16x8.from_array([m[x], m[8 + x], m[16 + x], m[24 + x], m[32 + x], m[40 + x], m[48 + x], m[56 + x]]) }
+    }
+    if smooth(mut v, e, bits, few) == 0 { return }
+    for part in 0..n {
+        let m: [i16; 64] = [0; 64]
+        for x in 0..8u64 { std.simd.i16x8.store_slice(v[8 - 4 * n + part * 8 + x], mut m, x * 8) }
+        for y in 0..8u64 { std.simd.i16x8.store_slice(std.simd.i16x8.from_array([m[y], m[8 + y], m[16 + y], m[24 + y], m[32 + y], m[40 + y], m[48 + y], m[56 + y]]), mut d, from + part * 8 + y * step) }
+    }
+}
+
+/// The same across an edge between lines.
+@overflow(wrap)
+fn smooth_line(mut d: [i16], at: u64, step: u64, e: Edge, bits: u32, few: bool) {
+    let v: [simd<i16, 8>; 16] = [eight(0); 16]
+    let far: u64 = if e.reach == 2 { 8 } else { 4 }
+    for k in 8 - far..8 + far { v[k] = std.simd.i16x8.load_slice(d, at + k * step - 8 * step) }
+    let changed = smooth(mut v, e, bits, few)
+    for k in 8 - changed..8 + changed { std.simd.i16x8.store_slice(v[k], mut d, at + k * step - 8 * step) }
+}
+
+@inline
+@overflow(wrap)
+fn apart(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.max(a, b) - std.simd.i16x8.min(a, b) }
+
+/// Changes up to 8 samples on each side of an edge, and says how many (8.8.5). `v[8]` is the first after it.
+@inline
+@overflow(wrap)
+fn smooth(mut v: [simd<i16, 8>; 16], e: Edge, bits: u32, few: bool) -> u64 {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11])
+    let (limit, zero, one) = (eight(e.limit), eight(0), eight(1))
+    let steep = std.simd.i16x8.max(apart(p1, p0), apart(q1, q0))
+    let most = std.simd.i16x8.max(std.simd.i16x8.max(apart(p3, p2), apart(p2, p1)), std.simd.i16x8.max(std.simd.i16x8.max(apart(q2, q1), apart(q3, q2)), steep))
+    let on = (most <= limit) & (apart(p0, q0) * eight(2) + (apart(p1, q1) >> one) <= eight(e.border))
+    if few { on = on & std.simd.boolx8.from_array(FEW) }
+    if !std.simd.boolx8.any(on) { return 0 }
+    let flat = std.simd.boolx8.splat(false)
+    let flat_far = flat
+    let little = eight(1i16 << (bits - 8).to_i16())
+    if e.reach > 0 {
+        let far = std.simd.i16x8.max(std.simd.i16x8.max(apart(p2, p0), apart(q2, q0)), std.simd.i16x8.max(apart(p3, p0), apart(q3, q0)))
+        flat = on & (std.simd.i16x8.max(far, steep) <= little)
+        if e.reach == 2 && std.simd.boolx8.any(flat) {
+            let far = zero
+            for k in 0..4u64 { far = std.simd.i16x8.max(far, std.simd.i16x8.max(apart(v[k], p0), apart(v[12 + k], q0))) }
+            flat_far = flat & (far <= little)
+        }
+    }
+    let old = v
+    if !std.simd.boolx8.all(flat | !on) {
+        // Changes one or two samples on each side.
+        let (low, high) = (eight(0 - (1i16 << (bits - 1).to_i16())), eight((1i16 << (bits - 1).to_i16()) - 1))
+        let middle = eight(1i16 << (bits - 1).to_i16())
+        let (a1, a0, b0, b1) = (p1 - middle, p0 - middle, q0 - middle, q1 - middle)
+        let sharp = steep > eight(e.sharp)
+        let by = within(std.simd.i16x8.select(sharp, within(a1 - b1, low, high), zero) + eight(3) * (b0 - a0), low, high)
+        let first = within(by + eight(4), low, high) >> eight(3)
+        let second = within(by + eight(3), low, high) >> eight(3)
+        let less = (first + one) >> one
+        let near = on & !flat
+        v[8] = std.simd.i16x8.select(near, within(b0 - first, low, high) + middle, q0)
+        v[7] = std.simd.i16x8.select(near, within(a0 + second, low, high) + middle, p0)
+        v[9] = std.simd.i16x8.select(near & !sharp, within(b1 - less, low, high) + middle, q1)
+        v[6] = std.simd.i16x8.select(near & !sharp, within(a1 + less, low, high) + middle, p1)
+    }
+    if !std.simd.boolx8.any(flat) { return 2 }
+    spread(mut v, old, 3, flat)
+    if !std.simd.boolx8.any(flat_far) { return 3 }
+    spread(mut v, old, 7, flat_far)
+    7
+}
+
+@inline
+fn within(v: simd<i16, 8>, low: simd<i16, 8>, high: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.min(std.simd.i16x8.max(v, low), high) }
+
+/// Makes `n` samples on each side the mean of those up to `n` away, themselves twice, where `on` says so (8.8.5.3).
+@inline
+@overflow(wrap)
+fn spread(mut v: [simd<i16, 8>; 16], old: [simd<i16, 8>; 16], n: u64, on: simd<bool, 8>) {
+    // Sums of 16 numbers of 12 bits need all 16 bits: the sign that comes in from the left goes away again.
+    let (shift, keep) = if n == 3 { (eight(3), eight(0x1FFF)) } else { (eight(4), eight(0xFFF)) }
+    let sum = eight(n.to_i16() + 1)
+    let (first, last) = (7 - n, 8 + n)
+    // Around the sample `first + 1`, beyond the last one the last one counts.
+    for k in 0..2 * n + 1 { sum = sum + old[std.num.max<u64>(first + 1 + k, first + n) - n] }
+    for i in first + 1..last {
+        v[i] = std.simd.i16x8.select(on, ((sum + old[i]) >> shift) & keep, v[i])
+        sum = sum + old[std.num.min<u64>(i + 1 + n, last)] - old[std.num.max<u64>(i, first + n) - n]
+    }
+}

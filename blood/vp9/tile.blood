@@ -1,0 +1,690 @@
+/// Reads the blocks of a column of tiles, and makes their samples (6.4).
+///
+/// Ported from `crates/vp9/src/{tile,tile/recon}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// Sizes of blocks, from 4x4 to 64x64: three for each square, narrow, low and square. As powers of two after 4.
+const WIDE: [u32; 13] = [0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+const HIGH_OF: [u32; 13] = [0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3, 4]
+/// Block of 8x8 samples.
+const EIGHT: u64 = 3
+
+/// Another picture that blocks are from (8.5.2.3): how much larger it is, in parts of 16384, and so its samples lie `step`
+/// sixteenths apart.
+@derive(Copy)
+struct From { at: u64, scale: (i64, i64), step: (u64, u64) }
+
+/// What all tiles of a picture need.
+struct Job {
+    head: Head
+    odds: [u8; 2048]
+    segments: Segments
+    size: Size
+    cols: u64
+    rows: u64
+    /// What a step counts, for each segment: the first number and the others, of the brightness and of the colours.
+    steps: [[[i32; 2]; 2]; 8]
+    refs: [Option<From>; 4]
+    counts: bool
+    /// Where the columns and rows of tiles start.
+    columns: Vec<u64>
+    lines: Vec<u64>
+    /// The bytes of each tile, row by row.
+    parts: Vec<container.Span>
+}
+
+/// Where the next number of a block goes, and where the two are that tell how large it could be.
+@derive(Copy)
+struct Next { at: u16, one: u16, two: u16, band: u16 }
+
+/// The order of the numbers of all blocks: three for each size.
+fn orders() -> Vec<Vec<Next>> {
+    let out: Vec<Vec<Next>> = []
+    out.push(order_of(SCAN_4, 4, 0))
+    out.push(order_of(SCAN_4_LINES, 4, 1))
+    out.push(order_of(SCAN_4_COLUMNS, 4, 2))
+    out.push(order_of(SCAN_8, 8, 0))
+    out.push(order_of(SCAN_8_LINES, 8, 1))
+    out.push(order_of(SCAN_8_COLUMNS, 8, 2))
+    out.push(order_of(SCAN_16, 16, 0))
+    out.push(order_of(SCAN_16_LINES, 16, 1))
+    out.push(order_of(SCAN_16_COLUMNS, 16, 2))
+    out.push(order_of(SCAN_32, 32, 0))
+    out
+}
+
+/// Numbers are kept column by column, so that 8 lines can be read at once.
+fn order_of(scan: [u16], n: u64, kind: u64) -> Vec<Next> {
+    let out: Vec<Next> = []
+    for i in 0..scan.len() {
+        let (y, x) = (scan[i].to_u64() / n, scan[i].to_u64() % n)
+        let (above, left) = (if y > 0 { x * n + y - 1 } else { 0 }, if x > 0 { (x - 1) * n + y } else { 0 })
+        let (one, two) = if y == 0 { (left, left) } else if x == 0 { (above, above) } else if kind == 1 { (left, left) } else if kind == 2 { (above, above) } else { (above, left) }
+        let band: u64 = if i == 0 { 0 } else if i < 3 { 1 } else if i < 6 { 2 } else if i < 10 { 3 } else if i < (if n == 4 { 13u64 } else { 21 }) { 4 } else { 5 }
+        out.push(Next { at: (x * n + y).to_u16(), one: one.to_u16(), two: two.to_u16(), band: band.to_u16() })
+    }
+    out
+}
+
+/// A column of tiles: what is known of its blocks, their samples, and what reading them needs.
+struct Tile {
+    /// Its first and last column of 8x8 samples. Those are the lines of `cells` and `segments`.
+    from: u64 = 0
+    to: u64 = 0
+    cells: Vec<Cell> = []
+    segments: Vec<u8> = []
+    /// Lines of `wide` samples, half as many for the colours.
+    wide: u64 = 0
+    planes: Vec<Vec<i16>> = []
+    counts: Vec<u32>
+    error: Option<Error> = .None
+    /// Which 4x4 samples above and to the left had numbers, for each plane.
+    had_above: [Vec<u8>; 3]
+    had_left: [[u8; 32]; 3] = [[0; 32]; 3]
+    /// How narrow blocks above are, and how low those to the left.
+    cut_above: Vec<u8> = []
+    cut_left: [u8; 8] = [0; 8]
+    /// Whether their segment was the one of the picture before.
+    guessed_above: Vec<u8> = []
+    guessed_left: [u8; 8] = [0; 8]
+    agreement: [u8; 4] = [0; 4]
+    /// The most likely moves of the block that is being read.
+    nearest: [Move; 2] = [Move {}; 2]
+    near: [Move; 2] = [Move {}; 2]
+    best: [Move; 2] = [Move {}; 2]
+    numbers: Vec<i32>
+    large: [u8; 1024] = [0; 1024]
+    orders: Vec<Vec<Next>>
+    room: Room
+}
+
+fn Tile.new() -> Tile { Tile { counts: std.Vec.filled(N_ALL, 0u32), had_above: [[], [], []], numbers: std.Vec.filled(1040, 0i32), orders: orders(), room: Room.new() } }
+
+/// Gets ready for a picture. Samples stay: none is read before it is written.
+fn Tile.start(mut t: Tile, j: Job, from: u64, to: u64) {
+    t.from = from
+    t.to = to
+    let wide = (to - from + 7) / 8 * 8
+    reset(mut t.cells, (to - from) * j.rows, Cell {})
+    reset(mut t.segments, (to - from) * j.rows, 0u8)
+    t.wide = wide * 8
+    while t.planes.len() < 3 { t.planes.push([]) }
+    for p in 0..3u64 {
+        let size = (t.wide >> half_of(p)) * (j.size.rows() * 64 >> half_of(p)) + 16
+        if t.planes[p].len() != size { t.planes[p] = std.Vec.filled(size, 0i16) }
+        reset(mut t.had_above[p], wide * 2 + 16, 0u8)
+    }
+    reset(mut t.cut_above, wide + 8, 0u8)
+    reset(mut t.guessed_above, wide + 8, 0u8)
+    reset(mut t.counts, N_ALL, 0u32)
+    t.error = .None
+}
+
+fn reset<T: std.Copy + std.Clone>(mut v: Vec<T>, n: u64, x: T) { if v.len() == n { std.slice.fill(mut v[..], x) } else { v = std.Vec.filled(n, x.clone()) } }
+
+@inline
+fn Tile.cell(t: Tile, r: u64, c: u64) -> u64 { r * (t.to - t.from) + c - t.from }
+
+fn Tile.count(mut t: Tile, j: Job, at: u64) { if j.counts { t.counts[at] += 1 } }
+
+/// Decodes all tiles of the column, which is the one numbered `column`.
+fn Tile.decode(mut t: Tile, j: Job, data: [u8], mut near: Near, column: u64) {
+    t.start(j, j.columns[column], j.columns[column + 1])
+    if t.from == t.to { return }
+    for row in 0..j.lines.len() - 1 {
+        let s = j.parts[row * (j.columns.len() - 1) + column]
+        let b = Bools.new(data[s.from..s.to])
+        let r = j.lines[row]
+        while r < j.lines[row + 1] {
+            t.had_left = [[0; 32]; 3]
+            t.cut_left = [0; 8]
+            t.guessed_left = [0; 8]
+            let c = t.from
+            while c < t.to {
+                t.read_square(mut b, j, mut near, r, c, 3)
+                c += 8
+            }
+            r += 8
+        }
+    }
+}
+
+/// Reads a square of `1 << log` cells, and how it is cut (6.4.3).
+fn Tile.read_square(mut t: Tile, mut b: Bools, j: Job, mut near: Near, r: u64, c: u64, log: u64) {
+    if r >= j.rows || c >= j.cols { return }
+    let (n, x) = (1u64 << log, c - t.from)
+    let half = n / 2
+    let (below, right) = (r + half < j.rows, c + half < j.cols)
+    let (above, left) = (0u8, 0u8)
+    for i in 0..n {
+        above |= t.cut_above[x + i]
+        left |= t.cut_left[(r + i) & 7]
+    }
+    let state = log * 4 + (left.to_u64() >> (3 - log) & 1) * 2 + (above.to_u64() >> (3 - log) & 1)
+    let odds: [u8; 3] = if j.head.alone { [KEY_CUT[state * 3], KEY_CUT[state * 3 + 1], KEY_CUT[state * 3 + 2]] } else { [j.odds[CUT + state * 3], j.odds[CUT + state * 3 + 1], j.odds[CUT + state * 3 + 2]] }
+    let cut: u64 = if below && right { b.of(TREE_CUT, odds, 0) } else if right { if b.bit(odds[1]) { 3 } else { 1 } } else if below { if b.bit(odds[2]) { 3 } else { 2 } } else { 3 }
+    t.count(j, N_CUT + state * 4 + cut)
+    // One block, two of half the height, two of half the width, or four squares.
+    let size = log * 3 + 3 - cut
+    if log == 0 || cut == 0 { t.read_block(mut b, j, mut near, r, c, size) } else if cut == 1 {
+        t.read_block(mut b, j, mut near, r, c, size)
+        if below { t.read_block(mut b, j, mut near, r + half, c, size) }
+    } else if cut == 2 {
+        t.read_block(mut b, j, mut near, r, c, size)
+        if right { t.read_block(mut b, j, mut near, r, c + half, size) }
+    } else {
+        for i in 0..4u64 { t.read_square(mut b, j, mut near, r + (i >> 1) * half, c + (i & 1) * half, log - 1) }
+        return
+    }
+    for i in 0..n {
+        t.cut_above[x + i] = (15u32 >> WIDE[size]).to_u8()
+        t.cut_left[(r + i) & 7] = (15u32 >> HIGH_OF[size]).to_u8()
+    }
+}
+
+/// The block that is being read.
+struct Block {
+    r: u64
+    c: u64
+    size: u64
+    /// Its size in cells.
+    wide: u64
+    high: u64
+    /// Whether there are blocks above and to the left, and what is known of them.
+    up: bool
+    left: bool
+    above: Cell = Cell {}
+    before: Cell = Cell {}
+    cell: Cell = Cell {}
+    colour_way: u8 = 0
+}
+
+fn Tile.read_block(mut t: Tile, mut b: Bools, j: Job, mut near: Near, r: u64, c: u64, size: u64) {
+    let k = Block { r, c, size, wide: (1u64 << WIDE[size]) + 1 >> 1, high: (1u64 << HIGH_OF[size]) + 1 >> 1, up: r > 0, left: c > t.from }
+    if k.up { k.above = t.cells[t.cell(r - 1, c)] }
+    if k.left { k.before = t.cells[t.cell(r, c - 1)] }
+    k.cell.size = size.to_u8()
+    if j.head.alone {
+        if j.segments.on && j.segments.given { k.cell.segment = b.of(TREE_SEGMENT, j.segments.odds, 0).to_u8() }
+        t.read_skipped(mut b, j, mut k)
+        t.read_shape(mut b, j, mut k, true)
+        t.read_ways(mut b, j, mut k)
+    } else {
+        t.read_segment(mut b, j, near, mut k)
+        t.read_skipped(mut b, j, mut k)
+        let other = t.read_other(mut b, j, k)
+        t.read_shape(mut b, j, mut k, !k.cell.skipped || !other)
+        if other { t.read_moves(mut b, j, near, mut k) } else { t.read_ways(mut b, j, mut k) }
+    }
+    let any = t.read_samples(mut b, j, mut near, k)
+    if k.cell.refs[0] > 0 && size >= EIGHT && !any { k.cell.skipped = true }
+    let wide = std.num.min<u64>(k.wide, t.to - c)
+    for y in r..std.num.min<u64>(r + k.high, j.rows) {
+        let at = t.cell(y, c)
+        for x in at..at + wide {
+            t.cells[x] = k.cell
+            t.segments[x] = k.cell.segment
+        }
+    }
+}
+
+// ---------------------------------------------------------------- how a block is made (6.4.5 to 6.4.20)
+
+fn Tile.read_segment(mut t: Tile, mut b: Bools, j: Job, near: Near, mut k: Block) {
+    if !j.segments.on { return }
+    // The lowest segment that the picture before had here.
+    let old: u8 = 7
+    for y in k.r..std.num.min<u64>(k.r + k.high, j.rows) { for x in k.c..std.num.min<u64>(k.c + k.wide, j.cols) { old = std.num.min<u8>(old, near.segments[y * j.cols + x]) } }
+    if !j.segments.given {
+        k.cell.segment = old
+        return
+    }
+    if !j.segments.guessed {
+        k.cell.segment = b.of(TREE_SEGMENT, j.segments.odds, 0).to_u8()
+        return
+    }
+    let x = k.c - t.from
+    let same = b.bit(j.segments.guess_odds[(t.guessed_left[k.r & 7] + t.guessed_above[x]).to_u64()])
+    k.cell.segment = if same { old } else { b.of(TREE_SEGMENT, j.segments.odds, 0).to_u8() }
+    for i in 0..k.wide { t.guessed_above[x + i] = if same { 1 } else { 0 } }
+    for i in 0..k.high { t.guessed_left[(k.r + i) & 7] = if same { 1 } else { 0 } }
+}
+
+@inline
+fn one(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+/// Reads a bit whose odds and counts are `state` after those given.
+fn Tile.read_bit(mut t: Tile, mut b: Bools, j: Job, odds: u64, counts: u64, state: u64) -> bool {
+    let v = b.bit(j.odds[odds + state])
+    t.count(j, counts + state * 2 + one(v))
+    v
+}
+
+/// The same for a value of a tree, one of `n`.
+fn Tile.read_value(mut t: Tile, mut b: Bools, j: Job, tree: [i8], odds: u64, counts: u64, n: u64, state: u64) -> u64 {
+    let v = b.of(tree, j.odds, odds + state * (n - 1))
+    t.count(j, counts + state * n + v)
+    v
+}
+
+fn Tile.read_skipped(mut t: Tile, mut b: Bools, j: Job, mut k: Block) { k.cell.skipped = j.segments.owns(k.cell.segment, OWN_SKIP) || t.read_bit(mut b, j, SKIPPED, N_SKIPPED, one(k.above.skipped) + one(k.before.skipped)) }
+
+/// The size of the transforms.
+fn Tile.read_shape(mut t: Tile, mut b: Bools, j: Job, mut k: Block, free: bool) {
+    let most = std.num.min<u64>(k.size / 3, 3)
+    if !free || j.head.shape != BLOCKS_CHOOSE || k.size < EIGHT {
+        k.cell.shape = std.num.min<u64>(most, j.head.shape).to_u8()
+        return
+    }
+    let above = if k.up && !k.above.skipped { k.above.shape.to_u64() } else { most }
+    let left = if k.left && !k.before.skipped { k.before.shape.to_u64() } else { most }
+    if !k.left { left = above }
+    if !k.up { above = left }
+    let state = one(above + left > most)
+    let (odds, counts) = (SHAPE + (most - 1) * 6 + state * 3, N_SHAPE + (most - 1) * 8 + state * 4)
+    let v = if most == 1 { b.of(TREE_2, j.odds, odds) } else if most == 2 { b.of(TREE_3, j.odds, odds) } else { b.of(TREE_4, j.odds, odds) }
+    t.count(j, counts + v)
+    k.cell.shape = v.to_u8()
+}
+
+/// Whether a block is from other pictures.
+fn Tile.read_other(mut t: Tile, mut b: Bools, j: Job, k: Block) -> bool {
+    if j.segments.owns(k.cell.segment, OWN_REF) { return j.segments.value[k.cell.segment.to_u64()][OWN_REF] != 0 }
+    let (above, left) = (k.above.refs[0] <= 0, k.before.refs[0] <= 0)
+    let state = if k.up && k.left { if above && left { 3 } else { one(above || left) } } else if k.up { 2 * one(above) } else if k.left { 2 * one(left) } else { 0 }
+    t.read_bit(mut b, j, OTHER, N_OTHER, state)
+}
+
+/// How a block is predicted from the same picture. Small ones have a way for each quarter, or half.
+fn Tile.read_ways(mut t: Tile, mut b: Bools, j: Job, mut k: Block) {
+    let (across, down) = (1u64 << WIDE[k.size], 1u64 << HIGH_OF[k.size])
+    for i in 0..4u64 {
+        let (x, y) = (i & 1, i >> 1)
+        if (x == 1 && across > 1) || (y == 1 && down > 1) { continue }
+        let way: u64 = 0
+        if j.head.alone {
+            let above = if y == 1 { k.cell.ways[x] } else { k.above.ways[2 + x] }
+            let left = if x == 1 { k.cell.ways[y * 2] } else { k.before.ways[1 + y * 2] }
+            way = b.of(TREE_WAY, KEY_WAY, (above.to_u64() * 10 + left.to_u64()) * 9)
+        } else { way = t.read_value(mut b, j, TREE_WAY, WAY, N_WAY, 10, if k.size < EIGHT { 0 } else { std.num.min<u64>(k.size / 3, 3) }) }
+        k.cell.way = way.to_u8()
+        for m in i..4 { if (across > 1 || m & 1 == x) && (down > 1 || m >> 1 == y) { k.cell.ways[m] = way.to_u8() } }
+    }
+    let way = k.cell.way.to_u64()
+    k.colour_way = (if j.head.alone { b.of(TREE_WAY, KEY_COLOUR_WAY, way * 9) } else { t.read_value(mut b, j, TREE_WAY, COLOUR_WAY, N_COLOUR_WAY, 10, way) }).to_u8()
+}
+
+/// From which other pictures a block is and how it moved.
+fn Tile.read_moves(mut t: Tile, mut b: Bools, j: Job, near: Near, mut k: Block) {
+    t.read_refs(mut b, j, mut k)
+    let count: u64 = if k.cell.refs[1] > 0 { 2 } else { 1 }
+    for l in 0..count {
+        let g = t.guess(j, near, k, k.cell.refs[l], 4)
+        t.nearest[l] = j.rounded(k, g[0])
+        t.near[l] = j.rounded(k, g[1])
+        t.best[l] = t.nearest[l]
+    }
+    let state = std.num.min<u64>(t.agreement[k.cell.refs[0].to_u64()].to_u64(), 6)
+    let still = j.segments.owns(k.cell.segment, OWN_SKIP)
+    if still { k.cell.way = STILL } else if k.size >= EIGHT { k.cell.way = NEAREST + t.read_value(mut b, j, TREE_MOVED, MOVED, N_MOVED, 4, state).to_u8() }
+    if j.head.filter == BLOCKS_CHOOSE {
+        let left = if k.before.refs[0] > 0 { k.before.filter.to_u64() } else { 3 }
+        let above = if k.above.refs[0] > 0 { k.above.filter.to_u64() } else { 3 }
+        k.cell.filter = t.read_value(mut b, j, TREE_3, FILTER, N_FILTER, 3, if left == above || above == 3 { left } else if left == 3 { above } else { 3 }).to_u8()
+    } else { k.cell.filter = j.head.filter.to_u8() }
+    if k.size >= EIGHT {
+        for l in 0..count { k.cell.moves[l] = [t.read_move(mut b, j, k.cell.way, l); 4] }
+        return
+    }
+    let (across, down) = (1u64 << WIDE[k.size], 1u64 << HIGH_OF[k.size])
+    for i in 0..4u64 {
+        let (x, y) = (i & 1, i >> 1)
+        if (x == 1 && across > 1) || (y == 1 && down > 1) { continue }
+        // Looking for the moves of a quarter counts the blocks next to it again.
+        let state = std.num.min<u64>(t.agreement[k.cell.refs[0].to_u64()].to_u64(), 6)
+        k.cell.way = NEAREST + t.read_value(mut b, j, TREE_MOVED, MOVED, N_MOVED, 4, state).to_u8()
+        if k.cell.way == NEAREST || k.cell.way == NEAR { for l in 0..count { t.guess_part(j, near, k, i, l) } }
+        for l in 0..count {
+            let v = t.read_move(mut b, j, k.cell.way, l)
+            for m in i..4 { if (across > 1 || m & 1 == x) && (down > 1 || m >> 1 == y) { k.cell.moves[l][m] = v } }
+        }
+    }
+}
+
+fn Tile.read_refs(mut t: Tile, mut b: Bools, j: Job, mut k: Block) {
+    if j.segments.owns(k.cell.segment, OWN_REF) {
+        k.cell.refs = [std.num.clamp<i32>(j.segments.value[k.cell.segment.to_u64()][OWN_REF], 1, 3).to_i8(), -1]
+        return
+    }
+    let h = j.head
+    if h.both == 1 || (h.both == 2 && t.read_bit(mut b, j, BOTH, N_BOTH, both_state(k, h.fixed))) {
+        let i = one(h.later[h.fixed.to_u64()])
+        let other = t.read_bit(mut b, j, BOTH_REF, N_BOTH_REF, both_ref_state(k, h, 1 - i))
+        k.cell.refs[i] = h.fixed
+        k.cell.refs[1 - i] = h.either[one(other)]
+        return
+    }
+    k.cell.refs = [1, -1]
+    if t.read_bit(mut b, j, ONE_REF, N_ONE_REF, first_ref_state(k) * 2) { k.cell.refs[0] = if t.read_bit(mut b, j, ONE_REF, N_ONE_REF, second_ref_state(k) * 2 + 1) { 3 } else { 2 } }
+}
+
+/// Which odds count for whether a block has two pictures, by those above and to the left.
+fn both_state(k: Block, fixed: i8) -> u64 {
+    let (a, l) = (k.above.refs, k.before.refs)
+    if k.up && k.left {
+        if a[1] <= 0 && l[1] <= 0 { return one((a[0] == fixed) != (l[0] == fixed)) }
+        if a[1] <= 0 { return 2 + one(a[0] == fixed || a[0] <= 0) }
+        if l[1] <= 0 { return 2 + one(l[0] == fixed || l[0] <= 0) }
+        return 4
+    }
+    if !k.up && !k.left { return 1 }
+    let x = if k.up { a } else { l }
+    if x[1] <= 0 { one(x[0] == fixed) } else { 3 }
+}
+
+/// The same for the second of two pictures, which is at `at`.
+fn both_ref_state(k: Block, h: Head, at: u64) -> u64 {
+    let (first, second) = (h.either[0], h.either[1])
+    let (a, l) = (k.above.refs, k.before.refs)
+    // Of blocks with two pictures, only the one that can differ counts.
+    let (from_a, from_l) = (if a[1] <= 0 { a[0] } else { a[at] }, if l[1] <= 0 { l[0] } else { l[at] })
+    let (one_a, one_l) = (a[1] <= 0, l[1] <= 0)
+    if k.up && k.left {
+        if a[0] <= 0 && l[0] <= 0 { return 2 }
+        if l[0] <= 0 { return 1 + 2 * one(from_a != second) }
+        if a[0] <= 0 { return 1 + 2 * one(from_l != second) }
+        if from_a == from_l && from_a == second { return 0 }
+        if one_a && one_l {
+            if (from_a == h.fixed && from_l == first) || (from_l == h.fixed && from_a == first) { return 4 }
+            return if from_a == from_l { 3 } else { 1 }
+        }
+        if one_a || one_l {
+            let (two, single) = if one_l { (from_a, from_l) } else { (from_l, from_a) }
+            return if two == second && single != second { 1 } else if single == second && two != second { 2 } else { 4 }
+        }
+        return if from_a == from_l { 4 } else { 2 }
+    }
+    if !k.up && !k.left { return 2 }
+    let (x, from) = if k.up { (a, from_a) } else { (l, from_l) }
+    if x[0] <= 0 { 2 } else if x[1] <= 0 { 3 * one(from != second) } else { 4 * one(from != second) }
+}
+
+@inline
+fn has(x: [i8; 2], ref: i8) -> bool { x[0] == ref || x[1] == ref }
+
+/// The same for whether a block is from another picture than the last.
+fn first_ref_state(k: Block) -> u64 {
+    let (a, l) = (k.above.refs, k.before.refs)
+    if k.up && k.left && a[0] > 0 && l[0] > 0 {
+        if a[1] <= 0 && l[1] <= 0 { return 2 * one(a[0] == 1) + 2 * one(l[0] == 1) }
+        if a[1] > 0 && l[1] > 0 { return 1 + one(has(a, 1) || has(l, 1)) }
+        let (single, two) = if a[1] <= 0 { (a, l) } else { (l, a) }
+        return (if single[0] == 1 { 3 } else { 0 }) + one(has(two, 1))
+    }
+    // Only one of them counts, if any.
+    let x = if a[0] > 0 { a } else { l }
+    if x[0] <= 0 { 2 } else if x[1] <= 0 { 4 * one(x[0] == 1) } else { 1 + one(has(x, 1)) }
+}
+
+/// The same for which of the two others.
+fn second_ref_state(k: Block) -> u64 {
+    let (a, l) = (k.above.refs, k.before.refs)
+    if k.up && k.left {
+        if a[0] > 0 && l[0] > 0 {
+            if a[1] <= 0 && l[1] <= 0 {
+                if a[0] == 1 && l[0] == 1 { return 3 }
+                if a[0] == 1 { return 4 * one(l[0] == 2) }
+                if l[0] == 1 { return 4 * one(a[0] == 2) }
+                return 2 * one(a[0] == 2) + 2 * one(l[0] == 2)
+            }
+            if a[1] > 0 && l[1] > 0 { return if a == l { 3 * one(has(a, 2)) } else { 2 } }
+            let (single, two) = if a[1] <= 0 { (a, l) } else { (l, a) }
+            return if single[0] == 2 { 3 + one(has(two, 2)) } else if single[0] == 3 { one(has(two, 2)) } else { 1 + 2 * one(has(two, 2)) }
+        }
+        let x = if a[0] > 0 { a } else { l }
+        return if x[0] <= 0 { 2 } else if x[1] > 0 { 1 + 2 * one(has(x, 2)) } else if x[0] == 1 { 3 } else { 4 * one(x[0] == 2) }
+    }
+    let x = if k.up { a } else { l }
+    if x[0] <= 0 || (x[0] == 1 && x[1] <= 0) { 2 } else if x[1] <= 0 { 4 * one(x[0] == 2) } else { 3 * one(has(x, 2)) }
+}
+
+fn Tile.read_move(mut t: Tile, mut b: Bools, j: Job, way: u8, l: u64) -> Move {
+    if way == NEAREST { return t.nearest[l] }
+    if way == NEAR { return t.near[l] }
+    if way != NEW { return Move {} }
+    let fine = j.head.fine && t.best[l].is_small()
+    let joint = t.read_value(mut b, j, TREE_4, JOINT, N_JOINT, 4, 0)
+    let y = if joint >= 2 { t.read_way(mut b, j, 0, fine) } else { 0 }
+    let x = if joint & 1 == 1 { t.read_way(mut b, j, 1, fine) } else { 0 }
+    move_of(t.best[l].y.to_i32() + y, t.best[l].x.to_i32() + x)
+}
+
+/// How far a move goes from the most likely one: down for `way` 0, to the right for 1.
+fn Tile.read_way(mut t: Tile, mut b: Bools, j: Job, way: u64, fine: bool) -> i32 {
+    let back = t.read_bit(mut b, j, SIGN, N_SIGN, way)
+    let class = t.read_value(mut b, j, TREE_CLASS, CLASS, N_CLASS, 11, way)
+    let size: u64 = 0
+    // The last bit counts as 1 if it isn't there, also for the odds.
+    if class == 0 {
+        let whole = one(t.read_bit(mut b, j, NEAR_BIT, N_NEAR_BIT, way))
+        let part = t.read_value(mut b, j, TREE_4, NEAR_PART, N_NEAR_PART, 4, way * 2 + whole)
+        let last = if fine { one(b.bit(j.odds[NEAR_FINE + way])) } else { 1 }
+        t.count(j, N_NEAR_FINE + way * 2 + last)
+        size = (whole << 3 | part << 1 | last) + 1
+    } else {
+        for i in 0..class { size |= one(t.read_bit(mut b, j, BITS, N_BITS, way * 10 + i)) << i.to_u32() }
+        let part = t.read_value(mut b, j, TREE_4, PART, N_PART, 4, way)
+        let last = if fine { one(b.bit(j.odds[FINE + way])) } else { 1 }
+        t.count(j, N_FINE + way * 2 + last)
+        size = (2u64 << (class.to_u32() + 2)) + (size << 3 | part << 1 | last) + 1
+    }
+    if back { -size.to_i32() } else { size.to_i32() }
+}
+
+// ---------------------------------------------------------------- samples (6.4.21 to 6.4.26, 8.5 and 8.6)
+
+/// The transform for each way of prediction.
+@inline
+fn kind_of(way: u8) -> Kind { Kind { across: way == 2 || way == 4 || way == 6 || way == 7 || way == 9, down: way == 1 || way == 4 || way == 5 || way == 8 || way == 9 } }
+
+/// Makes the samples of a block, and says whether it had numbers.
+fn Tile.read_samples(mut t: Tile, mut b: Bools, j: Job, mut near: Near, k: Block) -> bool {
+    let any = false
+    let other = k.cell.refs[0] > 0
+    let small = k.size < EIGHT
+    let size = std.num.max<u64>(k.size, EIGHT)
+    for plane in 0..3u64 {
+        let half = half_of(plane)
+        let (wide, high) = ((1u64 << WIDE[size]) >> half, (1u64 << HIGH_OF[size]) >> half)
+        let shape = if plane == 0 { k.cell.shape.to_u64() } else if small { 0 } else { std.num.min<u64>(k.cell.shape.to_u64(), k.size / 3 - 1) }
+        let step = 1u64 << shape
+        // In the plane, but from the start of the tile.
+        let (x, y) = ((k.c - t.from) * 8 >> half, k.r * 8 >> half)
+        if other {
+            if small { for i in 0..wide * high { t.predict(j, mut near, k, plane, (x + i % wide * 4, y + i / wide * 4), (4, 4), i) } } else { t.predict(j, mut near, k, plane, (x, y), (wide * 4, high * 4), 0) }
+        }
+        let (most_x, most_y) = ((j.cols - t.from) * 8 >> half, j.rows * 8 >> half)
+        let line = t.wide >> half
+        let i: u64 = 0
+        let by: u64 = 0
+        while by < high {
+            let bx: u64 = 0
+            while bx < wide {
+                let (sx, sy) = (x + bx * 4, y + by * 4)
+                let full = false
+                if sx < most_x && sy < most_y {
+                    let way = if plane > 0 { k.colour_way } else if small { k.cell.ways[i] } else { k.cell.way }
+                    if !other {
+                        predict_inside(way.to_u64(), mut t.planes[plane], Spot { at: sy * line + sx, step: line, n: step * 4, left: k.left || bx > 0, top: k.up || by > 0, more: bx + step < wide && shape == 0, wide: most_x - sx, high: most_y - sy, bits: j.size.bits })
+                    }
+                    if !k.cell.skipped {
+                        let kind = if plane > 0 || shape == 3 || other || j.head.exact { Kind {} } else { kind_of(way) }
+                        let n = t.read_numbers(mut b, j, k, plane, shape, kind, (sx, sy))
+                        if n.count > 0 {
+                            full = true
+                            any = true
+                            if j.head.exact { add_exact(t.numbers, mut t.planes[plane], sy * line + sx, line, j.size.bits) } else { add_block(t.numbers, n, mut t.planes[plane], sy * line + sx, line, j.size.bits) }
+                            let at = shape * 3 + (if kind.down && !kind.across { 1 } else if kind.across && !kind.down { 2 } else { 0 })
+                            for s in 0..n.count { t.numbers[t.orders[at][s].at.to_u64()] = 0 }
+                        }
+                    }
+                }
+                let had: u8 = if full { 1 } else { 0 }
+                for m in 0..step {
+                    t.had_above[plane][sx / 4 + m] = had
+                    t.had_left[plane][(sy / 4 & 15) + m] = had
+                }
+                i += 1
+                bx += step
+            }
+            by += step
+        }
+    }
+    any
+}
+
+/// The odds of the bits of the largest numbers.
+const LAST_ODDS: [u8; 14] = [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+/// Reads a number above 1, whose odds come from the last of the three (6.4.24), and how large it counts for the next ones.
+@overflow(wrap)
+fn At.number(mut a: At, data: [u8], odds: u8, bits: u32) -> (i64, u8) {
+    // Every other row of odds is the mean of two.
+    let p = (odds.to_u64() + (if odds == 0 { 1 } else { 0 })) - 1
+    let (at, more) = (p / 2 * 8, p % 2 * 8)
+    let o: [u8; 8] = [0; 8]
+    for i in 0..8u64 { o[i] = ((LARGE[at + i].to_u32() + LARGE[at + more + i].to_u32()) >> 1).to_u8() }
+    if !a.bit(data, o[0]) {
+        if !a.bit(data, o[1]) { return (2, 2) }
+        return (if a.bit(data, o[2]) { 4 } else { 3 }, 3)
+    }
+    if !a.bit(data, o[3]) {
+        if !a.bit(data, o[4]) { return (5 + a.more(data, [159], 1), 4) }
+        return (7 + a.more(data, [165, 145], 2), 4)
+    }
+    if !a.bit(data, o[5]) {
+        if !a.bit(data, o[6]) { return (11 + a.more(data, [173, 148, 140], 3), 5) }
+        return (19 + a.more(data, [176, 155, 140, 135], 4), 5)
+    }
+    if !a.bit(data, o[7]) { return (35 + a.more(data, [180, 157, 141, 134, 130], 5), 5) }
+    let high: i64 = 0
+    for _ in 8..bits { high = high << 1 | (if a.bit(data, 255) { 1 } else { 0 }) }
+    (67 + (high << 14) + a.more(data, LAST_ODDS, 14), 5)
+}
+
+/// `n` bits with odds of their own.
+@overflow(wrap)
+fn At.more(mut a: At, data: [u8], odds: [u8], n: u64) -> i64 {
+    let v: i64 = 0
+    for i in 0..n { v = v << 1 | (if a.bit(data, odds[i]) { 1 } else { 0 }) }
+    v
+}
+
+/// Reads the numbers of a block (6.4.24), already times what a step counts.
+@overflow(wrap)
+fn Tile.read_numbers(mut t: Tile, mut b: Bools, j: Job, k: Block, plane: u64, shape: u64, kind: Kind, at: (u64, u64)) -> Numbers {
+    let half = half_of(plane)
+    let n = 1u64 << shape
+    let (x, y) = (at.0 / 4, at.1 / 4)
+    // Whether the blocks above and to the left had some, as far as the picture goes.
+    let (above, left) = (0u8, 0u8)
+    for i in x..std.num.min<u64>(x + n, 2 * (j.cols - t.from) >> half) { above |= t.had_above[plane][i] }
+    for i in 0..std.num.min<u64>(n, (2 * j.rows >> half) - y) { left |= t.had_left[plane][(y & 15) + i] }
+    let group = (shape * 4 + half.to_u64() * 2 + one(k.cell.refs[0] > 0)) * 36
+    let steps = j.steps[k.cell.segment.to_u64()][half.to_u64()]
+    let shift: i64 = if shape == 3 { 1 } else { 0 }
+    let order: [Next] = t.orders[shape * 3 + (if kind.down && !kind.across { 1 } else if kind.across && !kind.down { 2 } else { 0 })]
+    let (last, all) = (4 * n - 1, 16u64 << (2 * shape.to_u32()))
+    let data = b.data
+    let a = b.at
+    let (c, lines) = (0u64, 0u64)
+    let state = (above + left).to_u64()
+    let ends = true
+    while c < all {
+        let next = order[c]
+        let pos = next.at.to_u64()
+        if c > 0 { state = ((1 + t.large[next.one.to_u64() & 1023] + t.large[next.two.to_u64() & 1023]) >> 1).to_u64() }
+        let i = group + next.band.to_u64() * 6 + state
+        let (o, w) = (i * 3, i * 5)
+        if ends {
+            let more = a.bit(data, j.odds[o])
+            if j.counts { t.counts[w + 3 + one(more)] += 1 }
+            if !more { break }
+        }
+        c = c + 1
+        if !a.bit(data, j.odds[o + 1]) {
+            t.large[pos & 1023] = 0
+            if j.counts { t.counts[w] += 1 }
+            ends = false
+            continue
+        }
+        ends = true
+        let v: (i64, u8) = (1, 1)
+        if a.bit(data, j.odds[o + 2]) {
+            if j.counts { t.counts[w + 2] += 1 }
+            v = a.number(data, j.odds[o + 2], j.size.bits)
+        } else if j.counts { t.counts[w + 1] += 1 }
+        t.large[pos & 1023] = v.1
+        // The low 32 bits.
+        let size = (v.0 * steps[if pos == 0 { 0 } else { 1 }].to_i64()) >> shift
+        let size = (((size + 2147483648) & 0xFFFFFFFF) - 2147483648).to_i32()
+        t.numbers[pos] = if a.bit(data, 128) { 0 - size } else { size }
+        lines = std.num.max<u64>(lines, pos & last)
+    }
+    b.at = a
+    Numbers { size: shape, kind, count: c, lines: lines + 1 }
+}
+
+/// Predicts a part of a block from one or two other pictures (8.5.2). `at` is from the start of the tile, `i` the quarter.
+fn Tile.predict(mut t: Tile, j: Job, mut near: Near, k: Block, plane: u64, at: (u64, u64), size: (u64, u64), i: u64) {
+    let half = half_of(plane)
+    for l in 0..(if k.cell.refs[1] > 0 { 2u64 } else { 1u64 }) {
+        let m = k.cell.moves[l]
+        let (y, x) = (m[i].y.to_i32(), m[i].x.to_i32())
+        if plane > 0 && k.size < EIGHT {
+            // The mean of the four quarters.
+            y = mean_of_4(m[0].y.to_i32() + m[1].y.to_i32() + m[2].y.to_i32() + m[3].y.to_i32())
+            x = mean_of_4(m[0].x.to_i32() + m[1].x.to_i32() + m[2].x.to_i32() + m[3].x.to_i32())
+        }
+        // In sixteenths, and not too far out of the picture.
+        let (r, c, high, wide) = (k.r.to_i32(), k.c.to_i32(), k.high.to_i32(), k.wide.to_i32())
+        let (more_y, more_x) = ((4 + (high * 8 >> half.to_i32())) * 16, (4 + (wide * 8 >> half.to_i32())) * 16)
+        let (top, left) = ((-(r * 128) >> half.to_i32()) - more_y, (-(c * 128) >> half.to_i32()) - more_x)
+        let bottom = ((j.rows.to_i32() - high - r) * 128 >> half.to_i32()) + more_y - 16
+        let right = ((j.cols.to_i32() - wide - c) * 128 >> half.to_i32()) + more_x - 16
+        y = std.num.clamp<i32>(2 * y >> half.to_i32(), top, std.num.max<i32>(bottom, top))
+        x = std.num.clamp<i32>(2 * x >> half.to_i32(), left, std.num.max<i32>(right, left))
+        let .Some(f) = j.refs[k.cell.refs[l].to_u64()] else {
+            if t.error is .None { t.error = .Some(Error.Missing { what: "block uses unusable reference ${k.cell.refs[l]}" }) }
+            continue
+        }
+        let (px, py) = (at.0 + (t.from * 8 >> half), at.1)
+        let line = t.wide >> half
+        let target = Target { at: at.1 * line + at.0, step: line, wide: size.0, high: size.1, bits: j.size.bits, mean: l == 1 }
+        if f.scale == (16384, 16384) {
+            x += px.to_i32() * 16
+            y += py.to_i32() * 16
+        } else {
+            x = scaled(px.to_i64(), half, f.scale.0, x)
+            y = scaled(py.to_i64(), half, f.scale.1, y)
+        }
+        let (fx, fy) = ((x & 15).to_u64(), (y & 15).to_u64())
+        let filter = k.cell.filter.to_u64()
+        if f.step == (16, 16) {
+            near.window(f.at, plane, (x >> 4) - 3, (y >> 4) - 3, size.0 + 7, size.1 + 7, mut t.room.win, WIN)
+            t.room.between(filter, fx, fy, target, mut t.planes[plane])
+        } else {
+            let (wide, high) = ((((size.0 - 1) * f.step.0 + 15) >> 4) + 8, (((size.1 - 1) * f.step.1 + 15) >> 4) + 8)
+            near.window(f.at, plane, (x >> 4) - 3, (y >> 4) - 3, wide, high, mut t.room.win, WIN)
+            t.room.stretched(filter, fx, fy, f.step, target, mut t.planes[plane])
+        }
+    }
+}
+
+fn mean_of_4(v: i32) -> i32 { (if v < 0 { v - 2 } else { v + 2 }) / 4 }
+
+/// The same place in a picture of another size (8.5.2.3).
+fn scaled(at: i64, half: u32, scale: i64, by: i32) -> i32 {
+    let part = (16 * (at << half.to_i64()) * scale >> 14) & 15
+    (((at * scale >> 14) << 4) + (by.to_i64() * scale >> 14) + part).to_i32()
+}

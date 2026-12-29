@@ -2,5 +2,5 @@
 Package {
     name: "compare"
     caps: [.Fs, .Stdio, .Env, .Scheduler]
-    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }, Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }, Dep { name: "ac3", source: .Path { path: "../ac3" }, caps: [] }, Dep { name: "opus", source: .Path { path: "../opus" }, caps: [] }, Dep { name: "h264", source: .Path { path: "../h264" }, caps: [] }, Dep { name: "hevc", source: .Path { path: "../hevc" }, caps: [] }]
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }, Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }, Dep { name: "ac3", source: .Path { path: "../ac3" }, caps: [] }, Dep { name: "opus", source: .Path { path: "../opus" }, caps: [] }, Dep { name: "h264", source: .Path { path: "../h264" }, caps: [] }, Dep { name: "hevc", source: .Path { path: "../hevc" }, caps: [] }, Dep { name: "vp9", source: .Path { path: "../vp9" }, caps: [] }]
 }

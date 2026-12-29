@@ -1,0 +1,85 @@
+/// Reads bits that were stored by how likely they are (9.2).
+///
+/// Ported from `crates/vp9/src/boolcoder.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// Where the reader is. Loops over many bits work on a copy, which stays in registers.
+@derive(Copy)
+struct At {
+    /// The byte to load next.
+    next: u64 = 0
+    range: u32 = 255
+    /// The first 8 bits are held against `range`, and `more` others follow. Wrong data can start with more than `range`: what
+    /// goes over is lost.
+    value: u64 = 0
+    more: i32 = 24
+}
+
+struct Bools { data: [u8], at: At = At {} }
+
+fn Bools.new(data: [u8]) -> Bools {
+    let b = Bools { data }
+    b.at.value = more_bits(data, 0) << 32
+    b.at.next = 4
+    // Always 0, but nobody checks.
+    b.bit(128)
+    b
+}
+
+/// The 32 bits from a byte on, with zeros past the end.
+@overflow(wrap)
+fn more_bits(data: [u8], from: u64) -> u64 {
+    if from + 4 <= data.len() { return data[from].to_u64() << 24 | data[from + 1].to_u64() << 16 | data[from + 2].to_u64() << 8 | data[from + 3].to_u64() }
+    let v: u64 = 0
+    for i in from..from + 4 { v = v << 8 | if i < data.len() { data[i].to_u64() } else { 0 } }
+    v
+}
+
+/// A bit that is 0 in `odds` of 256 cases.
+@inline
+@overflow(wrap)
+fn At.bit(mut a: At, data: [u8], odds: u8) -> bool {
+    let less = 1 + ((a.range - 1) * odds.to_u32() >> 8)
+    let limit = less.to_u64() << 56
+    // Which one it is can't be foreseen, so nothing jumps on it.
+    let one: u64 = if a.value >= limit { 1 } else { 0 }
+    a.value = a.value - (limit & (0 - one))
+    a.range = if one == 1 { a.range - less } else { less }
+    let n = a.range.leading_zeros() - 24
+    a.range = a.range << n
+    a.value = a.value << n
+    a.more = a.more - n.to_i32()
+    if a.more < 0 {
+        a.value = a.value | more_bits(data, a.next) << (24 - a.more).to_u32()
+        a.next = a.next + 4
+        a.more = a.more + 32
+    }
+    one == 1
+}
+
+@inline
+fn Bools.bit(mut b: Bools, odds: u8) -> bool { b.at.bit(b.data, odds) }
+
+/// A number of `n` bits that are as likely 0 as 1.
+fn Bools.number(mut b: Bools, n: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..n { v = v << 1 | if b.bit(128) { 1 } else { 0 } }
+    v
+}
+
+/// A value of a tree (9.3.3), whose odds are in `odds` from `at` on: each branch has two places in `tree`, with that of the
+/// next branch, or a value as a negative number.
+@inline
+@overflow(wrap)
+fn Bools.of(mut b: Bools, tree: [i8], odds: [u8], at: u64) -> u64 {
+    let (a, n) = (b.at, 0u64)
+    while true {
+        let next = tree[n + (if a.bit(b.data, odds[at + n / 2]) { 1 } else { 0 })]
+        if next <= 0 {
+            b.at = a
+            return (0 - next).to_u64()
+        }
+        n = next.to_u64()
+    }
+    0
+}

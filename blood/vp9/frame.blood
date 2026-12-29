@@ -1,0 +1,188 @@
+/// Decoded pictures, and reading from one whose edges another worker still smooths.
+///
+/// Ported from `crates/vp9/src/frame.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// Where a block comes from in another picture, in eighths of a sample.
+@derive(Copy, Eq)
+struct Move { y: i16 = 0, x: i16 = 0 }
+
+/// What is kept of the 8x8 samples of a block, for those after it and for the next picture.
+@derive(Copy)
+struct Cell {
+    /// The size of its block, in the order of `WIDE`.
+    size: u8 = 0
+    /// Without numbers.
+    skipped: bool = false
+    /// The size of its transforms, as a power of two after 4.
+    shape: u8 = 0
+    /// How it is predicted: 0 to 9 from the same picture, then `NEAREST` to `NEW`. And that of each quarter.
+    way: u8 = 0
+    ways: [u8; 4] = [0; 4]
+    segment: u8 = 0
+    /// The pictures it is from: 0 is this one, and -1 none.
+    refs: [i8; 2] = [0, -1]
+    filter: u8 = 0
+    moves: [[Move; 4]; 2] = [[Move {}; 4]; 2]
+}
+
+/// The shape of a picture, in samples.
+@derive(Copy, Eq)
+struct Size { wide: u64, high: u64, bits: u32 }
+
+/// 1 for the planes of the colours, which have half as many samples each way.
+@inline
+fn half_of(plane: u64) -> u32 { if plane == 0 { 0 } else { 1 } }
+
+fn Size.wide_of(z: Size, plane: u64) -> u64 { if plane == 0 { z.wide } else { (z.wide + 1) / 2 } }
+
+fn Size.high_of(z: Size, plane: u64) -> u64 { if plane == 0 { z.high } else { (z.high + 1) / 2 } }
+
+/// Samples from one line to the next: whole blocks of 64.
+fn Size.step(z: Size, plane: u64) -> u64 { (z.wide + 63) / 64 * 64 >> half_of(plane) }
+
+fn Size.rows(z: Size) -> u64 { (z.high + 63) / 64 }
+
+/// Lines before those of a row that hold the end of the row above while the edges between them are smoothed.
+const BEFORE: u64 = 8
+
+/// 64 lines of the brightness and 32 of each colour, after `BEFORE` others. 16 more samples, so that 16 can be read anywhere.
+struct Row { planes: Vec<Vec<i16>> }
+
+struct Frame {
+    size: Size
+    space: u8 = 0
+    full_range: bool = false
+    /// Empty until the picture is done.
+    rows: Vec<Row> = []
+}
+
+// ---------------------------------------------------------------- the picture whose edges are still being smoothed
+
+/// Where a row will be. Who needs it waits.
+linear struct Slot { ready: std.sync.Latch, row: std.sync.Mutex<Option<std.sync.Shared<Row>>> }
+
+fn Slot.new() -> Slot { Slot { ready: std.sync.Latch.new(1), row: std.sync.Mutex.new(Option.None) } }
+
+fn drop_row(move row: Option<std.sync.Shared<Row>>) { match move row { .Some(r) => std.sync.Shared.release(move r), .None => {} } }
+
+/// Once for each slot.
+fn Slot.put(s: Slot, move row: Row) {
+    let shared = std.sync.Shared.new(move row)
+    s.row.with { mut old => drop_row(std.mem.replace(mut old, .Some(move shared))) }
+    s.ready.count_down()
+}
+
+fn Slot.get(s: Slot) -> Option<std.sync.Shared<Row>> {
+    s.ready.wait()
+    s.row.with { mut row => match row { .Some(r) => Option.Some(r.share()), .None => Option.None } }
+}
+
+/// Takes the row out, once nobody reads it any more.
+fn Slot.open(move s: Slot) -> Row {
+    let Slot { row, .. } = move s
+    match move std.sync.Mutex.into_inner(move row) {
+        .Some(x) => match std.sync.Shared.try_unwrap(move x) {
+            .Ok(x) => x
+            .Err(x) => {
+                std.sync.Shared.release(move x)
+                Row { planes: [] }
+            }
+        }
+        .None => Row { planes: [] }
+    }
+}
+
+/// What a tile needs of the pictures before.
+linear struct Near {
+    frames: [Frame]
+    /// The rows of the picture that isn't done, those of them that were needed already, and its place.
+    live: [Slot]
+    seen: Vec<Option<std.sync.Shared<Row>>>
+    at: u64
+    /// The last picture, if its moves count, and the segments that cells had before.
+    old: [Past]
+    segments: [u8]
+}
+
+/// What is known of a cell of the last picture.
+fn Near.old_cell(n: Near, r: u64, c: u64) -> Cell {
+    for t in n.old[0].tiles { if c < t.to { return t.cells[t.cell(r, c)] } }
+    Cell {}
+}
+
+fn Near.new(frames: [Frame], live: [Slot], at: u64, old: [Past], segments: [u8]) -> Near {
+    let seen: Vec<Option<std.sync.Shared<Row>>> = Vec.new_linear()
+    for _ in 0..live.len() { seen.push_linear(Option.None) }
+    Near { frames, live, seen, at, old, segments }
+}
+
+fn Near.close(move n: Near) {
+    let Near { seen, .. } = move n
+    std.Vec.drain_with(move seen) { move r => drop_row(move r) }
+}
+
+/// Gives `wide` x `high` samples of a plane from (`x`, `y`) on, where the edges go on outside of the picture. They go to
+/// `out` in lines of `step`, and up to 15 more after each.
+fn Near.window(mut n: Near, f: u64, plane: u64, x: i32, y: i32, wide: u64, high: u64, mut out: [i16], step: u64) {
+    let half = half_of(plane)
+    let shift = 6 - half
+    let size = n.frames[f].size
+    let (width, last) = (size.wide_of(plane), size.high_of(plane).to_i32() - 1)
+    let i: u64 = 0
+    while i < high {
+        let row = (std.num.clamp<i32>(y + i.to_i32(), 0, last).to_u32() >> shift).to_u64()
+        // Those that are in the same row.
+        let end = if row + 1 == size.rows() { high } else { std.num.min<u64>(high, (((row + 1) << shift).to_i32() - y).to_u64()) }
+        let first = y - (row << shift).to_i32()
+        let part = Part { plane, first, last: std.num.min<i32>((1u32 << shift).to_i32() - 1, last - (row << shift).to_i32()), x, wide, from: i, end, step, width, over: size.step(plane) }
+        if f != n.at { n.frames[f].rows[row].copy_lines(part, mut out) } else {
+            if n.seen[row] is .None { drop_row(std.mem.replace(mut n.seen[row], n.live[row].get())) }
+            if n.seen[row] is .Some(r) { r.with { r => r.copy_lines(part, mut out) } }
+        }
+        i = end
+    }
+}
+
+/// Lines `from` to `end` of a block, all in one row. Line 0 is line `first` of the row.
+@derive(Copy)
+struct Part { plane: u64, first: i32, last: i32, x: i32, wide: u64, from: u64, end: u64, step: u64, width: u64, over: u64 }
+
+@overflow(wrap)
+fn Row.copy_lines(r: Row, p: Part, mut out: [i16]) {
+    let d: [i16] = r.planes[p.plane]
+    let all = p.x >= 0 && p.x.to_u64() + p.wide <= p.width
+    let at = p.from * p.step
+    for k in p.from..p.end {
+        let from = (BEFORE + std.num.clamp<i32>(p.first + k.to_i32(), 0, p.last).to_u64()) * p.over
+        if !all { for i in 0..p.wide { out[at + i] = d[from + std.num.clamp<i32>(p.x + i.to_i32(), 0, p.width.to_i32() - 1).to_u64()] } } else {
+            let from = from + p.x.to_u64()
+            let i: u64 = 0
+            while i < p.wide {
+                std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(d, from + i), mut out, at + i)
+                i = i + 16
+            }
+        }
+        at = at + p.step
+    }
+}
+
+/// Writes the first `wide` of 16 samples, or all.
+@inline
+@overflow(wrap)
+fn put(v: simd<i16, 16>, mut out: [i16], at: u64, wide: u64) {
+    if wide >= 16 {
+        std.simd.i16x16.store_slice(v, mut out, at)
+        return
+    }
+    let a = std.simd.i16x16.to_array(v)
+    let i: u64 = 0
+    if wide >= 8 {
+        std.simd.i16x8.store_slice(std.simd.i16x8.load_slice(a, 0), mut out, at)
+        i = 8
+    }
+    while i < wide {
+        out[at + i] = a[i & 15]
+        i = i + 1
+    }
+}

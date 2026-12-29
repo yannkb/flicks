@@ -1,0 +1,311 @@
+/// Decodes a film, picture by picture.
+///
+/// Ported from `crates/vp9/src/{decoder,lib}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// The samples of a plane: bytes if they have 8 bits.
+pub enum Plane { Small { samples: Vec<u8> }, Large { samples: Vec<u16> } }
+
+/// A picture. Lines have no gaps, and the colours have half as many samples each way, rounded up.
+pub struct Picture {
+    width: u64
+    height: u64
+    /// How many bits a sample has.
+    bits: u32
+    y: Plane
+    u: Plane
+    v: Plane
+    /// The time that came with it.
+    pts: i64
+    /// How samples make colours (7.2.2): 1 BT.601, 2 BT.709, 3 SMPTE 170, 4 SMPTE 240, 5 BT.2020.
+    space: u8
+    full_range: bool
+}
+
+/// A picture to show.
+@derive(Copy)
+struct Shown { at: u64, pts: i64 }
+
+pub struct Decoder {
+    threads: u64
+    kept: Kept = Kept {}
+    frames: Vec<Frame> = []
+    /// The 8 places for pictures that others need.
+    places: [Option<u64>; 8] = [.None; 8]
+    /// The last picture, or none, and tiles for the next one.
+    past: Vec<Past> = []
+    spare: Vec<Tile> = []
+    /// The segments of its cells, line by line.
+    segments: Vec<u8> = []
+    last_size: Option<(u32, u32)> = .None
+    last_shown: bool = false
+    out: std.VecDeque<Shown> = std.VecDeque.new()
+}
+
+/// Decodes on up to `threads` threads. With more than one, pictures come out later.
+pub fn Decoder.new(threads: u64) -> Decoder { Decoder { threads: std.num.clamp<u64>(threads, 1, 64) } }
+
+/// Decodes what a container has for one time, which can be several pictures, and gives those that are ready.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], pts: i64) -> Vec<Picture> needs { std.tasks.Tasks } fails { Error } {
+    for s in split(data) {
+        if s.from == s.to { continue }
+        try { d.read(data[s.from..s.to], pts)? } catch {
+            container.BitError.Eof => fail Error.Bits { why: .Eof }
+            container.BitError.InvalidExpGolomb => fail Error.Bits { why: .InvalidExpGolomb }
+            container.BitError.InvalidNalLengthSize => fail Error.Bits { why: .InvalidNalLengthSize }
+            _ => ?
+        }
+    }
+    d.ready()
+}
+
+/// The pictures that are left at the end.
+pub fn Decoder.flush(mut d: Decoder) -> Vec<Picture> needs { std.tasks.Tasks } {
+    d.run([], [], false)
+    d.ready()
+}
+
+fn Decoder.ready(mut d: Decoder) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    while d.out.front() is .Some(s) {
+        if d.frames[s.at].rows.is_empty() { break }
+        out.push(d.frames[s.at].picture(s.pts))
+        d.out.pop_front()
+    }
+    out
+}
+
+fn Frame.picture(f: Frame, pts: i64) -> Picture { Picture { width: f.size.wide, height: f.size.high, bits: f.size.bits, y: f.plane(0), u: f.plane(1), v: f.plane(2), pts, space: f.space, full_range: f.full_range } }
+
+fn Frame.plane(f: Frame, plane: u64) -> Plane {
+    let (width, height, step, shift) = (f.size.wide_of(plane), f.size.high_of(plane), f.size.step(plane), 6 - half_of(plane))
+    let lines = 1u64 << shift
+    if f.size.bits > 8 {
+        let out = std.Vec.filled(width * height, 0u16)
+        for i in 0..height { widen(f.rows[i >> shift].planes[plane], (BEFORE + i % lines) * step, mut out, i * width, width) }
+        return .Large { samples: move out }
+    }
+    let out = std.Vec.filled(width * height, 0u8)
+    for i in 0..height { shorten(f.rows[i >> shift].planes[plane], (BEFORE + i % lines) * step, mut out, i * width, width) }
+    .Small { samples: move out }
+}
+
+fn widen(d: [i16], from: u64, mut out: [u16], to: u64, n: u64) {
+    let (i, bytes): (u64, [u8; 32]) = (0, [0; 32])
+    while i + 16 <= n {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(d, from + i), mut bytes, 0)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(bytes, 0), mut out, to + i)
+        i += 16
+    }
+    for k in i..n { out[to + k] = d[from + k].to_u16() }
+}
+
+/// Every other byte.
+const EVEN: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255]
+const EVEN_AFTER: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14]
+
+fn shorten(d: [i16], from: u64, mut out: [u8], to: u64, n: u64) {
+    let (i, bytes): (u64, [u8; 32]) = (0, [0; 32])
+    let (first, second) = (std.simd.u8x16.from_array(EVEN), std.simd.u8x16.from_array(EVEN_AFTER))
+    while i + 16 <= n {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(d, from + i), mut bytes, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), first) | std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), second), mut out, to + i)
+        i += 16
+    }
+    for k in i..n { out[to + k] = d[from + k].to_u8() }
+}
+
+// ---------------------------------------------------------------- one picture
+
+/// Where part `i` of `1 << log` starts, in cells (6.4.1).
+fn start_of(i: u64, cells: u64, log: u32) -> u64 { std.num.min<u64>((i * ((cells + 7) >> 3) >> log) << 3, cells) }
+
+/// How much one more in the numbers of a picture counts (8.6.1).
+fn steps_of(h: Head, s: Segments) -> [[[i32; 2]; 2]; 8] {
+    let out: [[[i32; 2]; 2]; 8] = [[[0; 2]; 2]; 8]
+    let base = ((h.colour.bits - 8) / 2 * 256).to_i32()
+    for i in 0..8u64 {
+        let step = h.step
+        if s.owns(i.to_u8(), OWN_STEP) { step = std.num.clamp<i32>(if s.alone { s.value[i][OWN_STEP] } else { step + s.value[i][OWN_STEP] }, 0, 255) }
+        let at: [u64; 4] = [0; 4]
+        for k in 0..4u64 { at[k] = (base + std.num.clamp<i32>(step + [h.more[0], 0, h.more[1], h.more[2]][k], 0, 255)).to_u64() }
+        out[i] = [[FIRST_STEP[at[0]], STEP[at[1]]], [FIRST_STEP[at[2]], STEP[at[3]]]]
+    }
+    out
+}
+
+/// Where the tiles are in the data, from `from` on (6.4).
+fn tiles_of(data: [u8], from: u64, count: u64) -> Vec<container.Span> fails { Error } {
+    let (out, from): (Vec<container.Span>, u64) = ([], from)
+    for i in 0..count {
+        let size = data.len() - from
+        if i + 1 < count {
+            if size < 4 { fail invalid("tile size beyond frame data") }
+            size = data[from].to_u64() << 24 | data[from + 1].to_u64() << 16 | data[from + 2].to_u64() << 8 | data[from + 3].to_u64()
+            from += 4
+            if size > data.len() - from { fail invalid("tile size $size beyond frame data") }
+        }
+        if size == 0 { fail invalid("empty tile payload") }
+        out.push(container.Span { from, to: from + size })
+        from += size
+    }
+    out
+}
+
+/// The pictures that this one is from. One that is too large or too small can't be used by blocks.
+fn Decoder.refs(d: Decoder, h: Head) -> [Option<From>; 4] fails { Error } {
+    let out: [Option<From>; 4] = [.None; 4]
+    if h.alone { return out }
+    for i in 1..4u64 {
+        let .Some(at) = d.places[h.refs[i]] else { fail Error.Missing { what: "reference slot ${h.refs[i]} is empty" } }
+        let z = d.frames[at].size
+        if z.bits != h.colour.bits { fail invalid("reference frame format differs from the current frame") }
+        let (w, h) = (h.width.to_u64(), h.height.to_u64())
+        if 2 * w < z.wide || 2 * h < z.high || w > 16 * z.wide || h > 16 * z.high { continue }
+        let scale = ((z.wide << 14) / w, (z.high << 14) / h)
+        out[i] = .Some(From { at, scale: (scale.0.to_i64(), scale.1.to_i64()), step: (16 * scale.0 >> 14, 16 * scale.1 >> 14) })
+    }
+    out
+}
+
+/// A place for a picture that nothing needs any more.
+fn Decoder.place(mut d: Decoder, move f: Frame) -> u64 {
+    let used = std.Vec.filled(d.frames.len(), false)
+    for p in d.places { if p is .Some(at) { used[at] = true } }
+    for i in 0..d.out.len() { if d.out.get(i) is .Some(s) { used[s.at] = true } }
+    if (used.find_index { u => !u }) is .Some(i) {
+        d.frames[i] = move f
+        return i
+    }
+    d.frames.push(move f)
+    d.frames.len() - 1
+}
+
+/// Reads a picture. What the heads change stays changed, also if the rest is wrong.
+fn Decoder.read(mut d: Decoder, data: [u8], pts: i64) needs { std.tasks.Tasks } fails { Error, container.BitError } {
+    let sizes: [Option<(u32, u32)>; 8] = [.None; 8]
+    for i in 0..8u64 { if d.places[i] is .Some(at) { sizes[i] = .Some((d.frames[at].size.wide.to_u32(), d.frames[at].size.high.to_u32())) } }
+    let h = Head.read(data, mut d.kept, sizes)?
+    if h.again is .Some(i) {
+        let .Some(at) = d.places[i] else { fail Error.Missing { what: "show_existing_frame of empty slot $i" } }
+        d.out.push_back(Shown { at, pts })
+        return
+    }
+    if h.width > 16384 || h.height > 16384 { fail invalid("frame size ${h.width}x${h.height} too large") }
+    if h.width.to_u64() * h.height.to_u64() > 1 << 26 { fail invalid("frame size ${h.width}x${h.height} exceeds the decoder memory limit") }
+    let (cols, rows) = (h.cols(), h.rows())
+    let same = if d.last_size is .Some(z) { z == (h.width, h.height) } else { false }
+    if d.kept.forget || !same || d.segments.len() != rows * cols {
+        d.segments = std.Vec.filled(rows * cols, 0u8)
+        d.kept.forget = false
+    }
+    let moves = same && d.last_shown && !h.robust && !h.alone && d.past.len() > 0 && d.past[0].rows == rows && d.past[0].cols == cols
+    d.last_size = .Some((h.width, h.height))
+    d.last_shown = h.shown
+    if h.size + h.second > data.len() { fail invalid("compressed header exceeds frame data") }
+    if h.size + h.second == data.len() { fail invalid("frame has no tile data") }
+    let odds = d.kept.odds[h.odds]
+    h.read_second(data[h.size..h.size + h.second], mut odds)
+    let refs = d.refs(h)?
+    let (across, down) = (1u64 << h.tiles.0, 1u64 << h.tiles.1)
+    let jobs = [Job {
+        odds, segments: d.kept.segments, size: Size { wide: h.width.to_u64(), high: h.height.to_u64(), bits: h.colour.bits }, cols, rows, refs
+        steps: steps_of(h, d.kept.segments), counts: !h.robust && h.learns
+        columns: [start_of(i, cols, h.tiles.0) for i in 0..across + 1], lines: [start_of(i, rows, h.tiles.1) for i in 0..down + 1]
+        parts: tiles_of(data, h.size + h.second, across * down)?, head: move h
+    }]
+    let j = jobs[0]
+    d.run(jobs, data, moves)
+    // The first error counts, as if the columns came one after the other.
+    for t in d.spare { if t.error is .Some(e) { fail e.clone() } }
+    d.learn(j)
+    if j.segments.on && j.segments.given {
+        for t in d.spare { for r in 0..rows { if t.to > t.from { std.slice.copy_from(mut d.segments[r * cols + t.from..r * cols + t.to], t.segments[t.cell(r, t.from)..t.cell(r, t.from) + t.to - t.from]) } } }
+    }
+    let at = d.place(Frame { size: j.size, space: j.head.colour.space, full_range: j.head.colour.full_range })
+    for i in 0..8u64 { if j.head.keep >> i.to_u32() & 1 == 1 { d.places[i] = .Some(at) } }
+    if j.head.shown { d.out.push_back(Shown { at, pts }) }
+    let p = Past { at, size: j.size, cols, rows, tiles: std.mem.replace(mut d.spare, []), smooths: d.kept.smooth.level > 0 }
+    p.set_levels(d.kept.smooth, j.segments)
+    if d.past.is_empty() { d.past.push(move p) } else {
+        let Past { tiles, .. } = std.mem.replace(mut d.past[0], move p)
+        d.spare = move tiles
+    }
+    if d.threads == 1 { d.run([], [], false) }
+}
+
+/// Keeps the odds for the next pictures, after they learned from this one (8.4.2).
+fn Decoder.learn(mut d: Decoder, j: Job) {
+    let h = j.head
+    let odds = j.odds
+    if j.counts {
+        let counts = std.Vec.filled(N_ALL, 0u32)
+        for t in d.spare { if t.to > t.from { for i in 0..N_ALL { counts[i] = counts[i].wrapping_add(t.counts[i]) } } }
+        odds = d.kept.odds[h.odds]
+        if h.alone { for i in SHAPE..MOVED { odds[i] = j.odds[i] } }
+        learn_numbers(mut odds, counts, if !h.alone && d.kept.was_key { 128 } else { 112 })
+        if !h.alone { learn_others(mut odds, counts, h) }
+    }
+    if h.keeps_odds { d.kept.odds[h.odds] = odds }
+}
+
+// ---------------------------------------------------------------- workers
+
+/// Decodes the tiles of a picture, if one is given, and smooths the one before if that wasn't done.
+fn Decoder.run(mut d: Decoder, jobs: [Job], data: [u8], moves: bool) needs { std.tasks.Tasks } {
+    let waits = d.past.len() > 0 && d.past[0].waits
+    let columns = if jobs.len() > 0 { jobs[0].columns.len() - 1 } else { 0 }
+    if !waits && columns == 0 { return }
+    // Workers without a tile come first: the edges of the last picture are smoothed before anything can wait for them.
+    let first = if d.threads == 1 { 0 } else { std.num.max<u64>(d.threads, columns + 1) - columns }
+    while d.spare.len() < std.num.max<u64>(first + columns, 1) { d.spare.push(Tile.new()) }
+    for t in mut d.spare {
+        t.from = 0
+        t.to = 0
+        t.wide = 0
+        t.error = .None
+    }
+    let slots: Vec<Slot> = Vec.new_linear()
+    let waves: Vec<Wave> = Vec.new_linear()
+    if waits {
+        for _ in 0..d.past[0].size.rows() { slots.push_linear(Slot.new()) }
+        waves.push_linear(Wave.new(d.past[0]))
+    }
+    let w = Work { jobs, data, past: d.past, waves, slots, frames: d.frames, segments: d.segments, moves, first, columns }
+    if d.threads == 1 {
+        w.smooth_edges()
+        for i in 0..columns { w.decode(mut d.spare[i], i) }
+    } else {
+        let arrived = std.sync.Atomic.new(0u64)
+        share(mut d.spare, w, arrived)
+    }
+    std.Vec.drain_with(move waves) { move w => w.close() }
+    let rows: Vec<Row> = []
+    std.Vec.drain_with(move slots) { move s => rows.push(s.open()) }
+    if waits {
+        d.frames[d.past[0].at].rows = move rows
+        d.past[0].waits = false
+    }
+}
+
+/// What workers share.
+@derive(Copy)
+struct Work { jobs: [Job], data: [u8], past: [Past], waves: [Wave], slots: [Slot], frames: [Frame], segments: [u8], moves: bool, first: u64, columns: u64 }
+
+fn Work.smooth_edges(w: Work) { if w.waves.len() > 0 { w.past[0].smooth_rows(w.waves[0], w.slots) } }
+
+fn Work.decode(w: Work, mut t: Tile, column: u64) {
+    let near = Near.new(w.frames, w.slots, if w.slots.len() > 0 { w.past[0].at } else { w.frames.len() }, w.past[0..if w.moves { 1 } else { 0 }], w.segments)
+    t.decode(w.jobs[0], w.data, mut near, column)
+    near.close()
+}
+
+/// The first worker smooths edges until all rows are taken, the others once they have their tile. A tile only waits for
+/// rows, and a row for those before it, which others took already.
+fn share(mut tiles: [Tile], w: Work, arrived: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut tiles, 1) { i, mut t =>
+        if arrived.fetch_add(1, .AcqRel) == 0 { w.smooth_edges() }
+        if i >= w.first && i < w.first + w.columns { w.decode(mut t[0], i - w.first) }
+        w.smooth_edges()
+    }
+}

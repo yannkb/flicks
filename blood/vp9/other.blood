@@ -1,0 +1,103 @@
+/// Predicts a block from other pictures (8.5.2.4).
+///
+/// Ported from `crates/vp9/src/inter.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+const LOW: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 255, 255, 255, 255, 255, 255, 255, 255]
+const HIGH: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 4, 5, 8, 9, 12, 13]
+
+/// The lower halves of 16 numbers.
+@inline
+fn narrow(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let (m, out): ([u8; 64], [u8; 32]) = ([0; 64], [0; 32])
+    std.simd.i32x8.store(a, mut m, 0)
+    std.simd.i32x8.store(b, mut m, 32)
+    let (low, high) = (std.simd.u8x16.from_array(LOW), std.simd.u8x16.from_array(HIGH))
+    for i in 0..2u64 { std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(m, i * 32), low) | std.simd.u8x16.swizzle(std.simd.u8x16.load(m, i * 32 + 16), high), mut out, i * 16) }
+    std.simd.i16x16.load(out, 0)
+}
+
+/// From 0 to `most`.
+@inline
+fn clip(v: simd<i16, 16>, most: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0)), most) }
+
+/// The room a prediction needs. Pictures of another size need up to 134 samples each way for 64.
+struct Room { win: Vec<i16>, half: Vec<i16> }
+
+const WIN: u64 = 144
+
+fn Room.new() -> Room { Room { win: std.Vec.filled(WIN * WIN + 16, 0i16), half: std.Vec.filled(WIN * WIN + 16, 0i16) } }
+
+/// 16 samples, each the sum of 8 that are `by` apart.
+@inline
+@overflow(wrap)
+fn taps(d: [i16], at: u64, by: u64, filter: u64, bits: u32) -> simd<i16, 16> {
+    let most = std.simd.i16x16.splat((1u32 << bits).to_i16() - 1)
+    if bits == 8 {
+        // The sums lie between -13,706 and 46,474. 16,384 less fits into 16 bits.
+        let sum = std.simd.i16x16.splat(64 - 16384)
+        for k in 0..8u64 { sum = sum + std.simd.i16x16.load_slice(d, at + k * by) * std.simd.i16x16.splat(TAPS[filter + k]) }
+        return clip((sum >> std.simd.i16x16.splat(7)) + std.simd.i16x16.splat(128), most)
+    }
+    let (a, b) = (std.simd.i32x8.splat(64), std.simd.i32x8.splat(64))
+    for k in 0..8u64 {
+        let weight = std.simd.i32x8.widen_i16(std.simd.i16x8.splat(TAPS[filter + k]))
+        a = a + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(d, at + k * by)) * weight
+        b = b + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(d, at + k * by + 8)) * weight
+    }
+    let seven = std.simd.i32x8.splat(7)
+    clip(narrow(a >> seven, b >> seven), most)
+}
+
+/// Where a prediction goes: into a plane from `at` on, or as the mean with what is there.
+@derive(Copy)
+struct Target { at: u64, step: u64, wide: u64, high: u64, bits: u32, mean: bool }
+
+@inline
+@overflow(wrap)
+fn Target.put(t: Target, v: simd<i16, 16>, mut out: [i16], x: u64, y: u64) {
+    let at = t.at + y * t.step + x
+    let one = std.simd.i16x16.splat(1)
+    put(if t.mean { (std.simd.i16x16.load_slice(out, at) + v + one) >> one } else { v }, mut out, at, t.wide - x)
+}
+
+/// Samples between those of the window, whose lines start 3 samples before the block each way. `fx` and `fy` in sixteenths.
+@overflow(wrap)
+fn Room.between(mut r: Room, filter: u64, fx: u64, fy: u64, t: Target, mut out: [i16]) {
+    let (across, down) = ((filter * 16 + fx) * 8, (filter * 16 + fy) * 8)
+    let x: u64 = 0
+    while x < t.wide {
+        if fx == 0 && fy == 0 { for y in 0..t.high { t.put(std.simd.i16x16.load_slice(r.win, (y + 3) * WIN + 3 + x), mut out, x, y) } } else if fy == 0 {
+            for y in 0..t.high { t.put(taps(r.win, (y + 3) * WIN + x, 1, across, t.bits), mut out, x, y) }
+        } else if fx == 0 {
+            for y in 0..t.high { t.put(taps(r.win, y * WIN + 3 + x, WIN, down, t.bits), mut out, x, y) }
+        } else {
+            for y in 0..t.high + 7 { std.simd.i16x16.store_slice(taps(r.win, y * WIN + x, 1, across, t.bits), mut r.half, y * WIN + x) }
+            for y in 0..t.high { t.put(taps(r.half, y * WIN + x, WIN, down, t.bits), mut out, x, y) }
+        }
+        x = x + 16
+    }
+}
+
+/// The same from a picture of another size, where each sample is `step` sixteenths after the one before.
+@overflow(wrap)
+fn Room.stretched(mut r: Room, filter: u64, fx: u64, fy: u64, step: (u64, u64), t: Target, mut out: [i16]) {
+    let most = (1u32 << t.bits).to_i32() - 1
+    for y in 0..(((t.high - 1) * step.1 + 15) >> 4) + 8 {
+        for x in 0..t.wide {
+            let p = fx + step.0 * x
+            let sum: i32 = 64
+            for k in 0..8u64 { sum = sum + TAPS[(filter * 16 + (p & 15)) * 8 + k].to_i32() * r.win[y * WIN + (p >> 4) + k].to_i32() }
+            r.half[y * WIN + x] = std.num.clamp<i32>(sum >> 7, 0, most).to_i16()
+        }
+    }
+    for y in 0..t.high {
+        let p = fy + step.1 * y
+        for x in 0..t.wide {
+            let sum: i32 = 64
+            for k in 0..8u64 { sum = sum + TAPS[(filter * 16 + (p & 15)) * 8 + k].to_i32() * r.half[((p >> 4) + k) * WIN + x].to_i32() }
+            let (v, at) = (std.num.clamp<i32>(sum >> 7, 0, most), t.at + y * t.step + x)
+            out[at] = (if t.mean { (out[at].to_i32() + v + 1) >> 1 } else { v }).to_i16()
+        }
+    }
+}

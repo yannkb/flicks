@@ -1,0 +1,120 @@
+/// Guesses how a block moved from those around it (6.4.22 to 6.4.27).
+///
+/// Ported from `crates/vp9/src/tile.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// How a block is moved, after the ten ways to predict it from the same picture.
+const NEAREST: u8 = 10
+const NEAR: u8 = 11
+const STILL: u8 = 12
+const NEW: u8 = 13
+
+/// What two blocks next to it say about how likely each of them is. 9 can't happen.
+const AGREEMENT: [u8; 19] = [2, 3, 4, 1, 3, 9, 0, 9, 9, 5, 5, 9, 5, 9, 9, 9, 9, 9, 6]
+
+/// Up to two different moves.
+@derive(Copy)
+struct Guess { moves: [Move; 2] = [Move {}; 2], count: u64 = 0 }
+
+@inline
+fn Guess.add(mut g: Guess, m: Move) {
+    if g.count >= 2 || (g.count == 1 && m == g.moves[0]) { return }
+    g.moves[g.count] = m
+    g.count += 1
+}
+
+/// The low 16 bits of a move.
+@inline
+@overflow(wrap)
+fn move_of(y: i32, x: i32) -> Move { Move { y: cut_16(y), x: cut_16(x) } }
+
+@inline
+@overflow(wrap)
+fn cut_16(v: i32) -> i16 { (((v + 32768) & 0xFFFF) - 32768).to_i16() }
+
+/// The move of a block that is from the same picture.
+@inline
+fn Guess.add_same(mut g: Guess, c: Cell, ref: i8) { if c.refs[0] == ref { g.add(c.moves[0][3]) } else if c.refs[1] == ref { g.add(c.moves[1][3]) } }
+
+/// The moves of a block that is from others, turned around if that lies on the other side of time.
+fn Guess.add_other(mut g: Guess, c: Cell, ref: i8, later: [bool; 4]) {
+    let turns = later[ref.to_u64()]
+    let (a, b) = (c.moves[0][3], c.moves[1][3])
+    if c.refs[0] > 0 && c.refs[0] != ref { g.add(if later[c.refs[0].to_u64()] != turns { move_of(-a.y.to_i32(), -a.x.to_i32()) } else { a }) }
+    if c.refs[1] > 0 && c.refs[1] != ref && a != b { g.add(if later[c.refs[1].to_u64()] != turns { move_of(-b.y.to_i32(), -b.x.to_i32()) } else { b }) }
+}
+
+/// Keeps a move from going further than `border` past the edges of the picture.
+@inline
+fn Job.keep_near(j: Job, b: Block, y: i32, x: i32, border: i32) -> Move {
+    let (top, left) = (-(b.r.to_i32() * 64) - border, -(b.c.to_i32() * 64) - border)
+    let bottom = (j.rows.to_i32() - b.high.to_i32() - b.r.to_i32()) * 64 + border
+    let right = (j.cols.to_i32() - b.wide.to_i32() - b.c.to_i32()) * 64 + border
+    move_of(std.num.clamp<i32>(y, top, std.num.max<i32>(bottom, top)), std.num.clamp<i32>(x, left, std.num.max<i32>(right, left)))
+}
+
+/// Whether a move is so small that eighths of a sample count.
+@inline
+fn Move.is_small(m: Move) -> bool { (m.y.to_i32().abs() >> 3) < 8 && (m.x.to_i32().abs() >> 3) < 8 }
+
+/// The two most likely moves of a block from picture `ref`. `part` is a quarter of it, or 4 for all of it.
+fn Tile.guess(mut t: Tile, j: Job, near: Near, b: Block, ref: i8, part: u64) -> [Move; 2] {
+    let g = Guess {}
+    let (any, sum) = (false, 0u64)
+    let around: [i32; 8] = [-1; 8]
+    let base = b.size * 16
+    let (first, last) = (t.from.to_i32(), t.to.to_i32())
+    for i in 0..8u64 {
+        let (r, c) = (b.r.to_i32() + AROUND[base + 2 * i], b.c.to_i32() + AROUND[base + 2 * i + 1])
+        if r < 0 || r >= j.rows.to_i32() || c < first || c >= last { continue }
+        let at = t.cell(r.to_u64(), c.to_u64())
+        around[i] = at.to_i32()
+        any = true
+        if i >= 2 {
+            g.add_same(t.cells[at], ref)
+            continue
+        }
+        let way = t.cells[at].way
+        sum += if way == STILL { 3 } else if way == NEW { 1 } else if way < NEAREST { 9 } else { 0 }
+        // A quarter looks at the ones next to it.
+        let k: u64 = if part == 4 { 3 } else if AROUND[base + 2 * i + 1] == 0 { [2u64, 3, 2, 3][part] } else { [1u64, 1, 3, 3][part] }
+        if t.cells[at].refs[0] == ref { g.add(t.cells[at].moves[0][k]) } else if t.cells[at].refs[1] == ref { g.add(t.cells[at].moves[1][k]) }
+    }
+    let before: Option<Cell> = if near.old.is_empty() { .None } else { .Some(near.old_cell(b.r, b.c)) }
+    if g.count < 2 && before is .Some(c) { g.add_same(c, ref) }
+    if g.count < 2 && any { for at in around { if at >= 0 { g.add_other(t.cells[at.to_u64()], ref, j.head.later) } } }
+    if g.count < 2 && before is .Some(c) { g.add_other(c, ref, j.head.later) }
+    t.agreement[ref.to_u64()] = AGREEMENT[std.num.min<u64>(sum, 18)]
+    [j.keep_near(b, g.moves[0].y.to_i32(), g.moves[0].x.to_i32(), 128), j.keep_near(b, g.moves[1].y.to_i32(), g.moves[1].x.to_i32(), 128)]
+}
+
+/// Without the last bit, unless it counts, and not too far out.
+fn Job.rounded(j: Job, b: Block, m: Move) -> Move {
+    let (y, x) = (m.y.to_i32(), m.x.to_i32())
+    if !j.head.fine || !m.is_small() {
+        if y & 1 != 0 { y += if y > 0 { -1 } else { 1 } }
+        if x & 1 != 0 { x += if x > 0 { -1 } else { 1 } }
+    }
+    j.keep_near(b, y, x, 1248)
+}
+
+/// The two most likely moves of quarter `part` of a block, whose earlier ones are known (6.4.27).
+fn Tile.guess_part(mut t: Tile, j: Job, near: Near, b: Block, part: u64, l: u64) {
+    let g = t.guess(j, near, b, b.cell.refs[l], part)
+    if part == 0 {
+        t.nearest[l] = g[0]
+        t.near[l] = g[1]
+        return
+    }
+    let done = b.cell.moves[l]
+    let first = if part == 3 { done[2] } else { done[0] }
+    let others: [Move; 4] = if part == 3 { [done[1], done[0], g[0], g[1]] } else { [g[0], g[1], first, first] }
+    t.nearest[l] = first
+    t.near[l] = Move {}
+    for m in others {
+        if m != first {
+            t.near[l] = m
+            break
+        }
+    }
+}

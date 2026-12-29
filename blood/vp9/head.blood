@@ -1,0 +1,400 @@
+/// The two heads of a picture (6.2 and 6.3), and what stays of them for the next ones.
+///
+/// Ported from `crates/vp9/src/header.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+pub enum Error {
+    /// The bits ended early.
+    Bits { why: container.BitError }
+    /// A value that can't be there, or a size that doesn't fit.
+    Invalid { message: str }
+    /// Right, but not decoded here.
+    Unsupported { what: str }
+    /// A picture that this one needs and that didn't come.
+    Missing { what: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Bits { why } => "bitstream error: ${why.message()}"
+        .Invalid { message } => "invalid bitstream: $message"
+        .Unsupported { what } => "unsupported: $what"
+        .Missing { what } => "missing reference frame: $what"
+    }
+}
+
+fn invalid(message: str) -> Error { Error.Invalid { message: message.clone() } }
+
+/// The filter and the size of the transform that say that each block has its own.
+const BLOCKS_CHOOSE: u64 = 4
+
+/// How samples are stored. `space` as in 7.2.2: 1 BT.601, 2 BT.709, 3 SMPTE 170, 4 SMPTE 240, 5 BT.2020, 7 RGB.
+@derive(Copy, Eq)
+struct Colour { bits: u32 = 8, space: u8 = 0, full_range: bool = false }
+
+/// How much edges are smoothed (6.2.8). `by_ref` and `by_mode` change that for blocks.
+@derive(Copy)
+struct Smooth { level: u32 = 0, sharp: u32 = 0, changes: bool = true, by_ref: [i32; 4] = [1, 0, -1, -1], by_mode: [i32; 2] = [0; 2] }
+
+/// What the segments of a picture have of their own (6.2.11), in this order.
+const OWN_STEP: u64 = 0
+const OWN_LEVEL: u64 = 1
+const OWN_REF: u64 = 2
+const OWN_SKIP: u64 = 3
+
+@derive(Copy)
+struct Segments {
+    on: bool = false
+    /// Blocks say which segment they are in, or whether it is the one of the picture before.
+    given: bool = false
+    guessed: bool = false
+    odds: [u8; 7] = [0; 7]
+    guess_odds: [u8; 3] = [0; 3]
+    /// The values stand alone, and aren't added to those of the picture.
+    alone: bool = false
+    has: [[bool; 4]; 8] = [[false; 4]; 8]
+    value: [[i32; 4]; 8] = [[0; 4]; 8]
+}
+
+@inline
+fn Segments.owns(s: Segments, segment: u8, what: u64) -> bool { s.on && s.has[segment.to_u64()][what] }
+
+/// What stays from one picture to the next.
+struct Kept {
+    /// Four sets of odds, of which each picture takes one.
+    odds: [[u8; 2048]; 4] = [START; 4]
+    smooth: Smooth = Smooth {}
+    segments: Segments = Segments {}
+    colour: Colour = Colour {}
+    /// Whether the last two pictures were a start.
+    was_key: bool = true
+    is_key: bool = true
+    /// The segments of the picture before don't count any more.
+    forget: bool = false
+}
+
+struct Head {
+    /// Shows this picture again, and that's all.
+    again: Option<u64> = .None
+    /// Films can start here.
+    key: bool = false
+    shown: bool = true
+    /// It doesn't need anything that could have been lost.
+    robust: bool = false
+    /// Without other pictures.
+    alone: bool = false
+    colour: Colour = Colour {}
+    /// Which of the 8 places get this picture, one bit each.
+    keep: u32 = 0
+    /// The places of the last, the golden and the other picture, and which of them come later than this one. 0 is this one.
+    refs: [u64; 4] = [0; 4]
+    later: [bool; 4] = [false; 4]
+    width: u32 = 0
+    height: u32 = 0
+    /// Moves go down to an eighth of a sample.
+    fine: bool = false
+    filter: u64 = 0
+    /// Its odds are kept, and whether they learn from what came.
+    keeps_odds: bool = false
+    learns: bool = false
+    odds: u64 = 0
+    step: i32 = 0
+    /// Added for the first number of the brightness, and for the first and the others of the colours.
+    more: [i32; 3] = [0; 3]
+    exact: bool = false
+    /// Tiles as powers of two: columns and rows.
+    tiles: (u32, u32)
+    /// How long the two heads are.
+    size: u64 = 0
+    second: u64 = 0
+    /// From the second one. The largest transform, or `BLOCKS_CHOOSE`.
+    shape: u64 = 0
+    /// Blocks have two pictures: 0 never, 1 always, 2 if they say so. The one that is always there, and the two for the other.
+    both: u64 = 0
+    fixed: i8 = 0
+    either: [i8; 2] = [0; 2]
+}
+
+/// Its size in blocks of 8x8 and of 64x64 samples.
+fn Head.cols(h: Head) -> u64 { ((h.width + 7) >> 3).to_u64() }
+
+fn Head.rows(h: Head) -> u64 { ((h.height + 7) >> 3).to_u64() }
+
+/// A number of `n` bits, and then its sign.
+fn read_signed(mut r: container.BitReader, n: u32) -> i32 fails { container.BitError } {
+    let v = r.read_bits(n)?.to_i32()
+    if r.read_bit()? { -v } else { v }
+}
+
+fn read_more(mut r: container.BitReader) -> i32 fails { container.BitError } { if r.read_bit()? { read_signed(mut r, 4)? } else { 0 } }
+
+fn read_odds(mut r: container.BitReader) -> u8 fails { container.BitError } { if r.read_bit()? { r.read_bits(8)?.to_u8() } else { 255 } }
+
+fn check_sync(mut r: container.BitReader) fails { Error, container.BitError } {
+    // One after the other: the bits can end in between.
+    let (a, b, c) = (r.read_bits(8)?, r.read_bits(8)?, r.read_bits(8)?)
+    if a != 0x49 || b != 0x83 || c != 0x42 { fail invalid("invalid frame sync code") }
+}
+
+fn read_colour(mut r: container.BitReader, profile: u32) -> Colour fails { Error, container.BitError } {
+    let bits: u32 = if profile < 2 { 8 } else if r.read_bit()? { 12 } else { 10 }
+    let c = Colour { bits, space: r.read_bits(3)?.to_u8(), full_range: true }
+    if c.space != 7 {
+        c.full_range = r.read_bit()?
+        if profile % 2 == 0 { return c }
+        let (half_x, half_y) = (r.read_bit()?, r.read_bit()?)
+        if half_x && half_y { fail invalid("4:2:0 subsampling in profile $profile") }
+    } else if profile % 2 == 0 { fail invalid("RGB color space in profile $profile") }
+    if r.read_bit()? { fail invalid("reserved bit set in color config") }
+    fail Error.Unsupported { what: "only 4:2:0 video" }
+}
+
+priv fn Head.read_size(mut h: Head, mut r: container.BitReader) fails { container.BitError } {
+    h.width = r.read_bits(16)? + 1
+    h.height = r.read_bits(16)? + 1
+}
+
+/// How large it should be shown, which nothing here needs.
+fn skip_shown_size(mut r: container.BitReader) fails { container.BitError } {
+    if !r.read_bit()? { return }
+    r.read_bits(32)?
+    return
+}
+
+/// The part of pictures from others. `sizes` are those of the 8 places.
+priv fn Head.read_refs(mut h: Head, mut r: container.BitReader, sizes: [Option<(u32, u32)>; 8]) fails { Error, container.BitError } {
+    h.keep = r.read_bits(8)?
+    for i in 1..4u64 {
+        h.refs[i] = r.read_bits(3)?.to_u64()
+        h.later[i] = r.read_bit()?
+    }
+    let found = false
+    for i in 1..4u64 {
+        if !r.read_bit()? { continue }
+        let .Some(size) = sizes[h.refs[i]] else { fail Error.Missing { what: "frame size from empty slot ${h.refs[i]}" } }
+        h.width = size.0
+        h.height = size.1
+        found = true
+        break
+    }
+    if !found { h.read_size(mut r)? }
+    skip_shown_size(mut r)?
+    h.fine = r.read_bit()?
+    h.filter = if r.read_bit()? { BLOCKS_CHOOSE } else { [1u64, 0, 2, 3][r.read_bits(2)?.to_u64()] }
+}
+
+/// Starts over with the odds and what stays (7.2).
+priv fn Kept.restart(mut k: Kept, mut h: Head, reset: u32) {
+    k.segments.value = [[0; 4]; 8]
+    k.segments.has = [[false; 4]; 8]
+    k.segments.alone = false
+    k.smooth.changes = true
+    k.smooth.by_ref = [1, 0, -1, -1]
+    k.smooth.by_mode = [0; 2]
+    k.forget = true
+    if h.key || h.robust || reset == 3 { k.odds = [START; 4] } else if reset == 2 { k.odds[h.odds] = START }
+    h.odds = 0
+}
+
+priv fn Smooth.read(mut s: Smooth, mut r: container.BitReader) fails { container.BitError } {
+    s.level = r.read_bits(6)?
+    s.sharp = r.read_bits(3)?
+    s.changes = r.read_bit()?
+    if !s.changes || !r.read_bit()? { return }
+    for i in 0..4u64 { if r.read_bit()? { s.by_ref[i] = read_signed(mut r, 6)? } }
+    for i in 0..2u64 { if r.read_bit()? { s.by_mode[i] = read_signed(mut r, 6)? } }
+}
+
+priv fn Segments.read(mut s: Segments, mut r: container.BitReader) fails { container.BitError } {
+    s.on = r.read_bit()?
+    s.given = false
+    s.guessed = false
+    if !s.on { return }
+    s.given = r.read_bit()?
+    if s.given {
+        for i in 0..7u64 { s.odds[i] = read_odds(mut r)? }
+        s.guessed = r.read_bit()?
+        for i in 0..3u64 { s.guess_odds[i] = if s.guessed { read_odds(mut r)? } else { 255 } }
+    }
+    if !r.read_bit()? { return }
+    s.alone = r.read_bit()?
+    for i in 0..8u64 {
+        for k in 0..4u64 {
+            s.has[i][k] = r.read_bit()?
+            let v: i32 = 0
+            if s.has[i][k] {
+                v = r.read_bits([8u32, 6, 2, 0][k])?.to_i32()
+                if k < 2 && r.read_bit()? { v = -v }
+            }
+            s.value[i][k] = v
+        }
+    }
+}
+
+/// Reads the first head. What stays changes on the way, also if the picture turns out wrong.
+fn Head.read(data: [u8], mut k: Kept, sizes: [Option<(u32, u32)>; 8]) -> Head fails { Error, container.BitError } {
+    let r = container.BitReader.new(data)
+    let h = Head { tiles: (0, 0) }
+    if r.read_bits(2)? != 2 { fail invalid("invalid frame marker") }
+    let profile = r.read_bits(1)?
+    profile |= r.read_bits(1)? << 1
+    if profile == 3 && r.read_bit()? { fail invalid("reserved bit set after profile") }
+    if r.read_bit()? {
+        h.again = .Some(r.read_bits(3)?.to_u64())
+        return h
+    }
+    k.was_key = k.is_key
+    h.key = !r.read_bit()?
+    h.shown = r.read_bit()?
+    h.robust = r.read_bit()?
+    h.alone = h.key
+    let reset: u32 = 0
+    if h.key {
+        check_sync(mut r)?
+        h.colour = read_colour(mut r, profile)?
+        h.read_size(mut r)?
+        skip_shown_size(mut r)?
+        h.keep = 255
+    } else {
+        h.alone = !h.shown && r.read_bit()?
+        reset = if h.robust { 0 } else { r.read_bits(2)? }
+        if h.alone {
+            check_sync(mut r)?
+            h.colour = if profile > 0 { read_colour(mut r, profile)? } else { Colour { space: 1 } }
+            h.keep = r.read_bits(8)?
+            h.read_size(mut r)?
+            skip_shown_size(mut r)?
+        } else {
+            h.colour = k.colour
+            h.read_refs(mut r, sizes)?
+        }
+    }
+    if !h.robust {
+        h.keeps_odds = r.read_bit()?
+        h.learns = !r.read_bit()?
+    }
+    h.odds = r.read_bits(2)?.to_u64()
+    if h.alone || h.robust { k.restart(mut h, reset) }
+    k.smooth.read(mut r)?
+    h.step = r.read_bits(8)?.to_i32()
+    for i in 0..3u64 { h.more[i] = read_more(mut r)? }
+    h.exact = h.step == 0 && h.more == [0, 0, 0]
+    k.segments.read(mut r)?
+    let wide = (h.cols() + 7) >> 3
+    while (64u64 << h.tiles.0) < wide { h.tiles.0 += 1 }
+    while (wide >> (h.tiles.0 + 1)) >= 4 && r.read_bit()? { h.tiles.0 += 1 }
+    h.tiles.1 = r.read_bits(1)?
+    if h.tiles.1 == 1 { h.tiles.1 += r.read_bits(1)? }
+    h.second = r.read_bits(16)?.to_u64()
+    h.size = (r.position() + 7) / 8
+    if h.alone { k.colour = h.colour }
+    k.is_key = h.key
+    if h.second == 0 { fail invalid("empty compressed header") }
+    h
+}
+
+// ---------------------------------------------------------------- the second head
+
+/// Changes odds, if it says so (6.3.3 to 6.3.5).
+fn Bools.change(mut b: Bools, mut odds: u8) {
+    if !b.bit(252) { return }
+    let v: i32 = 0
+    if b.number(1) == 0 { v = b.number(4).to_i32() } else if b.number(1) == 0 { v = b.number(4).to_i32() + 16 } else if b.number(1) == 0 { v = b.number(5).to_i32() + 32 } else {
+        v = b.number(7).to_i32()
+        v = if v < 65 { v + 64 } else { v * 2 - 1 + b.number(1).to_i32() }
+    }
+    v = CHANGES[std.num.min<i32>(v, 254).to_u64()]
+    // How far from the old ones, counted from the nearer end.
+    let old = odds.to_i32() - 1
+    let near = if old * 2 <= 255 { old } else { 254 - old }
+    let new = 1 + (if v > 2 * near { v } else if v % 2 == 1 { near - (v + 1) / 2 } else { near + v / 2 })
+    odds = std.num.clamp<i32>(if old * 2 <= 255 { new } else { 256 - new }, 1, 255).to_u8()
+}
+
+/// For `count` from `at` on.
+fn Bools.change_all(mut b: Bools, mut odds: [u8; 2048], at: u64, count: u64) { for i in at..at + count { b.change(mut odds[i]) } }
+
+/// The same for moves, whose new odds are given.
+fn Bools.set_all(mut b: Bools, mut odds: [u8; 2048], at: u64, count: u64) { for i in at..at + count { if b.bit(252) { odds[i] = (b.number(7) << 1 | 1).to_u8() } } }
+
+/// Reads the second head, which changes the odds for this picture.
+fn Head.read_second(mut h: Head, data: [u8], mut odds: [u8; 2048]) {
+    let b = Bools.new(data)
+    if !h.exact {
+        h.shape = b.number(2).to_u64()
+        if h.shape == 3 { h.shape += b.number(1).to_u64() }
+    }
+    if h.shape == BLOCKS_CHOOSE { for size in 1..4u64 { for i in 0..2u64 { b.change_all(mut odds, SHAPE + (size - 1) * 6 + i * 3, size) } } }
+    for size in 0..std.num.min<u64>(h.shape, 3) + 1 {
+        if b.number(1) == 0 { continue }
+        for i in 0..4u64 {
+            // The first band has 3 states, the others 6.
+            let at = (size * 4 + i) * 108
+            b.change_all(mut odds, at, 9)
+            b.change_all(mut odds, at + 18, 90)
+        }
+    }
+    b.change_all(mut odds, SKIPPED, 3)
+    if h.alone { return }
+    b.change_all(mut odds, MOVED, 21)
+    if h.filter == BLOCKS_CHOOSE { b.change_all(mut odds, FILTER, 8) }
+    b.change_all(mut odds, OTHER, 4)
+    if h.later[2] != h.later[1] || h.later[3] != h.later[1] {
+        if b.number(1) == 1 { h.both = b.number(1).to_u64() + 1 }
+        // The one that stands alone on its side of time is always there.
+        if h.later[1] == h.later[2] {
+            h.fixed = 3
+            h.either = [1, 2]
+        } else if h.later[1] == h.later[3] {
+            h.fixed = 2
+            h.either = [1, 3]
+        } else {
+            h.fixed = 1
+            h.either = [2, 3]
+        }
+    }
+    if h.both == 2 { b.change_all(mut odds, BOTH, 5) }
+    if h.both != 1 { b.change_all(mut odds, ONE_REF, 10) }
+    if h.both != 0 { b.change_all(mut odds, BOTH_REF, 5) }
+    b.change_all(mut odds, WAY, 36)
+    b.change_all(mut odds, CUT, 48)
+    b.set_all(mut odds, JOINT, 3)
+    for i in 0..2u64 {
+        b.set_all(mut odds, SIGN + i, 1)
+        b.set_all(mut odds, CLASS + i * 10, 10)
+        b.set_all(mut odds, NEAR_BIT + i, 1)
+        b.set_all(mut odds, BITS + i * 10, 10)
+    }
+    for i in 0..2u64 {
+        b.set_all(mut odds, NEAR_PART + i * 6, 6)
+        b.set_all(mut odds, PART + i * 3, 3)
+    }
+    if h.fine {
+        for i in 0..2u64 {
+            b.set_all(mut odds, NEAR_FINE + i, 1)
+            b.set_all(mut odds, FINE + i, 1)
+        }
+    }
+}
+
+/// The pictures of a sample of a container, which can hold several (annex B).
+fn split(data: [u8]) -> Vec<container.Span> {
+    let n = data.len()
+    let whole = [container.Span { from: 0, to: n }].to_vec()
+    if n == 0 || data[n - 1] & 0xE0 != 0xC0 { return whole }
+    let last = data[n - 1]
+    let (wide, count) = ((last >> 3 & 3).to_u64() + 1, (last & 7).to_u64() + 1)
+    let index = 2 + count * wide
+    if n < index || data[n - index] != last { return whole }
+    let out: Vec<container.Span> = []
+    let (from, end) = (0u64, n - index)
+    for i in 0..count {
+        let size: u64 = 0
+        for k in 0..wide { size |= data[end + 1 + i * wide + k].to_u64() << (8 * k.to_u32()) }
+        let to = std.num.min<u64>(from + size, end)
+        out.push(container.Span { from, to })
+        if from + size > end { break }
+        from = to
+    }
+    out
+}

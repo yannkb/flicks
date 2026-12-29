@@ -1,0 +1,222 @@
+/// From frequencies to samples (8.6.2 and 8.7). Damaged numbers wrap.
+///
+/// Ported from `crates/vp9/src/transform.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// What the turns of the transforms are made of. `mix` is a * x + b * y, and `turn` that rounded to 1 of 16384.
+trait Lane {
+    fn plus(a: Self, b: Self) -> Self
+    fn minus(a: Self, b: Self) -> Self
+    fn other_way(a: Self) -> Self
+    fn mix(a: Self, x: i32, b: Self, y: i32) -> Self
+    fn round(a: Self) -> Self
+    fn turn(a: Self, x: i32, b: Self, y: i32) -> Self
+}
+
+/// 8 numbers at once.
+@derive(Copy)
+struct Eight { v: simd<i32, 8> }
+
+impl Lane for Eight {
+    @inline
+    @overflow(wrap)
+    fn plus(a: Eight, b: Eight) -> Eight { Eight { v: a.v + b.v } }
+    @inline
+    @overflow(wrap)
+    fn minus(a: Eight, b: Eight) -> Eight { Eight { v: a.v - b.v } }
+    @inline
+    @overflow(wrap)
+    fn other_way(a: Eight) -> Eight { Eight { v: std.simd.i32x8.splat(0) - a.v } }
+    @inline
+    @overflow(wrap)
+    fn mix(a: Eight, x: i32, b: Eight, y: i32) -> Eight { Eight { v: a.v * std.simd.i32x8.splat(x) + b.v * std.simd.i32x8.splat(y) } }
+    @inline
+    @overflow(wrap)
+    fn round(a: Eight) -> Eight { Eight { v: (a.v + std.simd.i32x8.splat(8192)) >> std.simd.i32x8.splat(14) } }
+    @inline
+    fn turn(a: Eight, x: i32, b: Eight, y: i32) -> Eight { Lane.round(Lane.mix(a, x, b, y)) }
+}
+
+/// One number that can be larger than 32 bits.
+@derive(Copy)
+struct Long { v: i64 }
+
+impl Lane for Long {
+    @inline
+    @overflow(wrap)
+    fn plus(a: Long, b: Long) -> Long { Long { v: a.v + b.v } }
+    @inline
+    @overflow(wrap)
+    fn minus(a: Long, b: Long) -> Long { Long { v: a.v - b.v } }
+    @inline
+    @overflow(wrap)
+    fn other_way(a: Long) -> Long { Long { v: 0 - a.v } }
+    @inline
+    @overflow(wrap)
+    fn mix(a: Long, x: i32, b: Long, y: i32) -> Long { Long { v: a.v * x.to_i64() + b.v * y.to_i64() } }
+    @inline
+    @overflow(wrap)
+    fn round(a: Long) -> Long { Long { v: (a.v + 8192) >> 14 } }
+    @inline
+    fn turn(a: Long, x: i32, b: Long, y: i32) -> Long { Lane.round(Lane.mix(a, x, b, y)) }
+}
+
+/// The other transform for 4 numbers (8.7.1.6).
+@inline
+fn other_4<T: Lane + std.Copy>(x: [T; 4]) -> [T; 4] {
+    let one = Lane.mix(x[1], 13377, x[1], 0)
+    [
+        Lane.round(Lane.plus(Lane.mix(x[0], 5283, x[2], 15212), Lane.mix(x[3], 9929, x[1], 13377)))
+        Lane.round(Lane.plus(Lane.mix(x[0], 9929, x[2], -5283), Lane.mix(x[3], -15212, x[1], 13377)))
+        Lane.round(Lane.plus(Lane.mix(x[0], 13377, x[2], -13377), Lane.mix(x[3], 13377, x[1], 0)))
+        Lane.round(Lane.minus(Lane.plus(Lane.mix(x[0], 15212, x[2], 9929), Lane.mix(x[3], -5283, x[3], 0)), one))
+    ]
+}
+
+/// The first `n` of `x`. `other` for the transform that starts at 0 on one side.
+@inline
+fn waves<T: Lane + std.Copy>(mut x: [T; 32], n: u64, other: bool) {
+    if n == 4 {
+        let y = if other { other_4([x[0], x[1], x[2], x[3]]) } else { waves_4([x[0], x[1], x[2], x[3]]) }
+        for i in 0..4u64 { x[i] = y[i] }
+    } else if n == 8 {
+        let y = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7]]
+        y = if other { other_8(y) } else { waves_8(y) }
+        for i in 0..8u64 { x[i] = y[i] }
+    } else if n == 16 {
+        let y = [x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]]
+        y = if other { other_16(y) } else { waves_16(y) }
+        for i in 0..16u64 { x[i] = y[i] }
+    } else { x = waves_32(x) }
+}
+
+fn waves_eight(mut x: [Eight; 32], n: u64, other: bool) { waves(mut x, n, other) }
+
+fn waves_long(mut x: [Long; 32], n: u64, other: bool) { waves(mut x, n, other) }
+
+/// Which transform goes along the lines and which along the columns: true for the other one.
+@derive(Copy, Eq)
+struct Kind { across: bool = false, down: bool = false }
+
+/// The numbers of a block: column by column, as many as `1 << 2 * (size + 2)`. How many came, and how many lines have some.
+@derive(Copy)
+struct Numbers { size: u64, kind: Kind, count: u64, lines: u64 }
+
+/// Below this sum of all numbers, whatever their signs, nothing in the transforms is larger than 32 bits: each step is a sum
+/// of parts of the numbers, none more than 16365 / 16384 of one, times 16384 at most.
+const SMALL_SUM: u64 = 120000
+
+/// Changes the numbers of a block, which has some, and adds them to the samples.
+@overflow(wrap)
+fn add_block(v: [i32], b: Numbers, mut out: [i16], to: u64, step: u64, bits: u32) {
+    let n = 4u64 << b.size
+    let shift = std.num.min<u64>(b.size + 4, 6).to_i32()
+    if b.count == 1 && !b.kind.across && !b.kind.down {
+        // The lowest frequency alone is the same everywhere.
+        let one = (v[0].to_i64() * 11585 + 8192) >> 14
+        let two = (one * 11585 + 8192) >> 14
+        add_same(std.num.clamp<i64>((two + (1i64 << (shift - 1).to_i64())) >> shift.to_i64(), -4095, 4095).to_i16(), n, mut out, to, step, bits)
+        return
+    }
+    if bits > 8 {
+        let sum: u64 = 0
+        for x in 0..n { for y in 0..b.lines { sum = sum + v[x * n + y].to_i64().abs().to_u64() } }
+        if sum >= SMALL_SUM {
+            add_long(v, b, n, shift, mut out, to, step, bits)
+            return
+        }
+    }
+    let (low, high) = (std.simd.i32x8.splat(-16777216), std.simd.i32x8.splat(16777216))
+    let zero = Eight { v: std.simd.i32x8.splat(0) }
+    // The lines, 8 at once.
+    let half: [i32; 1032] = [0; 1032]
+    let y: u64 = 0
+    while y < b.lines {
+        let x: [Eight; 32] = [zero; 32]
+        for k in 0..n { x[k] = Eight { v: std.simd.i32x8.min(std.simd.i32x8.max(std.simd.i32x8.load_slice(v, k * n + y), low), high) } }
+        waves_eight(mut x, n, b.kind.across)
+        let m: [i32; 256] = [0; 256]
+        for k in 0..n { std.simd.i32x8.store_slice(std.simd.i32x8.min(std.simd.i32x8.max(x[k].v, low), high), mut m, k * 8) }
+        for i in 0..std.num.min<u64>(8, b.lines - y) { for k in 0..n { half[(y + i) * n + k] = m[k * 8 + i] } }
+        y = y + 8
+    }
+    // The columns, 8 at once.
+    let most = std.simd.i32x8.splat((1i32 << bits.to_i32()) - 1)
+    let (round, down) = (std.simd.i32x8.splat(1i32 << (shift - 1)), std.simd.i32x8.splat(shift))
+    let from: u64 = 0
+    while from < n {
+        let x: [Eight; 32] = [zero; 32]
+        for k in 0..b.lines { x[k] = Eight { v: std.simd.i32x8.load_slice(half, k * n + from) } }
+        waves_eight(mut x, n, b.kind.down)
+        for k in 0..n {
+            let at = to + k * step + from
+            let more = std.simd.i32x8.min(std.simd.i32x8.max((x[k].v + round) >> down, std.simd.i32x8.splat(-4095)), std.simd.i32x8.splat(4095))
+            let sum = std.simd.i32x8.min(std.simd.i32x8.max(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(out, at)) + more, zero.v), most)
+            put(narrow(sum, sum), mut out, at, std.num.min<u64>(n, 8))
+        }
+        from = from + 8
+    }
+}
+
+/// Adds the same to all samples of a block.
+@overflow(wrap)
+fn add_same(more: i16, n: u64, mut out: [i16], to: u64, step: u64, bits: u32) {
+    let (more, most) = (std.simd.i16x16.splat(more), std.simd.i16x16.splat((1u32 << bits).to_i16() - 1))
+    for y in 0..n {
+        let x: u64 = 0
+        while x < n {
+            let at = to + y * step + x
+            put(clip(std.simd.i16x16.load_slice(out, at) + more, most), mut out, at, n - x)
+            x = x + 16
+        }
+    }
+}
+
+/// The same as `add_block` one by one, for numbers that need more than 32 bits.
+@overflow(wrap)
+fn add_long(v: [i32], b: Numbers, n: u64, shift: i32, mut out: [i16], to: u64, step: u64, bits: u32) {
+    let most: i64 = 1 << 40
+    let half: [i64; 1024] = [0; 1024]
+    for y in 0..b.lines {
+        let x: [Long; 32] = [Long { v: 0 }; 32]
+        for k in 0..n { x[k] = Long { v: v[k * n + y].to_i64() } }
+        waves_long(mut x, n, b.kind.across)
+        for k in 0..n { half[y * n + k] = std.num.clamp<i64>(x[k].v, -most, most) }
+    }
+    for c in 0..n {
+        let x: [Long; 32] = [Long { v: 0 }; 32]
+        for k in 0..b.lines { x[k] = Long { v: half[k * n + c] } }
+        waves_long(mut x, n, b.kind.down)
+        for k in 0..n {
+            let at = to + k * step + c
+            let more = std.num.clamp<i64>((std.num.clamp<i64>(x[k].v, -most, most) + (1i64 << (shift - 1).to_i64())) >> shift.to_i64(), -4095, 4095)
+            out[at] = std.num.clamp<i64>(out[at].to_i64() + more, 0, (1i64 << bits.to_i64()) - 1).to_i16()
+        }
+    }
+}
+
+/// 4 numbers of a block that loses nothing (8.7.1.10).
+@overflow(wrap)
+fn exact_4(x: [i32; 4], shift: i32) -> [i32; 4] {
+    let (a, c, d, b) = (x[0] >> shift, x[1] >> shift, x[2] >> shift, x[3] >> shift)
+    a = a + c
+    d = d - b
+    let e = (a - d) >> 1
+    b = e - b
+    c = e - c
+    [a - b, b, c, d + c]
+}
+
+/// The same as `add_block` for a block of 4x4 that loses nothing.
+@overflow(wrap)
+fn add_exact(v: [i32], mut out: [i16], to: u64, step: u64, bits: u32) {
+    let half: [[i32; 4]; 4] = [[0; 4]; 4]
+    for y in 0..4u64 { half[y] = exact_4([v[y], v[4 + y], v[8 + y], v[12 + y]], 2) }
+    for x in 0..4u64 {
+        let c = exact_4([half[0][x], half[1][x], half[2][x], half[3][x]], 0)
+        for y in 0..4u64 {
+            let at = to + y * step + x
+            out[at] = std.num.clamp<i32>(out[at].to_i32().saturating_add(c[y]), 0, (1u32 << bits).to_i32() - 1).to_i16()
+        }
+    }
+}

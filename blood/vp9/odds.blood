@@ -1,0 +1,134 @@
+/// How likely each kind of value is, how often it came, and what the next picture learns from that (8.4).
+///
+/// Ported from `crates/vp9/src/probs.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// Where the odds of each kind of value are. First those of the numbers of blocks, 3 for each: whether more come, whether it
+/// is 0, and whether it is 1. Then the size of the transform, by the largest one there can be.
+const SHAPE: u64 = 1728
+const SKIPPED: u64 = 1746
+/// How a block is moved, and with which filter.
+const MOVED: u64 = 1749
+const FILTER: u64 = 1770
+/// Whether a block is from other pictures, from two, and from which.
+const OTHER: u64 = 1778
+const BOTH: u64 = 1782
+const ONE_REF: u64 = 1787
+const BOTH_REF: u64 = 1797
+/// How a block is predicted from the same picture, and its colours.
+const WAY: u64 = 1802
+const COLOUR_WAY: u64 = 1838
+const CUT: u64 = 1928
+/// Moves: which way they go, their sign and size, and then the bits of the size, for small and for large ones.
+const JOINT: u64 = 1976
+const SIGN: u64 = 1979
+const CLASS: u64 = 1981
+const NEAR_BIT: u64 = 2001
+const BITS: u64 = 2003
+const NEAR_PART: u64 = 2023
+const PART: u64 = 2035
+const NEAR_FINE: u64 = 2041
+const FINE: u64 = 2043
+
+/// Where they are counted. For the numbers of blocks 5 each: how many were 0, 1 and larger, and how often none and more came.
+const N_SHAPE: u64 = 2880
+const N_SKIPPED: u64 = 2904
+const N_MOVED: u64 = 2910
+const N_FILTER: u64 = 2938
+const N_OTHER: u64 = 2950
+const N_BOTH: u64 = 2958
+const N_ONE_REF: u64 = 2968
+const N_BOTH_REF: u64 = 2988
+const N_WAY: u64 = 2998
+const N_COLOUR_WAY: u64 = 3038
+const N_CUT: u64 = 3138
+const N_JOINT: u64 = 3202
+const N_SIGN: u64 = 3206
+const N_CLASS: u64 = 3210
+const N_NEAR_BIT: u64 = 3232
+const N_BITS: u64 = 3236
+const N_NEAR_PART: u64 = 3276
+const N_PART: u64 = 3292
+const N_NEAR_FINE: u64 = 3300
+const N_FINE: u64 = 3304
+const N_ALL: u64 = 3308
+
+/// The trees of 9.3.1. A 0 is a value: no branch leads back to the first.
+const TREE_CUT: [i8; 6] = [0, 2, -1, 4, -2, -3]
+const TREE_WAY: [i8; 18] = [0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7]
+const TREE_SEGMENT: [i8; 14] = [2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7]
+const TREE_MOVED: [i8; 6] = [-2, 2, 0, 4, -1, -3]
+const TREE_CLASS: [i8; 20] = [0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10]
+/// For 2, 3 and 4 values. The last one is also that of the ways moves go, and of parts of a sample.
+const TREE_2: [i8; 2] = [0, -1]
+const TREE_3: [i8; 4] = [0, 2, -1, -2]
+const TREE_4: [i8; 6] = [0, 2, -1, 4, -2, -3]
+
+/// The odds after `zeros` and `ones` more came (8.4.1). `most` of them count, and then change `by` of 256 parts.
+@inline
+fn learn(old: u8, zeros: u32, ones: u32, most: u32, by: u32) -> u8 {
+    let all = zeros + ones
+    if all == 0 { return old }
+    let new = std.num.clamp<u64>((zeros.to_u64() * 256 + all.to_u64() / 2) / all.to_u64(), 1, 255).to_u32()
+    let part = by * std.num.min<u32>(all, most) / most
+    ((old.to_u32() * (256 - part) + new * part + 128) >> 8).to_u8()
+}
+
+/// The same for each branch of a tree from `i` on, whose values were counted from `n` on. Gives how often it came.
+fn learn_tree(mut odds: [u8], at: u64, tree: [i8], i: u64, counts: [u32], n: u64) -> u32 {
+    let sum: [u32; 2] = [0; 2]
+    for k in 0..2u64 {
+        let next = tree[i + k]
+        sum[k] = if next <= 0 { counts[n + (0 - next).to_u64()] } else { learn_tree(mut odds, at, tree, next.to_u64(), counts, n) }
+    }
+    odds[at + i / 2] = learn(odds[at + i / 2], sum[0], sum[1], 20, 128)
+    sum[0] + sum[1]
+}
+
+/// For `count` kinds of values with the same tree.
+fn learn_trees(mut odds: [u8], at: u64, tree: [i8], counts: [u32], n: u64, count: u64) {
+    let values = tree.len() / 2 + 1
+    for i in 0..count { learn_tree(mut odds, at + i * (values - 1), tree, 0, counts, n + i * values) }
+}
+
+/// The numbers of blocks (8.4.3).
+fn learn_numbers(mut odds: [u8], counts: [u32], by: u32) {
+    for i in 0..576u64 {
+        let (o, n) = (i * 3, i * 5)
+        odds[o] = learn(odds[o], counts[n + 3], counts[n + 4], 24, by)
+        odds[o + 1] = learn(odds[o + 1], counts[n], counts[n + 1] + counts[n + 2], 24, by)
+        odds[o + 2] = learn(odds[o + 2], counts[n + 1], counts[n + 2], 24, by)
+    }
+}
+
+/// Everything else, after a picture from others (8.4.4).
+fn learn_others(mut odds: [u8], counts: [u32], h: Head) {
+    learn_trees(mut odds, OTHER, TREE_2, counts, N_OTHER, 4)
+    learn_trees(mut odds, BOTH, TREE_2, counts, N_BOTH, 5)
+    learn_trees(mut odds, ONE_REF, TREE_2, counts, N_ONE_REF, 10)
+    learn_trees(mut odds, BOTH_REF, TREE_2, counts, N_BOTH_REF, 5)
+    learn_trees(mut odds, MOVED, TREE_MOVED, counts, N_MOVED, 7)
+    learn_trees(mut odds, WAY, TREE_WAY, counts, N_WAY, 4)
+    learn_trees(mut odds, COLOUR_WAY, TREE_WAY, counts, N_COLOUR_WAY, 10)
+    learn_trees(mut odds, CUT, TREE_CUT, counts, N_CUT, 16)
+    learn_trees(mut odds, SKIPPED, TREE_2, counts, N_SKIPPED, 3)
+    if h.filter == BLOCKS_CHOOSE { learn_trees(mut odds, FILTER, TREE_3, counts, N_FILTER, 4) }
+    if h.shape == BLOCKS_CHOOSE {
+        for i in 0..2u64 {
+            learn_tree(mut odds, SHAPE + i * 3, TREE_2, 0, counts, N_SHAPE + i * 4)
+            learn_tree(mut odds, SHAPE + 6 + i * 3, TREE_3, 0, counts, N_SHAPE + 8 + i * 4)
+            learn_tree(mut odds, SHAPE + 12 + i * 3, TREE_4, 0, counts, N_SHAPE + 16 + i * 4)
+        }
+    }
+    learn_trees(mut odds, JOINT, TREE_4, counts, N_JOINT, 1)
+    learn_trees(mut odds, SIGN, TREE_2, counts, N_SIGN, 2)
+    learn_trees(mut odds, CLASS, TREE_CLASS, counts, N_CLASS, 2)
+    learn_trees(mut odds, NEAR_BIT, TREE_2, counts, N_NEAR_BIT, 2)
+    learn_trees(mut odds, BITS, TREE_2, counts, N_BITS, 20)
+    learn_trees(mut odds, NEAR_PART, TREE_4, counts, N_NEAR_PART, 4)
+    learn_trees(mut odds, PART, TREE_4, counts, N_PART, 2)
+    if h.fine {
+        learn_trees(mut odds, NEAR_FINE, TREE_2, counts, N_NEAR_FINE, 2)
+        learn_trees(mut odds, FINE, TREE_2, counts, N_FINE, 2)
+    }
+}

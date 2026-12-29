@@ -1,0 +1,8 @@
+/// Decodes VP9 video (WebM project, version 0.6 of the specification): 8, 10 and 12 bits, 4:2:0. Ported from `crates/vp9`
+/// (FilmCraft, MIT OR Apache-2.0).
+Package {
+    name: "vp9"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }]
+}

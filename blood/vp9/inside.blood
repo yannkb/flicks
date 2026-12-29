@@ -1,0 +1,164 @@
+/// Predicts a block from the samples around it in the same picture (8.5.1).
+///
+/// Ported from `crates/vp9/src/intra.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace vp9
+
+/// A block of `n` x `n` samples in a plane: where it is in it, and which samples around it there are.
+@derive(Copy)
+struct Spot {
+    at: u64
+    step: u64
+    n: u64
+    left: bool
+    top: bool
+    /// Those above go on to the right.
+    more: bool
+    /// How many samples to the right and down there are, from the first of the block on.
+    wide: u64
+    high: u64
+    bits: u32
+}
+
+/// Where the corner is among the samples around a block. The left ones go backwards from there, those above forwards.
+const CORNER: u64 = 40
+
+@inline
+fn mean(a: i16, b: i16) -> i16 { (a + b + 1) >> 1 }
+
+@inline
+fn mean_of_3(a: i16, b: i16, c: i16) -> i16 { (a + 2 * b + c + 2) >> 2 }
+
+/// The samples around a block, with others where they are missing. 8 more after the last one are the same.
+fn around(d: [i16], s: Spot) -> [i16; 128] {
+    let e: [i16; 128] = [0; 128]
+    let base = (1u32 << (s.bits - 1)).to_i16()
+    if s.top {
+        let above = s.at - s.step
+        let there = if s.more { 2 * s.n } else { s.n }
+        for i in 0..there { e[CORNER + 1 + i] = d[above + std.num.min<u64>(i, s.wide - 1)] }
+        let last = e[CORNER + there]
+        for i in there..2 * s.n + 8 { e[CORNER + 1 + i] = last }
+        e[CORNER] = if s.left { d[above - 1] } else { base + 1 }
+    } else { for i in 0..2 * s.n + 9 { e[CORNER + i] = base - 1 } }
+    for i in 0..s.n { e[CORNER - 1 - i] = if s.left { d[s.at - 1 + std.num.min<u64>(i, s.high - 1) * s.step] } else { base + 1 } }
+    e
+}
+
+/// Writes lines that are each a part of `line`: the first from `from` on, and the next ones `by` further. With `other`, every
+/// other line is from there.
+@overflow(wrap)
+fn put_lines(line: [i16; 160], other: [i16; 160], from: u64, by: u64, mut d: [i16], s: Spot) {
+    let from = from
+    for y in 0..s.n {
+        let i: u64 = 0
+        while i < s.n {
+            put(if y & 1 == 0 { std.simd.i16x16.load_slice(line, from + i) } else { std.simd.i16x16.load_slice(other, from + i) }, mut d, s.at + y * s.step + i, s.n - i)
+            i = i + 16
+        }
+        from = from + by
+    }
+}
+
+fn put_one_value(v: i16, mut d: [i16], s: Spot) { for y in 0..s.n { std.slice.fill(mut d[s.at + y * s.step..s.at + y * s.step + s.n], v) } }
+
+/// Predicts a block in the way `way`: 0 the mean, 1 down, 2 to the right, 9 from the corner, and the others at an angle.
+@overflow(wrap)
+fn predict_inside(way: u64, mut d: [i16], s: Spot) {
+    let e = around(d, s)
+    let n = s.n
+    if way == 0 {
+        let (sum, count) = (0u32, 0u32)
+        if s.left {
+            for i in 0..n { sum = sum + e[CORNER - 1 - i].to_u32() }
+            count = count + n.to_u32()
+        }
+        if s.top {
+            for i in 0..n { sum = sum + e[CORNER + 1 + i].to_u32() }
+            count = count + n.to_u32()
+        }
+        put_one_value(if count == 0 { (1u32 << (s.bits - 1)).to_i16() } else { ((sum + count / 2) / count).to_i16() }, mut d, s)
+        return
+    }
+    if way == 2 {
+        for y in 0..n { std.slice.fill(mut d[s.at + y * s.step..s.at + y * s.step + n], e[CORNER - 1 - y]) }
+        return
+    }
+    if way == 1 || way == 9 {
+        let most = std.simd.i16x16.splat((1u32 << s.bits).to_i16() - 1)
+        for y in 0..n {
+            let more = std.simd.i16x16.splat(if way == 1 { 0 } else { e[CORNER - 1 - y] - e[CORNER] })
+            let i: u64 = 0
+            while i < n {
+                put(clip(std.simd.i16x16.load_slice(e, CORNER + 1 + i) + more, most), mut d, s.at + y * s.step + i, n - i)
+                i = i + 16
+            }
+        }
+        return
+    }
+    // The others go along lines: each line of the block is a part of one.
+    let (a, b): ([i16; 160], [i16; 160]) = ([0; 160], [0; 160])
+    let c = CORNER
+    match way {
+        3 => {
+            for i in 0..2 * n - 2 { a[i] = mean_of_3(e[c + 1 + i], e[c + 2 + i], e[c + 3 + i]) }
+            a[2 * n - 2] = e[c + 2 * n]
+            put_lines(a, a, 0, 1, mut d, s)
+        }
+        8 => {
+            // Two lines for each step to the right.
+            for i in 0..2 * n - 2 {
+                a[i] = mean(e[c + 1 + i], e[c + 2 + i])
+                b[i] = mean_of_3(e[c + 1 + i], e[c + 2 + i], e[c + 3 + i])
+            }
+            put_pairs(a, b, 0, true, mut d, s)
+        }
+        4 => {
+            for i in 0..2 * n - 1 { a[i] = mean_of_3(e[c - n + i], e[c - n + 1 + i], e[c - n + 2 + i]) }
+            put_lines(a, a, n - 1, 0 - 1, mut d, s)
+        }
+        5 => {
+            for i in 0..n {
+                a[n + i] = mean(e[c + i], e[c + 1 + i])
+                b[n + i] = mean_of_3(e[c - 1 + i], e[c + i], e[c + 1 + i])
+            }
+            // The first samples of the lines below come from the left.
+            for i in 1..n / 2 {
+                a[n - i] = mean_of_3(e[c - 2 * i], e[c + 1 - 2 * i], e[c + 2 - 2 * i])
+                b[n - i] = mean_of_3(e[c - 1 - 2 * i], e[c - 2 * i], e[c + 1 - 2 * i])
+            }
+            put_pairs(a, b, n, false, mut d, s)
+        }
+        6 => {
+            let from = 2 * n
+            for i in 0..n {
+                a[from - 2 * i] = mean(e[c - i], e[c - 1 - i])
+                a[from + 1 - 2 * i] = mean_of_3(e[c - 1 - i], e[c - i], e[c + 1 - i])
+            }
+            for i in 2..n { a[from + i] = mean_of_3(e[c - 2 + i], e[c - 1 + i], e[c + i]) }
+            put_lines(a, a, from, 0 - 2, mut d, s)
+        }
+        _ => {
+            let low = e[c - n]
+            for i in 0..n {
+                let (one, two) = (if i + 1 < n { e[c - 2 - i] } else { low }, if i + 2 < n { e[c - 3 - i] } else { low })
+                a[2 * i] = mean(e[c - 1 - i], one)
+                a[2 * i + 1] = mean_of_3(e[c - 1 - i], one, two)
+            }
+            for i in 2 * n..3 * n { a[i] = low }
+            put_lines(a, a, 0, 2, mut d, s)
+        }
+    }
+}
+
+/// Lines in pairs: one of each of `a` and `b`, from `from` on, and each pair one further on or back.
+@overflow(wrap)
+fn put_pairs(a: [i16; 160], b: [i16; 160], from: u64, on: bool, mut d: [i16], s: Spot) {
+    for y in 0..s.n {
+        let at = if on { from + y / 2 } else { from - y / 2 }
+        let i: u64 = 0
+        while i < s.n {
+            put(if y & 1 == 0 { std.simd.i16x16.load_slice(a, at + i) } else { std.simd.i16x16.load_slice(b, at + i) }, mut d, s.at + y * s.step + i, s.n - i)
+            i = i + 16
+        }
+    }
+}

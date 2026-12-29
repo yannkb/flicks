@@ -20,7 +20,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
-| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | `h264` and `hevc` done, without their draft modes, which nothing in Flicks uses |
+| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | `h264`, `hevc` and `vp9` done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
@@ -133,3 +133,17 @@ Different from Rust, only for films that can't be:
 - Where Rust stops inside of a picture and makes the rest grey (`internal error while decoding a picture`), such as for a list of no pictures, the slice fails with `reference index out of range` and what was decoded stays.
 
 `compare/pictures.py` makes and damages the films. Those that follow the grammar were made by a copy of the decoder, changed to write bits where it reads them; it isn't in this folder.
+
+VP9, against the same decoder in Rust (29/12/2026):
+
+- 50 films, made by ffmpeg or from its films with new heads (other sizes on the way, pictures that aren't shown), give the same pictures and errors with 1 and 8 threads.
+- 7,600 made-up films with random settings and noise, from 1x1 to 16384x4096, and 5,500 damaged ones give the same with one thread. None ends the program.
+- Several threads (2, 5, 8 and 64 were tried) give the same pictures as one, also in damaged films.
+- 60 pictures of 1920x1080 decode in 0.73 s with one thread (Rust 0.81) and 0.29 s with 8 (Rust 0.31). 40 pictures with 10 bits: 0.57 s (Rust 0.65) and 0.22 s (Rust 0.24). At a very high bitrate it is a tenth slower than Rust.
+- 54 made-up films and what Rust makes of them are in the tests. Of 600 random ways to break the decoder, 28 don't compile and 51 change nothing in any film tried. The tests notice the other 521, 24 of them thanks to films chosen for them.
+
+Not there: other colours than 4:2:0. Rust decodes them, but the player refuses them. Here they fail with `unsupported: only 4:2:0 video`. The size to show a picture at isn't given either, nor whether it is a key picture.
+
+The noise ends many pictures early, so rare mixes deep in a picture are tried less often than the number of films suggests.
+
+`compare/frames.py` makes and damages the films.
