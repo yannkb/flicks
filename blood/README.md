@@ -21,7 +21,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
-| 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
+| 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | |
@@ -169,3 +169,29 @@ As in Rust: data that shows the same large picture again and again gives a copy 
 The noise reaches all kinds of blocks, but mixes that only a real encoder makes are tried by the 44 films alone.
 
 `compare/obus.py` makes and damages the films.
+
+Hardware decoding and encoding (`platform`), against the same functions in Rust (29/12/2026):
+
+- 19 films made by ffmpeg, opened in 7 ways, are read, decoded and encoded again the same. Of the encoded film, one unit (SEI) of the first picture is left out: the Mac changes it on every run, also in Rust.
+- 400,000 damaged settings and the pictures of 50,000 damaged films are read the same.
+- 11,500 damaged films decode the same, and 3,500 decoded and encoded again give the same bytes. None ends the program. For that, both halves wait after each picture: otherwise even Rust differs from itself in 32 of 3,000, as the Mac finishes pictures at other moments.
+- 11 sounds at 6 rates give the same AAC, bit for bit.
+- 240 pictures of 3840x2160 with 10 bits decode in 1.4 s, as in Rust, with 25 MB of memory in both.
+- Of 524 random ways to break it, 36 don't compile and 148 change nothing in any film tried. The tests notice the other 340, 21 of them thanks to tests added for them.
+
+Drawing (`gpu`), against the same functions in Rust (29/12/2026):
+
+- 18,000 random pictures of all kinds of colours, sizes and cuts give the same errors and the same pixels, but for 136 of 169 million bytes, which are one step of 255 apart.
+- A picture of 3840x2160 takes 2.5 ms, and 3.6 to 3.7 ms with HDR, as in Rust (best of 8). Blood's times vary more.
+- Of 204 random ways to break it, 27 change nothing. The tests notice 171 of the other 177. Five of the rest move at most 42 bytes of 28 million by one step, and one writes behind the end of a buffer.
+
+Different from Rust:
+
+- `pkg/ui` shows finished pictures only. So a film is drawn into a picture of its own, in sRGB, and `draw` waits for it. Rust draws into the window, which saves one step.
+- `import` takes a picture of the decoder only, not any buffer.
+
+Not there: `permissions`, which is for Windows only, and the priority of the thread that shows the film, which belongs to the player.
+
+Tests need the hardware of a Mac with Apple silicon. Other versions of macOS could encode a little differently: the tests allow for some of that.
+
+`compare/hardware.py` makes and damages the films, `compare/colors.py` makes the pictures.

@@ -6,9 +6,9 @@ Read `README.md` first: the rules of the port, the order of the crates and what 
 
 1. **Never stops on a bad file.** 0 crashes on damaged and random input: run both halves of `compare/` on what `compare/*.py` makes.
 2. **Same result as Rust.** 0 differences on the same input, but for those listed in `README.md`: `cmp` of the two outputs.
-3. **Tests notice what breaks.** At least 95% (guess) of the breaks made on purpose that change the output fail `blood test`. Now: 40 of 42 for AC-3, all but two of more than 130 for Opus, 207 of 211 for H.264, all of 457 for H.265, all of 521 for VP9, 641 of 643 for AV1.
-4. **As fast as Rust.** At most 1.25 times its time (guess) for 10 minutes of sound, and never more than 3 times for anything: `time` of both halves. Now 0.6 to 1.1 for sound, 1.2 for H.264 with one thread and 1.4 with 8, 1.1 and 1.4 for H.265, 0.9 for VP9 with 1 or 8, 0.6 for AV1.
-5. **All of Flicks.** 24 crates in 9 steps. Now: 4 steps.
+3. **Tests notice what breaks.** At least 95% (guess) of the breaks made on purpose that change the output fail `blood test`. Now: 40 of 42 for AC-3, all but two of more than 130 for Opus, 207 of 211 for H.264, all of 457 for H.265, all of 521 for VP9, 641 of 643 for AV1, all of 340 for `platform`, 171 of 177 for `gpu`.
+4. **As fast as Rust.** At most 1.25 times its time (guess) for 10 minutes of sound, and never more than 3 times for anything: `time` of both halves. Now 0.6 to 1.1 for sound, 1.2 for H.264 with one thread and 1.4 with 8, 1.1 and 1.4 for H.265, 0.9 for VP9 with 1 or 8, 0.6 for AV1, 1.0 for hardware decoding and drawing.
+5. **All of Flicks.** 24 crates in 9 steps. Now: 5 steps, the fifth for macOS only.
 
 When they conflict, the lower number wins (confirmed by the owner on 28/12/2026).
 
