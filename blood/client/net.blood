@@ -1,0 +1,277 @@
+/// One HTTPS request per connection to a `host:port` address. A certificate for the server's own key is always taken (the
+/// server itself, at any address). Any other needs a name, and has to be valid for it under the public web roots (a
+/// tunnel or a proxy, which ends TLS: the signed `/info` probe then checks the server behind it).
+namespace client
+
+priv const SECOND: u64 = 1_000_000_000
+/// For connecting, the TLS handshake and the head of the answer together.
+priv const CONNECT_NS: u64 = 5 * SECOND
+/// How long the body may stand still. A slow line can take as long as it needs.
+priv const IDLE_NS: u64 = 10 * SECOND
+/// The largest answer. Callers ask for much less.
+pub const MAX_RESPONSE: u64 = 16 * 1024 * 1024
+/// Bytes moved at once.
+priv const PIECE: u64 = 65536
+
+priv struct Addr { host: str, port: u16 }
+
+/// `host:port` as a bare host, without the brackets of IPv6, and a port.
+priv fn split_addr(addr: str) -> Option<Addr> {
+    let Result.Ok(at) = try std.text.rfind(addr, ":") else { return .None }
+    let host = addr[0..at]
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1] }
+    let text = addr[at + 1..]
+    if text.starts_with("+") { text = text[1..] }
+    let port = digits(text)?
+    if port > 65535 { .None } else { .Some(Addr { host: host.clone(), port: port.to_u16() }) }
+}
+
+/// The `Host` header: the address without `:443`.
+pub fn host_header(addr: str) -> str { if addr.ends_with(":443") { addr[0..addr.len() - 4].clone() } else { addr.clone() } }
+
+/// The host of an address, to show.
+pub fn host_of(addr: str) -> str { if split_addr(addr) is .Some(a) { a.host.clone() } else { addr.clone() } }
+
+priv fn ip_of(host: str) -> Option<std.sys.SocketAddr> {
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) { return .Some(.V4 { ip, port: 0 }) }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(ip) { return .Some(.V6 { ip, port: 0 }) }
+    .None
+}
+
+/// Whether a certificate can be for this name: labels of letters, digits, `_` and `-`, the last not a number.
+pub fn is_dns_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 { return false }
+    let whole = name.clone()
+    if whole.ends_with(".") { whole = whole[0..whole.len() - 1].clone() }
+    let number = false
+    for label in whole.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        number = true
+        for b in std.bytes.of_str(label) {
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+            if !std.text.is_ascii_digit(b) { number = false }
+        }
+    }
+    !number
+}
+
+/// How to talk to one server: its key, and authorities to trust besides the public ones (DER certificates in a row).
+pub struct Trust { pub server: PublicKey, pub extra: Vec<u8> = [] }
+
+pub struct Request { pub method: str, pub path: str, pub authorization: str = "", pub range: str = "", pub body: Vec<u8> = [] }
+
+pub struct Response {
+    pub status: u16
+    pub body: Vec<u8>
+    /// From the end of the head to the end of the body: without the time the server took to get ready.
+    pub body_ns: u64
+}
+
+priv fn is_header_safe(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 32 || b >= 127 { return false } }
+    true
+}
+
+/// The bytes of a request, as hyper writes them.
+pub fn Request.encode(r: Request, addr: str) -> Vec<u8> fails { Error } {
+    if !r.path.starts_with("/") || r.path.contains(" ") || r.path.contains("#") { fail .BadAddress }
+    if !is_header_safe("${r.method}${r.path}$addr${r.authorization}${r.range}") { fail .BadAddress }
+    let head = "${r.method} ${r.path} HTTP/1.1\r\nhost: ${host_header(addr)}\r\n"
+    if !r.authorization.is_empty() { head.push("authorization: ${r.authorization}\r\n") }
+    if !r.range.is_empty() { head.push("range: ${r.range}\r\n") }
+    if !r.body.is_empty() { head.push("content-type: application/json\r\ncontent-length: ${r.body.len()}\r\n") }
+    head.push("\r\n")
+    let out = std.bytes.of_str(head)
+    out.push_bytes(r.body)
+    out
+}
+
+priv fn io(kind: std.sys.IoKind) -> Error { .Io { why: std.sys.IoError { kind, path: "" } } }
+
+priv fn now() -> u64 { std.sync.wait_clock_ns() }
+
+/// Waits until `fd` can be read or written.
+priv fn ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, until: u64) needs { std.sys.Poll } fails { Error } {
+    let slot = std.sync.IoSlot.new()
+    let got: Option<u32> = try {
+        let source = slot.io(fd, std.sys.Interest.of(flag))?
+        std.sync.wait_any(mut slot, [source], .Some(until))?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = try std.sync.IoSlot.close(move slot)
+            fail .Io { why: std.sys.IoError { kind, path } }
+        }
+        std.tasks.Cancelled {} => {
+            let _ = try std.sync.IoSlot.close(move slot)
+            fail .Cancelled
+        }
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    if got is .None { fail io(.TimedOut) }
+}
+
+/// The addresses of a name, asked on another thread, since the system's call can't be stopped.
+priv fn lookup(name: str, port: u16, until: u64) -> Vec<std.sys.SocketAddr> needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let raw_fd: i32 = -1
+    let handle = Native.lookup_open(name, mut raw_fd)
+    if handle == 0 { fail io(.Other { code: 0 }) }
+    defer Native.lookup_close(handle)
+    let fd = std.os.from_raw(raw_fd)
+    defer std.sys.Net.close_quiet(move fd)
+    ready(fd.borrow(), .Readable, until)?
+    let raw: Vec<u8> = Vec.filled(64 * 21, 0)
+    let n = Native.lookup_take(handle, mut raw)
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.max(n, 0).to_u64() {
+        let a = raw[i * 21..i * 21 + 21]
+        if a[0] == 4 {
+            out.push(.V4 { ip: std.sys.Ipv4Addr.from_octets([a[1], a[2], a[3], a[4]]), port })
+        } else {
+            let octets: [u8; 16] = [0; 16]
+            std.slice.copy_bytes(mut octets, a[1..17])
+            out.push(.V6 { ip: std.sys.Ipv6Addr.from_octets(octets), port, scope_id: a[17].to_u32() << 24 | a[18].to_u32() << 16 | a[19].to_u32() << 8 | a[20].to_u32() })
+        }
+    }
+    if out.is_empty() { fail .Io { why: std.sys.IoError { kind: .NotFound, path: name.clone() } } }
+    out
+}
+
+/// Tries one address after the other.
+priv fn dial(addrs: [std.sys.SocketAddr], until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let last = io(.NotFound)
+    for addr in addrs {
+        try {
+            match std.sys.Net.connect_start(addr)? {
+                .Connected { fd } => return fd
+                .InProgress { fd } => {
+                    errdefer std.sys.Net.close_quiet(move fd)
+                    ready(fd.borrow(), .Writable, until)?
+                    std.sys.Net.connect_finish(fd)?
+                    return fd
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, path } => last = .Io { why: std.sys.IoError { kind, path } }
+            // Out of time, or stopped: there is no next one.
+            Error.Io { why } => fail .Io { why }
+            _ => fail .Cancelled
+        }
+    }
+    fail last
+}
+
+/// A connection, and where the bytes stop on their way between it and TLS.
+priv linear struct Wire { fd: std.os.Fd, tls: u64, piece: Vec<u8>, bytes: std.bytes.Bytes }
+
+fn Wire.close(move w: Wire) needs { Native, std.sys.Net } {
+    let Wire { fd, tls, piece: _, bytes: _ } = move w
+    Native.tls_close(tls)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends what TLS has for the server.
+fn Wire.push(mut w: Wire, until: u64) needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        let n = Native.tls_drain(w.tls, mut w.piece)
+        if n <= 0 { return }
+        w.bytes.clear()
+        w.bytes.push_bytes(w.piece[0..n.to_u64()])
+        let from: u64 = 0
+        while from < w.bytes.len() {
+            try { from += std.sys.Net.send_from(w.fd, w.bytes, from)? } catch {
+                std.sys.IoError { kind, .. } if kind == .WouldBlock => ready(w.fd.borrow(), .Writable, until)?
+                std.sys.IoError { kind, path } => fail .Io { why: std.sys.IoError { kind, path } }
+            }
+        }
+    }
+}
+
+/// Gives TLS more from the server. False when the connection has ended.
+fn Wire.pull(mut w: Wire, until: u64) -> bool needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        // Also when there is always something to read.
+        if now() >= until { fail io(.TimedOut) }
+        w.bytes.clear()
+        try {
+            if std.sys.Net.recv_upto(w.fd, mut w.bytes, PIECE)? == 0 { return false }
+            break
+        } catch {
+            std.sys.IoError { kind, .. } if kind == .WouldBlock => ready(w.fd.borrow(), .Readable, until)?
+            std.sys.IoError { kind, path } => fail .Io { why: std.sys.IoError { kind, path } }
+        }
+    }
+    if Native.tls_feed(w.tls, w.bytes.view_of()) != 1 { fail .Tls { why: "out of memory" } }
+    true
+}
+
+priv fn Wire.why(w: Wire) -> str needs { Native } {
+    let text: Vec<u8> = Vec.filled(256, 0)
+    let n = Native.tls_why(w.tls, mut text)
+    std.text.from_utf8_slice(text[0..n]) ?? ""
+}
+
+fn Wire.handshake(mut w: Wire, until: u64) needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        let got = Native.tls_handshake(w.tls).to_i64()
+        if got == NONE || got == 1 { w.push(until)? }
+        if got == 1 { return }
+        if got != NONE {
+            // The server may as well know why, but the reason to give is this one.
+            let _ = try w.push(until)
+            fail .Tls { why: w.why() }
+        }
+        if !w.pull(until)? { fail io(.UnexpectedEof) }
+    }
+}
+
+/// Sends one request over a new connection to `addr`. The body may have `limit` bytes, and its head has to come within
+/// `head_ns`.
+pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64) -> Response needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let Option.Some(to) = split_addr(addr) else { fail .BadAddress }
+    let ip = ip_of(to.host)
+    if ip is .None && !is_dns_name(to.host) { fail .BadAddress }
+    let asked = request.encode(addr)?
+    let start = now()
+    let connected = start + CONNECT_NS
+    let addrs = match ip {
+        .Some(.V4 { ip, .. }) => [std.sys.SocketAddr.V4 { ip, port: to.port }].to_vec()
+        .Some(.V6 { ip, .. }) => [std.sys.SocketAddr.V6 { ip, port: to.port }].to_vec()
+        .None => lookup(to.host, to.port, connected)?
+    }
+    let tls = Native.tls_open(trust.server.bytes, if ip is .None { to.host } else { "" }, trust.extra)
+    if tls == 0 { fail .Tls { why: "out of memory" } }
+    let fd = try { dial(addrs, connected)? } catch {
+        e => {
+            Native.tls_close(tls)
+            fail e
+        }
+    }
+    let wire = Wire { fd, tls, piece: Vec.filled(PIECE, 0), bytes: std.bytes.Bytes.with_capacity(PIECE) }
+    defer Wire.close(move wire)
+    wire.handshake(connected)?
+    let until = start + head_ns
+    if Native.tls_write(wire.tls, asked) != 1 { fail .Tls { why: "out of memory" } }
+    wire.push(until)?
+    let reply = Reply.new(limit)
+    let began: u64 = 0
+    while !reply.done() {
+        let got = Native.tls_read(wire.tls, mut wire.piece)
+        if got > 0 {
+            let (was, had) = (reply.has_head(), reply.body.len())
+            reply.feed(wire.piece[0..got.to_u64()])?
+            if reply.has_head() && !was { began = now() }
+            if reply.has_head() && (!was || reply.body.len() > had) { until = now() + IDLE_NS }
+        } else if got == NONE {
+            // Keys can change on the way, which needs an answer.
+            wire.push(until)?
+            if !wire.pull(until)? { fail broken("connection closed before the answer was whole") }
+        } else if got == ENDED {
+            reply.end()?
+        } else {
+            fail broken(wire.why())
+        }
+    }
+    Native.tls_end(wire.tls)
+    let _ = try wire.push(now())
+    Response { status: reply.status, body: reply.body, body_ns: now() - began }
+}

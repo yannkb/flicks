@@ -1,0 +1,421 @@
+/// Films copied to this device, in the background and in pieces, so that a stop or a restart loses nothing. Each has a
+/// small record (`<id>.json`) beside its unfinished file (`<id>.part`) in `downloads/` in the data folder. A finished copy
+/// has to have the size and the hash of the catalog before it gets its real name. Progress made while its server is out of
+/// reach is kept here, until `Downloads.sync` sends it.
+namespace client
+
+/// In the data folder.
+pub const DOWNLOADS_DIR: str = "downloads"
+/// Progress that waits for its server.
+priv const PROGRESS_FILE: str = "progress.json"
+/// What a finished file may end in.
+priv const EXTENSIONS: [str; 6] = ["mkv", "webm", "mp4", "m4v", "mov", "ts"]
+/// Bytes of one request, and so how soon a stop is noticed.
+priv const PART: u64 = 2 * 1024 * 1024
+/// Between two looks at whether a task has stopped.
+priv const TURN: std.time.Duration = std.time.Duration { ns: 2_000_000 }
+
+@derive(Eq, Show)
+pub enum State {
+    Downloading
+    /// Also one that a restart stopped.
+    Paused
+    /// Checked: `Downloads.local_path` has it.
+    Complete
+    /// Stopped with this message. `Downloads.start` goes on from the bytes that are there.
+    Failed { why: str }
+}
+
+@derive(std.Json)
+priv struct Failure { @std.Json(rename: "Failed") why: str }
+
+/// As Rust writes it, so that downloads from before go on.
+priv fn State.to_json(s: State) -> str {
+    match s { .Downloading => "\"Downloading\"", .Paused => "\"Paused\"", .Complete => "\"Complete\"", .Failed { why } => std.json.encode(Failure { why: why.clone() }) }
+}
+
+priv fn State.from_json(text: str) -> Option<State> {
+    match text {
+        "\"Downloading\"" => .Some(.Downloading)
+        "\"Paused\"" => .Some(.Paused)
+        "\"Complete\"" => .Some(.Complete)
+        _ => if (try std.json.decode<Failure>(text)) is .Ok(f) { .Some(.Failed { why: f.why.clone() }) } else { .None }
+    }
+}
+
+@derive(std.Json)
+priv struct RawRecord { server: str, server_name: str, item: Item, @std.Json(raw) state: str }
+
+priv struct Record { server: str, server_name: str, item: Item, state: State }
+
+/// One download, to show.
+@derive(Eq, Show)
+pub struct Download {
+    /// The server's key, and its name when this was started.
+    pub server: str
+    pub server_name: str
+    /// `size` is the whole.
+    pub item: Item
+    pub state: State
+    /// Bytes that are there.
+    pub done: u64
+}
+
+@derive(Copy, Eq)
+priv enum Stop { No, Pause, Remove }
+
+@derive(Copy)
+priv struct Job {
+    done: u64 = 0
+    stop: Stop = .No
+    ticket: u64
+}
+
+priv struct Jobs {
+    by_base: std.Map<str, Job>
+    /// The ticket that a task works on. It can still be an old one when the download was started again.
+    working: std.Map<str, u64>
+    tickets: u64 = 0
+}
+
+/// It only counts while the job has the same ticket.
+priv struct Work { ticket: u64, base: str, connection: Connection, record: Record }
+
+@derive(std.Json, Eq)
+priv struct Pending { server: str, file: i64, progress: Progress }
+
+/// The downloads of this device. They only move while `Downloads.run` does. Has to end with `close`.
+pub struct Downloads {
+    priv dir: str
+    priv jobs: std.sync.Mutex<Jobs>
+    priv queue: std.sync.Channel<Work>
+    /// One for each in `queue`, sent after it: a task can't be given its work, so it takes it itself.
+    priv ready: std.sync.Channel<u8>
+    /// Held while the file of waiting progress changes.
+    priv pending: std.sync.Mutex<u8>
+}
+
+/// Opens `downloads/` in the data folder.
+pub fn Downloads.open(data_dir: str) -> Downloads needs { std.sys.Fs } fails { Error } {
+    let dir = "$data_dir/$DOWNLOADS_DIR"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail of_io(e) }
+    Downloads { dir, jobs: std.sync.Mutex.new(Jobs { by_base: std.Map.new(), working: std.Map.new() }), queue: std.sync.Channel.unbounded<Work>(), ready: std.sync.Channel.unbounded<u8>(), pending: std.sync.Mutex.new(0u8) }
+}
+
+/// Downloads what `start` asks for, until `stop`. Give it a task of its own.
+pub fn Downloads.run(d: Downloads) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try d.ready.recv()) is .Ok(_) { tasks.push_linear(fork { d.work() }) }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Ends `run`. What is there stays, and goes on with a later `start`.
+pub fn Downloads.stop(d: Downloads) { d.ready.close() }
+
+pub fn Downloads.close(move d: Downloads) {
+    let Downloads { dir: _, jobs, queue, ready, pending } = move d
+    let _ = std.sync.Mutex.into_inner(move jobs)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move ready)
+    let _ = std.sync.Mutex.into_inner(move pending)
+}
+
+/// Starts to download a copy from its server, or goes on with one. Nothing happens when it runs already or is there.
+pub fn Downloads.start(d: Downloads, connection: Connection, source: Source) needs { std.sys.Fs } fails { Error } {
+    let base = base_of(source.server, source.item.id)
+    let record = Record { server: source.server.clone(), server_name: source.server_name.clone(), item: source.item.clone(), state: .Downloading }
+    d.jobs.with({ mut jobs =>
+        if jobs.by_base.lookup(base) is .Some(job) && job.stop == .No || d.complete_copy(source) is .Some(_) { return }
+        // The server has another file by now: start over.
+        if d.read(base) is .Some(old) && !same_file(old.item, source.item) {
+            remove_file(d.complete(base, old.item))?
+            remove_file(d.part(base))?
+        }
+        write_record(d.record(base), record)?
+        jobs.tickets += 1
+        jobs.by_base.insert(base.clone(), Job { ticket: jobs.tickets })
+        let _ = d.queue.send(Work { ticket: jobs.tickets, base: base.clone(), connection: connection.clone(), record: record.clone() })
+        // After `stop` nobody comes for it.
+        if d.ready.send(0) is .Err(_) { let _ = jobs.by_base.remove(base) }
+    })
+}
+
+/// Asks a download to stop and waits until it has.
+priv fn Downloads.halt(d: Downloads, base: str, why: Stop) needs { std.sys.Clock } {
+    let last = d.jobs.with { mut jobs =>
+        if jobs.by_base.lookup(base) is .Some(job) {
+            if jobs.working.lookup(base) == Option.Some(job.ticket) { jobs.by_base.insert(base.clone(), Job { stop: why, ..job }) } else { let _ = jobs.by_base.remove(base) }
+        }
+        jobs.tickets
+    }
+    // Not for a later one: it may be started again meanwhile.
+    while (d.jobs.with { mut jobs => jobs.working.lookup(base) is .Some(ticket) && ticket <= last }) { std.sys.Clock.sleep(TURN) }
+}
+
+/// Stops a download. What is there stays, for `start` to go on with.
+pub fn Downloads.pause(d: Downloads, server: str, file: i64) needs { std.sys.Clock } { d.halt(base_of(server, file), .Pause) }
+
+/// Stops a download and deletes all of it.
+pub fn Downloads.remove(d: Downloads, server: str, file: i64) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let base = base_of(server, file)
+    d.halt(base, .Remove)
+    if d.read(base) is .Some(record) { remove_file(d.complete(base, record.item))? }
+    remove_file(d.part(base))?
+    remove_file(d.record(base))?
+}
+
+/// All downloads, by title.
+pub fn Downloads.list(d: Downloads) -> Vec<Download> needs { std.sys.Fs } {
+    let found: Vec<Option<Download>> = []
+    let order: Vec<Place> = []
+    for entry in std.sys.Fs.list(d.dir) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let base = entry.name[0..entry.name.len() - 5].clone()
+        // Waiting progress isn't a record, so it reads as none.
+        let Option.Some(x) = d.look(base) else { continue }
+        let item = x.item
+        order.push(Place { title: lower(item.title), season: item.season, episode: item.episode, id: item.id, at: found.len() })
+        found.push(.Some(x))
+    }
+    order.sort()
+    let out: Vec<Download> = []
+    for o in order { if std.mem.take(mut found[o.at]) is .Some(x) { out.push(x) } }
+    out
+}
+
+pub fn Downloads.get(d: Downloads, server: str, file: i64) -> Option<Download> needs { std.sys.Fs } {
+    d.look(base_of(server, file))
+}
+
+/// The checked copy of a file, if there is one.
+pub fn Downloads.local_file(d: Downloads, server: str, file: i64) -> Option<str> needs { std.sys.Fs } {
+    let base = base_of(server, file)
+    d.complete_file(base, d.read(base)?)
+}
+
+/// The checked copy of any of the title's files, to play instead of asking a server.
+pub fn Downloads.local_path(d: Downloads, title: Title) -> Option<str> needs { std.sys.Fs } {
+    for s in title.sources { if d.complete_copy(s) is .Some(path) { return .Some(path) } }
+    .None
+}
+
+/// Keeps progress to send later, only the newest for each file. A time ahead of this clock counts as now, so that no
+/// server refuses it.
+pub fn Downloads.set_progress(d: Downloads, server: str, file: i64, progress: Progress) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    let p = Progress { updated_at: std.num.min(progress.updated_at, now_ms()), ..progress }
+    d.pending.with({ mut _held =>
+        let list = d.load_pending()
+        match list.find_index({ x => x.server == server && x.file == file }) {
+            .Some(at) => if list[at].progress.updated_at <= p.updated_at { list[at].progress = p }
+            .None => list.push(Pending { server: server.clone(), file, progress: p })
+        }
+        write_private("${d.dir}/$PROGRESS_FILE", std.json.encode(list))?
+    })
+}
+
+/// Where to go on in a title: its progress, or what waits here when that is newer.
+pub fn Downloads.progress(d: Downloads, title: Title) -> Option<Progress> needs { std.sys.Fs } {
+    let list = d.read_pending()
+    let out: Option<Progress> = .None
+    for s in title.sources { for p in list { if p.is_for(s) { out = newer(out, .Some(p.progress)) } } }
+    newer(out, title.progress)
+}
+
+/// Sends waiting progress to every copy of its title that the last refresh reached, and tells how many it sent. What no
+/// server took goes on waiting. What is for a file that its server doesn't have any more is dropped.
+pub fn Downloads.sync(d: Downloads, mut library: Library) -> u64 needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sent: u64 = 0
+    for p in d.read_pending() {
+        let done = match library.titles.find_index({ t => t.sources.any { s => p.is_for(s) } }) {
+            .Some(at) => {
+                let key = library.titles[at].key.clone()
+                try {
+                    library.set_progress(key, Progress { updated_at: std.num.min(p.progress.updated_at, now_ms()), ..p.progress })?
+                    sent += 1
+                    true
+                } catch {
+                    Error.Status { code, .. } => code == 404
+                    _ => false
+                }
+            }
+            .None => library.connection(p.server) is .Some(_)
+        }
+        if done {
+            d.pending.with({ mut _held =>
+                let list = d.load_pending()
+                list.retain { x => x != p }
+                write_private("${d.dir}/$PROGRESS_FILE", std.json.encode(list))?
+            })
+        }
+    }
+    sent
+}
+
+priv fn Pending.is_for(p: Pending, s: Source) -> bool { p.server == s.server && p.file == s.item.id }
+
+fn Downloads.read_pending(d: Downloads) -> Vec<Pending> needs { std.sys.Fs } { d.pending.with { mut _held => d.load_pending() } }
+
+priv fn Downloads.load_pending(d: Downloads) -> Vec<Pending> needs { std.sys.Fs } {
+    try { std.json.decode_bytes<Vec<Pending>>(std.sys.Fs.read("${d.dir}/$PROGRESS_FILE")?)? } catch {
+        std.sys.IoError { .. } => []
+        std.json.Bad { .. } => []
+    }
+}
+
+priv fn Downloads.record(d: Downloads, base: str) -> str { "${d.dir}/$base.json" }
+
+priv fn Downloads.part(d: Downloads, base: str) -> str { "${d.dir}/$base.part" }
+
+/// Where the finished file goes. A server can't choose an ending of its own, so it can't replace the record.
+priv fn Downloads.complete(d: Downloads, base: str, item: Item) -> str {
+    let container = std.text.ascii_lower_str(item.container)
+    for e in EXTENSIONS { if e == container { return "${d.dir}/$base.$container" } }
+    "${d.dir}/$base.bin"
+}
+
+priv fn Downloads.read(d: Downloads, base: str) -> Option<Record> needs { std.sys.Fs } {
+    let raw = try { std.json.decode_bytes<RawRecord>(std.sys.Fs.read(d.record(base))?)? } catch {
+        std.sys.IoError { .. } => return .None
+        std.json.Bad { .. } => return .None
+    }
+    let RawRecord { server, server_name, item, state } = raw
+    .Some(Record { server, server_name, item, state: State.from_json(state)? })
+}
+
+priv fn write_record(path: str, r: Record) needs { std.sys.Fs } fails { Error } {
+    let raw = RawRecord { server: r.server.clone(), server_name: r.server_name.clone(), item: r.item.clone(), state: r.state.to_json() }
+    write_private(path, std.json.encode(raw))?
+}
+
+/// The size of a file, or `None` when there is none.
+priv fn size_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) { .Some(stat.len) } else { .None }
+}
+
+priv fn Downloads.complete_file(d: Downloads, base: str, record: Record) -> Option<str> needs { std.sys.Fs } {
+    let path = d.complete(base, record.item)
+    if record.state == .Complete && size_of(path) == Option.Some(record.item.size) { .Some(path) } else { .None }
+}
+
+/// The finished file, if it still is what the server has.
+priv fn Downloads.complete_copy(d: Downloads, s: Source) -> Option<str> needs { std.sys.Fs } {
+    let base = base_of(s.server, s.item.id)
+    let record = d.read(base)?
+    if same_file(record.item, s.item) { d.complete_file(base, record) } else { .None }
+}
+
+priv fn Downloads.look(d: Downloads, base: str) -> Option<Download> needs { std.sys.Fs } {
+    // The record and the job at the same moment: a task that ends changes both.
+    let (record, job, working) = d.jobs.with { mut jobs => (d.read(base), jobs.by_base.lookup(base), jobs.working.lookup(base)) }
+    let r = record?
+    let going = r.state == .Downloading && job is .Some(_)
+    let there = size_of(d.part(base)) ?? 0
+    let done = if r.state == .Complete { r.item.size } else if job is .Some(job) && going && working == Option.Some(job.ticket) { job.done } else { there }
+    let state: State = if r.state == .Downloading && !going { .Paused } else { r.state.clone() }
+    .Some(Download { server: r.server.clone(), server_name: r.server_name.clone(), item: r.item.clone(), state, done })
+}
+
+/// Whether two entries are the same bytes.
+priv fn same_file(a: Item, b: Item) -> bool { a.size == b.size && std.text.ascii_lower_str(a.oshash) == std.text.ascii_lower_str(b.oshash) }
+
+/// The name of a download's files: the server, as a hash since its key is long, and the file.
+priv fn base_of(server: str, file: i64) -> str { "${std.enc.hex_str(std.crypto.sha256(server)[0..6])}-$file" }
+
+/// One piece of work, if there is any.
+fn Downloads.work(d: Downloads) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let Result.Ok(work) = d.queue.try_recv() else { return }
+    while true {
+        // `None`: an old task still has the file.
+        let mine: Option<bool> = d.jobs.with { mut jobs =>
+            // It may have been stopped, and even started again, before its turn.
+            if !jobs.has(work) { return .Some(false) }
+            if jobs.working.contains(work.base) { return .None }
+            jobs.working.insert(work.base.clone(), work.ticket)
+            .Some(true)
+        }
+        if mine is .Some(mine) { if mine { break } else { return } }
+        std.sys.Clock.sleep(TURN)
+    }
+    let state: Option<State> = try { .Some(if d.fetch(work)? { .Complete } else { .Paused }) } catch {
+        // `run` ends: as after a crash, the next `start` goes on.
+        Error.Cancelled => .None
+        e => .Some(.Failed { why: e.message() })
+    }
+    d.jobs.with { mut jobs =>
+        if jobs.has(work) {
+            let removed = jobs.by_base.lookup(work.base) is .Some(job) && job.stop == .Remove
+            if state is .Some(state) && !(state == .Paused && removed) { let _ = try write_record(d.record(work.base), Record { state, ..work.record.clone() }) }
+            let _ = jobs.by_base.remove(work.base)
+        }
+        let _ = jobs.working.remove(work.base)
+    }
+}
+
+/// Whether this work still counts.
+priv fn Jobs.has(j: Jobs, w: Work) -> bool { j.by_base.lookup(w.base) is .Some(job) && job.ticket == w.ticket }
+
+priv fn refused(why: str) -> Error { .Io { why: std.sys.IoError { kind: .Invalid, path: why.clone() } } }
+
+/// Goes on from the end of the unfinished file, then checks it and gives it its name. False when it was asked to stop.
+priv fn Downloads.fetch(d: Downloads, work: Work) -> bool needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let item = work.record.item
+    let path = d.part(work.base)
+    let hash = try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let done = std.sys.Fs.size(fd)?
+        if done > item.size {
+            std.sys.Fs.truncate(fd, 0)?
+            done = 0
+        }
+        while true {
+            let stop = d.jobs.with { mut jobs =>
+                let Option.Some(job) = jobs.by_base.lookup(work.base) else { return true }
+                if job.ticket != work.ticket { return true }
+                jobs.by_base.insert(work.base.clone(), Job { done, ..job })
+                job.stop != .No && done < item.size
+            }
+            if stop { return false }
+            if done >= item.size { break }
+            let end = std.num.min(done.saturating_add(PART), item.size)
+            let bytes = work.connection.read(item.id, done, end - 1)?
+            if bytes.len() != end - done { fail refused("the server sent less than asked for; the file may have changed there") }
+            let _ = std.sys.Fs.write_at(fd, done, bytes)?
+            done = end
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+        oshash(fd, item.size)?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { why: std.sys.IoError { kind, path } }
+        e => fail e
+    }
+    if hash != std.text.ascii_lower_str(item.oshash) {
+        remove_file(path)?
+        fail refused("the copy doesn't match the server's hash; deleted")
+    }
+    try { std.sys.Fs.rename(path, d.complete(work.base, item))? } catch { e => fail of_io(e) }
+    true
+}
+
+/// The hash of OpenSubtitles, as in the catalog: the size and every 8 bytes of the first and the last 64 KiB, added up.
+priv fn oshash(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.num.min(size, 65536)
+    let hash = size
+    for start in [0u64, size - n] {
+        let r = std.bytes.Reader.new(std.sys.Fs.read_exact_at(fd, start, n)?)
+        while r.u64_le() is .Some(word) { hash = hash.wrapping_add(word) }
+    }
+    let out = ""
+    std.text.push_hex_u64(mut out, hash, 16)
+    out
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => {}
+        e => fail of_io(e)
+    }
+}

@@ -1,0 +1,18 @@
+/// The apps' side of the protocol: this device's key, the servers it is paired with, signed requests, the library
+/// merged from every server, and downloads. Ported from `crates/client`, whose rights stay with Anomaly.
+/// `../scripts/awslc.sh` puts AWS-LC into `vendor` first.
+Package {
+    name: "client"
+    caps: []
+    test_caps: [.Scheduler, .Net, .Fs, .Env, .Random, .Clock]
+    ffi: Ffi {
+        symbols: ["cl_*"]
+        common: Link {
+            c_sources: ["native/keys.c", "native/tls.c", "native/system.c"]
+            include_dirs: ["native", "vendor/awslc/include"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-DBORINGSSL_PREFIX=anomaly_awslc"]
+            lib_dirs: ["vendor/awslc/lib"]
+            libs: ["anomaly_awslc_ssl", "anomaly_awslc_crypto"]
+        }
+    }
+}

@@ -47,3 +47,19 @@ Licensed under the SIL Open Font License, Version 1.1. Licence text: licenses/In
 
 Used in: assets/brand/wordmark.svg and assets/brand/lockup.svg, whose "flicks" letters are
 glyph outlines converted from the font (no font file is shipped).
+
+------------------------------------------------------------------------------------------------
+webpki-root-certs 1.0.11 (https://github.com/rustls/webpki-roots), Mozilla's list of authorities
+Licensed under the Community Data License Agreement - Permissive, Version 2.0.
+Licence text: licenses/webpki-root-certs-LICENSE-CDLA-Permissive-2.0.
+
+Used in: blood/client/roots.der, the certificates in a row. Changes: without TUBITAK's root, which
+the list limits to names in .tr.
+
+------------------------------------------------------------------------------------------------
+AWS-LC 5.19.0-1 (https://github.com/aws/aws-lc)
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Licensed under the Apache License, Version 2.0, the ISC License and others, by file.
+Licence texts: licenses/aws-lc-LICENSE.
+
+Linked into what is built from blood/client. Not in this repository: blood/scripts/awslc.sh fetches it.

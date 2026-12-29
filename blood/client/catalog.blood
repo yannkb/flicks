@@ -1,0 +1,62 @@
+/// What a server says about its films.
+namespace client
+
+/// A server this device is paired with.
+@derive(std.Json, Eq, Show)
+pub struct Server {
+    /// Its public key as text.
+    pub key: str
+    /// What it calls itself, or the host it was reached at when that isn't fit to show.
+    pub name: str
+    /// `host:port` each, all tried on every connect.
+    pub addrs: Vec<str>
+    /// Whose device this is there.
+    pub user: str
+    pub admin: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Entry { pub item: Item, pub progress: Option<Progress> }
+
+/// One file.
+@derive(std.Json, Eq, Show)
+pub struct Item {
+    pub category: Option<str> = .None
+    pub tags: Vec<str> = []
+    pub manual_override: bool = false
+    pub media_type: str = ""
+    pub folder_id: Option<i64> = .None
+    pub id: i64
+    pub title: str
+    pub year: Option<u16> = .None
+    pub season: Option<u16> = .None
+    pub episode: Option<u16> = .None
+    pub episode_end: Option<u16> = .None
+    pub edition: Option<str> = .None
+    pub tmdb_id: Option<u64> = .None
+    /// `movie` or `tv`.
+    pub tmdb_media: Option<str> = .None
+    /// Names for `Connection.artwork`, as are the next three.
+    pub poster: Option<str> = .None
+    pub backdrop: Option<str> = .None
+    pub still: Option<str> = .None
+    pub logo: Option<str> = .None
+    pub overview: Option<str> = .None
+    pub episode_title: Option<str> = .None
+    pub episode_overview: Option<str> = .None
+    /// Unix seconds.
+    pub added_at: i64
+    pub size: u64
+    pub oshash: str
+    pub container: str
+    pub duration_ms: Option<u64> = .None
+    pub video_codec: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    /// `hdr10` or `hlg`.
+    pub hdr: Option<str> = .None
+}
+
+/// Where someone is in a film: both times in milliseconds, the second since 1970.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Progress { pub position: i64, pub played: bool, pub updated_at: i64 }

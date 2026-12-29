@@ -1,0 +1,352 @@
+/// Reads the answer to one HTTP/1.1 request from the bytes as they come. It takes and refuses what hyper 1.12 does.
+namespace client
+
+/// The most fields of a head, or of the end of a body in chunks.
+priv const MAX_FIELDS: u64 = 100
+priv const MAX_HEAD: u64 = 8192 + 4096 * 100
+/// Of all text after the sizes of chunks, and of the fields after the last chunk.
+priv const MAX_EXTRA: u64 = 16384
+
+priv enum Framing { Empty, Sized { len: u64 }, Chunked, UntilEnd }
+
+priv struct Head { len: u64, status: u16, framing: Framing }
+
+@derive(Copy)
+priv enum Chunk { Start, Size, Space, Extension, SizeLf, Data, DataCr, DataLf, Trailer, TrailerLf, EndCr, EndLf }
+
+priv enum Stage { Head, Sized { left: u64 }, UntilEnd, Chunked { at: Chunk }, Done }
+
+pub struct Reply {
+    pub status: u16 = 0
+    pub body: Vec<u8> = []
+    priv limit: u64
+    priv stage: Stage = .Head
+    /// The head while it isn't whole, then the fields after the last chunk.
+    priv kept: Vec<u8> = []
+    /// How much of `kept` was looked at.
+    priv seen: u64 = 0
+    /// What is left of this chunk.
+    priv left: u64 = 0
+    priv extra: u64 = 0
+    priv fields: u64 = 0
+}
+
+/// `limit` is the most bytes that the body may have.
+pub fn Reply.new(limit: u64) -> Reply { Reply { limit } }
+
+pub fn Reply.done(r: Reply) -> bool { r.stage is .Done }
+
+pub fn Reply.has_head(r: Reply) -> bool { !(r.stage is .Head) }
+
+priv fn broken(why: str) -> Error { .Http { why: why.clone() } }
+
+pub fn Reply.feed(mut r: Reply, data: [u8]) fails { Error } {
+    let rest = data
+    if r.stage is .Head {
+        r.kept.push_bytes(data)
+        let Option.Some(used) = r.read_head()? else { return }
+        // What came after the head belongs to the body.
+        rest = data[data.len() - (r.kept.len() - used)..]
+        r.kept.clear()
+    }
+    r.read_body(rest)?
+}
+
+/// The server ended the connection the way it should.
+pub fn Reply.end(mut r: Reply) fails { Error } {
+    match r.stage {
+        .Done => {}
+        .UntilEnd => r.stage = .Done
+        _ => fail broken("connection closed before the answer was whole")
+    }
+}
+
+/// Whether the bytes from three before `seen` on have the end of a line and an empty one.
+priv fn has_end(d: [u8], seen: u64) -> bool {
+    for i in seen.saturating_sub(3)..d.len() {
+        if d[i] != '\n' { continue }
+        if i + 1 < d.len() && d[i + 1] == '\n' || i + 2 < d.len() && d[i + 1] == '\r' && d[i + 2] == '\n' { return true }
+    }
+    false
+}
+
+/// The length of the head, answers "not yet" (1xx) before it included, once it is whole.
+priv fn Reply.read_head(mut r: Reply) -> Option<u64> fails { Error } {
+    let from: u64 = 0
+    // Reading a head again for each byte that comes would be slow.
+    if r.seen > 0 && !has_end(r.kept, r.seen) {
+        if r.kept.len() >= MAX_HEAD { fail broken("the head is too large") }
+        r.seen = r.kept.len()
+        return .None
+    }
+    while from < r.kept.len() {
+        let Option.Some(head) = parse_head(r.kept[from..])? else { break }
+        from += head.len
+        if head.status >= 100 && head.status < 200 && head.status != 101 { continue }
+        r.status = head.status
+        match head.framing {
+            .Empty => r.stage = .Done
+            .Sized { len } => {
+                if len > r.limit { fail .BadResponse }
+                r.stage = if len == 0 { .Done } else { .Sized { left: len } }
+                r.body = Vec.with_capacity(len)
+            }
+            .UntilEnd => r.stage = .UntilEnd
+            .Chunked => r.stage = .Chunked { at: .Start }
+        }
+        return .Some(from)
+    }
+    if from > 0 {
+        let rest = r.kept[from..].to_vec()
+        r.kept = rest
+    }
+    if r.kept.len() >= MAX_HEAD { fail broken("the head is too large") }
+    r.seen = r.kept.len()
+    .None
+}
+
+priv fn Reply.keep(mut r: Reply, data: [u8]) fails { Error } {
+    if r.body.len() + data.len() > r.limit { fail .BadResponse }
+    r.body.push_bytes(data)
+}
+
+priv fn Reply.read_body(mut r: Reply, data: [u8]) fails { Error } {
+    match r.stage {
+        .Head | .Done => {}
+        .UntilEnd => r.keep(data)?
+        .Sized { left } => {
+            let n = std.num.min(left, data.len())
+            r.keep(data[0..n])?
+            r.stage = if n == left { .Done } else { .Sized { left: left - n } }
+        }
+        .Chunked { at } => {
+            let state = at
+            let i: u64 = 0
+            while i < data.len() {
+                if state is .Data {
+                    let n = std.num.min(r.left, data.len() - i)
+                    r.keep(data[i..i + n])?
+                    r.left -= n
+                    i += n
+                    if r.left == 0 { state = .DataCr }
+                    continue
+                }
+                let b = data[i]
+                i += 1
+                if state is .EndLf {
+                    if b != '\n' { fail broken("no end after the last chunk") }
+                    if !r.kept.is_empty() {
+                        r.kept.push(b)
+                        if r.kept.len() >= MAX_EXTRA { fail broken("too much after the last chunk") }
+                        let Option.Some(_) = parse_fields(r.kept, 0, r.fields)? else { fail broken("a field after the last chunk is cut") }
+                    }
+                    r.stage = .Done
+                    return
+                }
+                state = r.step(state, b)?
+            }
+            r.stage = .Chunked { at: state }
+        }
+    }
+}
+
+priv fn hex(b: u8) -> Option<u64> {
+    match b {
+        _ if b >= '0' && b <= '9' => .Some((b - '0').to_u64())
+        _ if b >= 'a' && b <= 'f' => .Some((b - 'a').to_u64() + 10)
+        _ if b >= 'A' && b <= 'F' => .Some((b - 'A').to_u64() + 10)
+        _ => .None
+    }
+}
+
+/// One byte around the chunks. `.Data` and `.EndLf` are read by `read_body`.
+priv fn Reply.step(mut r: Reply, state: Chunk, b: u8) -> Chunk fails { Error } {
+    match state {
+        .Start | .Size => {
+            if hex(b) is .Some(digit) {
+                let size = if state is .Start { 0u64 } else { r.left }
+                if size >> 60 != 0 { fail broken("a chunk is too large") }
+                r.left = size << 4 | digit
+                return .Size
+            }
+            if state is .Start { fail broken("a chunk has no size") }
+            after_size(b)?
+        }
+        .Space => after_size(b)?
+        .Extension => {
+            if b == '\r' { return .SizeLf }
+            r.extra += 1
+            if b == '\n' || r.extra >= MAX_EXTRA { fail broken("bad text after the size of a chunk") }
+            .Extension
+        }
+        .SizeLf => if b != '\n' { fail broken("bad size of a chunk") } else if r.left == 0 { .EndCr } else { .Data }
+        .DataCr => if b == '\r' { .DataLf } else { fail broken("a chunk is longer than its size") }
+        .DataLf => if b == '\n' { .Start } else { fail broken("a chunk is longer than its size") }
+        .EndCr | .Trailer => {
+            // With nothing kept, this is the end of the last line rather than a field.
+            if state is .Trailer || b != '\r' || !r.kept.is_empty() {
+                r.kept.push(b)
+                if r.kept.len() >= MAX_EXTRA { fail broken("too much after the last chunk") }
+            }
+            if state is .EndCr { if b == '\r' { .EndLf } else { .Trailer } } else if b == '\r' { .TrailerLf } else { .Trailer }
+        }
+        .TrailerLf => {
+            if b != '\n' { fail broken("bad field after the last chunk") }
+            if r.fields >= MAX_FIELDS { fail broken("too many fields after the last chunk") }
+            r.fields += 1
+            r.kept.push(b)
+            if r.kept.len() >= MAX_EXTRA { fail broken("too much after the last chunk") }
+            .EndCr
+        }
+        .Data | .EndLf => state
+    }
+}
+
+priv fn after_size(b: u8) -> Chunk fails { Error } {
+    match b {
+        ' ' | '\t' => .Space
+        ';' => .Extension
+        '\r' => .SizeLf
+        _ => fail broken("bad size of a chunk")
+    }
+}
+
+priv fn is_token(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+        _ => false
+    }
+}
+
+/// Text of a field or after the status.
+priv fn is_text(b: u8) -> bool { b == '\t' || b >= 32 && b != 127 }
+
+@derive(Copy)
+priv struct Field { name: u64, name_end: u64, value: u64, value_end: u64 }
+
+priv struct Fields { list: Vec<Field>, end: u64 }
+
+/// The place after the end of the line at `at`, or `None` when more is needed to tell.
+priv fn line_end(d: [u8], at: u64, why: str) -> Option<u64> fails { Error } {
+    if at >= d.len() { return .None }
+    if d[at] == '\n' { return .Some(at + 1) }
+    if d[at] != '\r' { fail broken(why) }
+    if at + 1 >= d.len() { return .None }
+    if d[at + 1] != '\n' { fail broken(why) }
+    .Some(at + 2)
+}
+
+/// The fields from `from` to the empty line, at most `most`, or `None` when more is needed.
+priv fn parse_fields(d: [u8], from: u64, most: u64) -> Option<Fields> fails { Error } {
+    let list: Vec<Field> = []
+    let at = from
+    while at < d.len() {
+        if d[at] == '\r' || d[at] == '\n' {
+            let Option.Some(end) = line_end(d, at, "bad end of a line")? else { return .None }
+            return .Some(Fields { list, end })
+        }
+        let name = at
+        while at < d.len() && is_token(d[at]) { at += 1 }
+        if at >= d.len() { return .None }
+        if at == name || d[at] != ':' { fail broken("bad name of a field") }
+        let name_end = at
+        at += 1
+        while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+        let value = at
+        while at < d.len() && is_text(d[at]) { at += 1 }
+        let value_end = at
+        let Option.Some(next) = line_end(d, at, "bad value of a field")? else { return .None }
+        while value_end > value && (d[value_end - 1] == ' ' || d[value_end - 1] == '\t') { value_end -= 1 }
+        if list.len() >= most { fail broken("too many fields") }
+        list.push(Field { name, name_end, value, value_end })
+        at = next
+    }
+    .None
+}
+
+priv fn parse_head(d: [u8]) -> Option<Head> fails { Error } {
+    let at: u64 = 0
+    while at < d.len() && (d[at] == '\r' || d[at] == '\n') {
+        let Option.Some(next) = line_end(d, at, "bad end of a line")? else { return .None }
+        at = next
+    }
+    let version = std.bytes.of_str("HTTP/1.")
+    for i in 0..version.len() {
+        if at + i >= d.len() { return .None }
+        if d[at + i] != version[i] { fail broken("not an HTTP/1 answer") }
+    }
+    at += 7
+    if at >= d.len() { return .None }
+    let old = d[at] == '0'
+    if !old && d[at] != '1' { fail broken("not an HTTP/1 answer") }
+    if at + 1 >= d.len() { return .None }
+    if d[at + 1] != ' ' { fail broken("not an HTTP/1 answer") }
+    at += 2
+    let status: u16 = 0
+    for _ in 0..3 {
+        if at >= d.len() { return .None }
+        if !std.text.is_ascii_digit(d[at]) { fail broken("bad status") }
+        status = status * 10 + (d[at] - '0').to_u16()
+        at += 1
+    }
+    if at < d.len() && d[at] == ' ' { while at < d.len() && is_text(d[at]) { at += 1 } }
+    let Option.Some(start) = line_end(d, at, "bad status")? else { return .None }
+    let Option.Some(fields) = parse_fields(d, start, MAX_FIELDS)? else { return .None }
+    if status < 100 { fail broken("bad status") }
+    for f in fields.list { if f.name_end - f.name >= 65536 { fail broken("the head is too large") } }
+    .Some(Head { len: fields.end, status, framing: framing_of(d, fields.list, status, old)? })
+}
+
+/// The field's value when it is plain text.
+priv fn plain(d: [u8], f: Field) -> Option<str> {
+    for i in f.value..f.value_end { if d[i] >= 127 { return .None } }
+    .Some(std.text.from_utf8_slice(d[f.value..f.value_end]) ?? "")
+}
+
+priv fn framing_of(d: [u8], fields: [Field], status: u16, old: bool) -> Framing fails { Error } {
+    if status < 200 || status == 204 || status == 304 { return .Empty }
+    let chunked: Option<bool> = .None
+    let length: Option<u64> = .None
+    let (lengths, bad) = (false, false)
+    for f in fields {
+        let name = std.text.ascii_lower_str(std.text.from_utf8_slice(d[f.name..f.name_end]) ?? "")
+        if name == "transfer-encoding" {
+            let text = plain(d, f) ?? ""
+            let last = text[(std.text.rfind(text, ",") ?? std.u64.MAX).wrapping_add(1)..]
+            chunked = .Some(std.text.ascii_lower_str(std.text.trim(last)) == "chunked")
+        }
+        if name == "content-length" {
+            lengths = true
+            let Option.Some(text) = plain(d, f) else {
+                bad = true
+                continue
+            }
+            for part in text.split(",") {
+                let n = digits(std.text.trim(part))
+                if n is .None || length is .Some(_) && length != n { bad = true }
+                length = n
+            }
+        }
+    }
+    if chunked is .Some(yes) {
+        if old { fail broken("chunks in an HTTP/1.0 answer") }
+        return if yes { .Chunked } else { .UntilEnd }
+    }
+    if !lengths { return .UntilEnd }
+    if bad { fail broken("bad length") }
+    let len = length ?? 0
+    if len > std.u64.MAX - 2 { fail broken("the body is too large") }
+    .Sized { len }
+}
+
+/// Digits only: no sign, no blanks.
+priv fn digits(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        if n > (std.u64.MAX - (b - '0').to_u64()) / 10 { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}

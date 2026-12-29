@@ -1,0 +1,991 @@
+namespace client
+
+// ---------------------------------------------------------------- a server to talk to
+
+struct FakeState { paired: Vec<str> = [], progress: std.Map<i64, Progress>, heads: Vec<str> = [], cuts: u64 = 0, pace_ns: u64 = 0 }
+
+/// Enough of a Flicks server for one connection at a time. It checks what the real one does.
+struct Fake {
+    key: SecretKey
+    /// What TLS shows, when that isn't a certificate for `key`.
+    tls_key: SecretKey
+    chain: Vec<u8>
+    name: str = "Den"
+    /// What `/info` names and signs with, when that isn't `key`.
+    probe_key: SecretKey
+    code: Vec<u8> = Vec.filled(16, 7)
+    admin: bool = false
+    /// `/items` in pieces of 200.
+    entries: Vec<Entry> = []
+    media: Vec<u8> = []
+    /// Answers everything but `/info` with these bytes and ends the connection.
+    raw: Option<str> = .None
+    /// The same, a piece at a time, each after so many milliseconds.
+    slow: Vec<(i64, str)> = []
+    /// Ends the connection without a word.
+    abrupt: bool = false
+    /// Names the right key and signs with another.
+    claims: bool = false
+    state: std.sync.Mutex<FakeState>
+}
+
+const NOW: i64 = 1_767_000_000
+const YEAR: i64 = 31_536_000
+
+fn certificate(of: SecretKey, name: str, issuer: SecretKey, issuer_name: str, authority: bool, from: i64, to: i64) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(2048, 0)
+    let n = Native.certificate(of.public().bytes(), name, issuer.bytes(), issuer_name, if authority { 1 } else { 0 }, from, to, mut out)
+    assert n > 0
+    out.truncate(n)
+    out
+}
+
+fn Fake.new() -> Fake needs { Native, std.sys.Random } fails { Error } {
+    let key = SecretKey.generate()?
+    Fake { key, tls_key: key, chain: certificate(key, "flicks", key, "flicks", false, 0, 4_000_000_000), probe_key: key, state: std.sync.Mutex.new(FakeState { progress: std.Map.new() }) }
+}
+
+fn Fake.close(move f: Fake) {
+    let Fake { state, .. } = move f
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+fn json_answer(status: u16, body: str) -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 $status ${reason(status)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+}
+
+fn header(head: str, name: str) -> str {
+    for line in head.split("\r\n") { if line.starts_with("$name: ") { return line[name.len() + 2..].clone() } }
+    ""
+}
+
+/// Whether the request is signed for this server, now, by the key it names.
+fn Fake.signed(f: Fake, method: str, path: str, head: str, body: [u8]) -> bool needs { Native, std.sys.Clock } {
+    let parts = header(head, "authorization").split(" ")
+    if parts.len() != 5 || parts[0] != "Flicks" { return false }
+    let seconds = digits(parts[2]) ?? 0
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    if seconds + 60 < now || seconds > now + 60 { return false }
+    let (.Some(device), .Some(nonce), .Some(signature)) = (PublicKey.parse(parts[1]), decode(parts[3], 16), decode(parts[4], 64)) else { return false }
+    let paired = f.state.with { mut s => s.paired.contains(parts[1]) }
+    (paired || parts[1] == f.key.public().text())
+        && device.verify(request_message(f.key.public().bytes(), method, path, header(head, "range"), body, seconds, nonce).bytes(), signature)
+}
+
+fn Fake.redeem(f: Fake, body: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let r = try { std.json.decode_bytes<PairRequest>(body)? } catch { std.json.Bad { .. } => return json_answer(400, "") }
+    let Option.Some(device) = PublicKey.parse(r.key) else { return json_answer(400, "") }
+    let said = transcript(f.key.public().bytes(), device.bytes(), r.name)
+    let proof = pair_proof(f.key.public().bytes(), f.code, said)
+    let m = PairRequest.message(said, proof)
+    if r.proof != encode(proof) || !device.verify(m.bytes(), decode(r.signature, 64) ?? []) { return json_answer(403, "{\"error\":\"wrong or used code\"}") }
+    f.state.with { mut s => s.paired.push(r.key.clone()) }
+    let ok = PairReply.message(said, "ana", f.admin)
+    json_answer(200, std.json.encode(PairReply { user: "ana", admin: f.admin, signature: encode(f.probe_key.sign(ok.bytes())?) }))
+}
+
+fn Fake.answer(f: Fake, method: str, path: str, head: str, body: [u8]) -> Vec<u8> needs { Native, std.sys.Clock } fails { Error } {
+    if path.starts_with("/info?probe=") {
+        let m = Message.new("flicks-info-v1")
+        m.field(decode(path[12..], 16) ?? [])
+        m.field(f.name)
+        return json_answer(200, std.json.encode(Info { key: if f.claims { f.key.public().text() } else { f.probe_key.public().text() }, name: f.name.clone(), signature: encode(f.probe_key.sign(m.bytes())?) }))
+    }
+    if f.raw is .Some(raw) { return std.bytes.of_str(raw) }
+    if path == "/pair/redeem" { return f.redeem(body)? }
+    if !f.signed(method, path, head, body) { return json_answer(401, "{\"error\":\"not signed\"}") }
+    if path.starts_with("/items?limit=200&offset=") {
+        let from = std.num.min(digits(path[24..]) ?? 0, f.entries.len())
+        return json_answer(200, std.json.encode(f.entries[from..std.num.min(from + 200, f.entries.len())].to_vec()))
+    }
+    if path.starts_with("/progress/") {
+        let id = (digits(path[10..]) ?? 0).to_i64()
+        if !f.entries.any({ e => e.item.id == id }) { return json_answer(404, "{\"error\":\"no such file\"}") }
+        let sent: Option<Progress> = if method == "PUT" && (try std.json.decode_bytes<Progress>(body)) is .Ok(p) { .Some(p) } else { .None }
+        let now = f.state.with { mut s =>
+            if sent is .Some(p) { s.progress.insert(id, p) }
+            s.progress.lookup(id)
+        }
+        return json_answer(200, std.json.encode(now))
+    }
+    if path == "/artwork/w342-abc.jpg" { return json_answer(200, "jpeg") }
+    if path.starts_with("/hls/5/") {
+        // Busy the first time.
+        let first = f.state.with { mut s =>
+            s.cuts += 1
+            s.cuts == 1
+        }
+        return if first { json_answer(503, "") } else { json_answer(200, path) }
+    }
+    if path.starts_with("/files/") {
+        std.sys.Clock.sleep(std.time.Duration { ns: f.state.with({ mut s => s.pace_ns }).to_i64() })
+        let range = header(head, "range")[6..].clone()
+        let ends = range.split("-")
+        let from = digits(ends[0]) ?? 0
+        let to = std.num.min((digits(ends[1]) ?? 0) + 1, f.media.len())
+        if from >= to { return json_answer(416, "") }
+        let out = std.bytes.of_str("HTTP/1.1 206 Partial Content\r\ncontent-length: ${to - from}\r\n\r\n")
+        out.push_bytes(f.media[from..to])
+        return out
+    }
+    json_answer(404, "{\"error\":\"not found\"}")
+}
+
+/// One connection: a request, an answer.
+fn Fake.handle(f: Fake, move fd: std.os.Fd) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error } {
+    let tls = Native.tls_serve(f.tls_key.bytes(), f.chain)
+    // This key can't show this certificate.
+    assert tls != 0
+    let wire = Wire { fd, tls, piece: Vec.filled(PIECE, 0), bytes: std.bytes.Bytes.with_capacity(PIECE) }
+    defer Wire.close(move wire)
+    let until = now() + 5 * SECOND
+    Wire.handshake(mut wire, until)?
+    let got: Vec<u8> = []
+    while true {
+        let n = Native.tls_read(wire.tls, mut wire.piece)
+        if n > 0 { got.push_bytes(wire.piece[0..n.to_u64()]) } else if n == NONE {
+            Wire.push(mut wire, until)?
+            if !Wire.pull(mut wire, until)? { return }
+        } else { return }
+        let text = std.text.from_utf8_lossy(got)
+        let Result.Ok(end) = try text.find("\r\n\r\n") else { continue }
+        let head = text[0..end].clone()
+        let length = digits(header(head, "content-length")) ?? 0
+        if got.len() < end + 4 + length { continue }
+        f.state.with { mut s => s.heads.push(head.clone()) }
+        let line = head[0..(head.find("\r\n") ?? head.len())].clone()
+        let words = line.split(" ")
+        for (ms, piece) in f.slow {
+            std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 })
+            let _ = Native.tls_write(wire.tls, std.bytes.of_str(piece))
+            Wire.push(mut wire, now() + SECOND)?
+        }
+        if f.slow.is_empty() { let _ = Native.tls_write(wire.tls, f.answer(words[0], words[1], head, got[end + 4..])?) }
+        if !f.abrupt { Native.tls_end(wire.tls) }
+        Wire.push(mut wire, until)?
+        return
+    }
+}
+
+fn loopback(port: u16) -> std.sys.SocketAddr { .V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port } }
+
+/// Runs `body` with the port that `fake` answers at.
+@inline
+fn serve<T>(fake: Fake, body: |u16| -> T fails E) -> T needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let serving = fork {
+            while true {
+                match try std.sys.Net.accept_nonblocking(listener) {
+                    .Ok(fd) => { let _ = try fake.handle(move fd) }
+                    .Err(_) => if (try ready(listener.borrow(), .Readable, now() + 60 * SECOND)) is .Err(_) { break }
+                }
+            }
+        }
+        defer std.tasks.Task.cancel(move serving)
+        body(port)?
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+fn pair_link(f: Fake, port: u16) -> str needs { Native } { "flicks://pair?key=${f.key.public().text()}&code=${encode(f.code)}&addr=127.0.0.1:$port" }
+
+/// A film of an entry, with what most tests don't look at left out.
+fn film(id: i64, title: str, tmdb: Option<u64>, episode: Option<u16>) -> Entry {
+    Entry {
+        item: Item {
+            id, title: title.clone(), year: .Some(2026), season: if episode is .Some(_) { .Some(1) } else { .None }, episode, tmdb_id: tmdb
+            tmdb_media: if tmdb is .None { .None } else if episode is .Some(_) { .Some("tv") } else { .Some("movie") }, added_at: 0, size: 1, oshash: "", container: "mkv"
+        }
+        progress: .None
+    }
+}
+
+fn sized(e: Entry, width: u32, height: u32) -> Entry { Entry { item: Item { width: .Some(width), height: .Some(height), ..e.item.clone() }, progress: e.progress } }
+
+fn is_unreachable(e: Error, last: |Error| -> bool) -> bool { if e is .Unreachable { tried: _, last: why } { last(why) } else { false } }
+
+fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 511 }
+
+test "pairs, lists and reads" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            for i in 0u64..200_000 { fake.media.push((i * 7 / 3 % 251).to_u8()) }
+            for i in 1i64..402 { fake.entries.push(film(i, "Film $i", .None, .None)) }
+            serve(fake) { port =>
+                let home = "$dir/a/b"
+                // One that was there, and open to all.
+                std.sys.Fs.make_dir_all(home)?
+                for odd in ["$dir/c/", "$dir/d//e", "$dir/d/f/"] { let _ = Client.open(odd)? }
+                let c = Client.open(home)?
+                let server = c.pair("  ${pair_link(fake, port)}&addr=127.0.0.1:1\n", "Laptop")?
+                assert (mode(home)?, mode("$home/client.key")?, mode("$home/servers.json")?) == (448u32, 384u32, 384u32)
+                assert server.name == "Den" && server.user == "ana" && !server.admin
+                assert server.addrs == ["127.0.0.1:$port", "127.0.0.1:1"].to_vec()
+                let l = c.connect(server.key)?
+                assert l.addr == "127.0.0.1:$port"
+                let ids: Vec<i64> = []
+                for e in l.items()? { ids.push(e.item.id) }
+                assert ids.len() == 401 && ids[0] == 1 && ids[200] == 201 && ids[400] == 401
+                assert l.read(1, 100, 1099)? == fake.media[100..1100].to_vec()
+                assert l.read(1, 199_990, 200_100)? == fake.media[199_990..].to_vec()
+                assert l.read(1, 7, 7)? == fake.media[7..8].to_vec() && MAX_READ == 8_388_608
+                assert (try l.read(1, 5, 4)) is .Err(.Status { code: 416, .. })
+                assert (try l.read(1, 0, MAX_READ)) is .Err(.Status { code: 416, .. })
+                assert (try l.read(1, 200_000, 200_001)) is .Err(.Status { code: 416, message: "Range Not Satisfiable" })
+                assert l.artwork("w342-abc.jpg")? == std.bytes.of_str("jpeg")
+                assert (try l.artwork("w342-no.jpg")) is .Err(.Status { code: 404, message: "not found" })
+                for name in ["", "../flicks.db", "a b", "x?y", "é"] { assert (try l.artwork(name)) is .Err(.BadResponse) }
+                assert (try l.artwork(std.text.repeat("a", 81))) is .Err(.BadResponse) && (try l.artwork(std.text.repeat("a", 80))) is .Err(.Status { code: 404, .. })
+                // The first answer was that the server is busy.
+                assert l.hls(5, "v/3.m4s")?.body == std.bytes.of_str("/hls/5/v/3.m4s")
+                assert fake.state.with { mut s => s.cuts } == 2
+                assert (try l.hls(1, "v/3.m4s")) is .Err(.Status { code: 404, .. })
+                assert (try l.hls(0, "v/3.m4s")) is .Err(.BadAddress)
+                // What was saved is read again, and a server that changed its name gets the new one.
+                let again = Client.open(home)?
+                assert again.public_key() == c.public_key() && again.servers == [server.clone()].to_vec()
+                again.servers[0].name = "Old"
+                again.servers[0].addrs = ["127.0.0.1:1", "127.0.0.1:$port", "127.0.0.1:2"].to_vec()
+                let _ = again.connect(server.key)?
+                let saved = Client.open(home)?.servers[0].clone()
+                assert saved.name == "Den" && saved.addrs == ["127.0.0.1:$port", "127.0.0.1:1", "127.0.0.1:2"].to_vec()
+                assert (try again.connect("x")) is .Err(.NotPaired)
+                // Pairing again replaces the server, and doesn't add one.
+                fake.state.with { mut s => s.paired.clear() }
+                let _ = again.pair(pair_link(fake, port), "Laptop")?
+                assert again.servers.len() == 1
+                assert (try again.pair(pair_link(fake, port).replace(encode(fake.code), encode([1u8; 16])), "Laptop")) is .Err(.Status { code: 403, message: "wrong or used code" })
+                assert (try again.pair("http://x", "Laptop")) is .Err(.BadLink)
+            }?
+        }?
+    }
+}
+
+test "requests are the bytes that Rust sends" {
+    let r = Request { method: "GET", path: "/items?limit=2" }
+    assert std.text.from_utf8_lossy(r.encode("a.example:443")?) == "GET /items?limit=2 HTTP/1.1\r\nhost: a.example\r\n\r\n"
+    let r = Request { method: "PUT", path: "/x", authorization: "Flicks a", range: "bytes=0-1", body: std.bytes.of_str("{}") }
+    assert std.text.from_utf8_lossy(r.encode("[::1]:80")?) == "PUT /x HTTP/1.1\r\nhost: [::1]:80\r\nauthorization: Flicks a\r\nrange: bytes=0-1\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
+    for path in ["", "x", "/a b", "/a#b", "/a\r\nx: y", "/é", "/\u{7f}"] { assert (try Request { method: "GET", path: path.clone() }.encode("x:1")) is .Err(.BadAddress) }
+}
+
+test "certificates of others need a name and an authority" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let authority = SecretKey.generate()?
+        let other = SecretKey.generate()?
+        let root = certificate(authority, "Root", authority, "Root", true, NOW - YEAR, NOW + 90 * YEAR)
+        let time = std.sys.Clock.wall().ns / SECOND.to_i64()
+        // What it shows, the authorities that the client trusts, the host, and whether it is taken.
+        let good = certificate(other, "localhost", authority, "Root", false, time - 100, time + 100)
+        let cases: Vec<(Vec<u8>, Vec<u8>, str, bool)> = [
+            (good.clone(), root.clone(), "localhost", true), (good.clone(), [], "localhost", false), (good.clone(), root.clone(), "127.0.0.1", false)
+            (certificate(other, "elsewhere", authority, "Root", false, time - 100, time + 100), root.clone(), "localhost", false)
+            (certificate(other, "localhost", authority, "Root", false, time - 100, time - 50), root.clone(), "localhost", false)
+            (certificate(other, "localhost", authority, "Root", false, time + 50, time + 100), root.clone(), "localhost", false)
+            (certificate(other, "localhost", other, "Root", false, time - 100, time + 100), root.clone(), "localhost", false)
+            (certificate(other, "localhost", authority, "Root", true, time - 100, time + 100), root.clone(), "localhost", false)
+        ].to_vec()
+        for (chain, extra, host, taken) in cases {
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            fake.tls_key = other
+            fake.chain = chain.clone()
+            serve(fake) { port =>
+                let got = try probe("$host:$port", Trust { server: fake.key.public(), extra: extra.clone() })
+                if taken { assert got == Result.Ok("Den") } else { assert got is .Err(.Tls { .. }) }
+            }?
+        }
+        // Of an authority between the root and the server.
+        let between = SecretKey.generate()?
+        let fake = Fake.new()?
+        defer Fake.close(move fake)
+        fake.tls_key = other
+        fake.chain = certificate(other, "localhost", between, "Between", false, time - 100, time + 100)
+        fake.chain.push_bytes(certificate(between, "Between", authority, "Root", true, time - 100, time + 100))
+        serve(fake) { port =>
+            let trust = Trust { server: fake.key.public(), extra: root.clone() }
+            assert probe("localhost:$port", trust)? == "Den"
+            assert probe("localhost.:$port", trust)? == "Den"
+            assert (try probe("no-such-name.invalid:$port", trust)) is .Err(.Io { .. })
+            assert (try probe("a_b..c:$port", trust)) is .Err(.BadAddress)
+        }?
+        let c = Client { dir: "", key: other, servers: [] }
+        assert (try c.trust("x")) is .Err(.Tls { .. })
+        c.trust(root)?
+    }
+}
+
+// Made by OpenSSL, good until 2126: an authority, and certificates for `localhost` and the key 1, 2, .. 32.
+const ROOT: str = "MIIBNDCB26ADAgECAhRluNrCMznWqcxwrdI4gsX0TXeP9zAKBggqhkjOPQQDAjAPMQ0wCwYDVQQDDARyb290MCAXDTI2MDEwMTAwMDAwMFoYDzIxMjYwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARyb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEGY29JGJrZqDWISxUXcAr5vGLz+YMEoe4Smq9MZLT1TkIqZEDpaew9so2KKrg8pU9dTINIi7dgtghizTSgRwumKMTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEAq1tinn6AdC7B6Hu3Sh7SF525H5zsLH2h782aR3pGaWICICEV5a9A1ykrlMMgzOwHoiwtFUmIAowctJ0+mDEg3Mtv"
+const GOOD: str = "MIIBOjCB4KADAgECAhRUV2XLmp8kflq9FAiesOO2b9cbETAKBggqhkjOPQQDAjAPMQ0wCwYDVQQDDARyb290MCAXDTI2MDEwMTAwMDAwMFoYDzIxMjYwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDDARnb29kMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUVw9brnjlrkE0/7Kf1T9zQzB6Ze/N13KUVrQpsO0A19FNr46UPMY+/mlR1kCoiFQK+8NV+CMU7LMClbxfZ+TVKMYMBYwFAYDVR0RBA0wC4IJbG9jYWxob3N0MAoGCCqGSM49BAMCA0kAMEYCIQDX9Lz+S8HEd3Bnz4S7UL1YO/36rHt3x4BHSm1+/f2RogIhALmp89CvlHkwNT0rXQb7mOXX5v+VK6GH+heJpZo2t2Vo"
+/// Signed with SHA-1.
+const SHA1: str = "MIIBNzCB36ADAgECAhQMjcH3jDY13QMc8iJAJNjOmsPMKDAJBgcqhkjOPQQBMA8xDTALBgNVBAMMBHJvb3QwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBHNoYTEwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARRXD1uueOWuQTT/sp/VP3NDMHpl783XcpRWtCmw7QDX0U2vjpQ8xj7+aVHWQKiIVAr7w1X4IxTsswKVvF9n5NUoxgwFjAUBgNVHREEDTALgglsb2NhbGhvc3QwCQYHKoZIzj0EAQNIADBFAiEArZegMfp6+ekNskGp9aNwpmQA3shLJ0598q8Epqu+fVwCIGXhdu9+tQCQOGGKX+yGfT3cKlFQ42NP1J2gbsVSNAgl"
+/// Calls something critical that Rust doesn't know.
+const POLICY: str = "MIIBTzCB9qADAgECAhQISpSNH0OdXtahTh5aDgWSMQr1RjAKBggqhkjOPQQDAjAPMQ0wCwYDVQQDDARyb290MCAXDTI2MDEwMTAwMDAwMFoYDzIxMjYwMTAxMDAwMDAwWjARMQ8wDQYDVQQDDAZwb2xpY3kwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARRXD1uueOWuQTT/sp/VP3NDMHpl783XcpRWtCmw7QDX0U2vjpQ8xj7+aVHWQKiIVAr7w1X4IxTsswKVvF9n5NUoywwKjAUBgNVHREEDTALgglsb2NhbGhvc3QwEgYDVR0gAQH/BAgwBjAEBgIqAzAKBggqhkjOPQQDAgNIADBFAiBibR6MfROVUsw/w+2gSe0vT9OSApI5tJP37zVd0oGNMgIhAPZSbaWWruKv5Wmpj/w3tTrrhK2mO7k5WuhzMk23cDi3"
+/// Signed with an RSA key of 1024 bits, that of the authority `MIDDLE`.
+const WEAK: str = "MIIBeDCB4qADAgECAhRADJy8AFwbM+1NRAO8a9Jypt6v/zANBgkqhkiG9w0BAQsFADAOMQwwCgYDVQQDDANtaWQwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBHdlYWswWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARRXD1uueOWuQTT/sp/VP3NDMHpl783XcpRWtCmw7QDX0U2vjpQ8xj7+aVHWQKiIVAr7w1X4IxTsswKVvF9n5NUoxgwFjAUBgNVHREEDTALgglsb2NhbGhvc3QwDQYJKoZIhvcNAQELBQADgYEATre5MiT2DdRk8mFpIfvvivWPpfziKAOQbywSd0dO+7/Qz7JQmT6FB/RbXKFPhQi3zg2KKyP0VXTXrKMbbgpTwB/Ldd6OjIXuRfQbv+aP2zIQ0L6pVqhjhmVrYSmSI8PchT4FrLRwYwc3fhX4QTPP/TyOorvoE7SaLybxY+a0Z8w="
+const MIDDLE: str = "MIIBezCCASGgAwIBAgIUYRh+I+sSb1yJhSLF8Tw4GFsJMhIwCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEcm9vdDAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAwMDAwMFowDjEMMAoGA1UEAwwDbWlkMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC8OEyLnX2dRNre6fb4T6QldeFf6Ms5hf/6q31JCSQA4dq7t3Ok4q8XvT1TWImCIwAjmIbwfizy6YAWYB6GM7xx3Abjb3cV7ZSbV6036Vs0E3SSykPHwR1TEu4UG1M1eT2KxVcG5C+x+Epd1CDtk7MvgqaWF/GS+CiBujMokJPEdwIDAQABoxMwETAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIG4NUgB6aUFbfHsu/UePVpQ1qMkFRx9UDgYFCcMwBX1rAiEAyI9WZHqN4ndMI4il2O4OTaMu0YKGwwjz1WiD5uP2sjs="
+
+fn der(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
+
+/// Whether a server that shows `chain` is taken under `authority`.
+fn takes(chain: Vec<u8>, authority: Vec<u8>) -> bool needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    for i in 1u8..33 { bytes.push(i) }
+    let Option.Some(key) = SecretKey.from_bytes(bytes) else { fail .Random }
+    let fake = Fake.new()?
+    defer Fake.close(move fake)
+    fake.tls_key = key
+    fake.chain = chain.clone()
+    serve(fake) { port => (try probe("localhost:$port", Trust { server: fake.key.public(), extra: authority.clone() })) is .Ok(_) }?
+}
+
+test "old and unknown certificates are refused, as in Rust" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        assert takes(der(GOOD), der(ROOT))?
+        assert !takes(der(SHA1), der(ROOT))? && !takes(der(POLICY), der(ROOT))?
+        let weak = der(WEAK)
+        weak.push_bytes(der(MIDDLE))
+        assert !takes(weak, der(ROOT))? && !takes(der(WEAK), der(MIDDLE))?
+        // Trusted itself, but signed by another.
+        assert !takes(der(GOOD), der(GOOD))?
+        // At most six authorities between the server and one that is trusted.
+        let last = SecretKey.generate()?
+        let root = certificate(last, "0", last, "0", true, 0, 4_000_000_000)
+        let chain: Vec<u8> = []
+        let leaf = SecretKey.generate()?
+        for i in 1..8 {
+            let next = SecretKey.generate()?
+            let more = certificate(next, "$i", last, "${i - 1}", true, 0, 4_000_000_000)
+            more.push_bytes(chain)
+            chain = more
+            last = next
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            fake.tls_key = leaf
+            fake.chain = certificate(leaf, "localhost", last, "$i", false, 0, 4_000_000_000)
+            fake.chain.push_bytes(chain)
+            if i > 5 {
+                serve(fake) { port => assert (try probe("localhost:$port", Trust { server: fake.key.public(), extra: root.clone() })) is .Ok(_) == (i == 6) }?
+            }
+        }
+        // The last one that is told to be trusted takes the place of others.
+        let c = Client { dir: "", key: leaf, servers: [] }
+        c.trust(root)?
+        c.trust(der(ROOT))?
+        assert c.extra == der(ROOT)
+    }
+}
+
+test "a server with another key is refused" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            // At its own address TLS already stops it. Behind a proxy that is trusted, the signed answer does.
+            let real = SecretKey.generate()?
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            serve(fake) { port =>
+                let c = Client.open(dir)?
+                let link = pair_link(fake, port).replace(fake.key.public().text(), real.public().text())
+                let Result.Err(e) = try c.pair(link, "x") else { fail Error.BadLink }
+                assert is_unreachable(e, { why => why is .Tls { .. } })
+                fake.state.with { mut s => assert s.heads.is_empty() }
+                c.servers.push(Server { key: real.public().text(), name: "x", addrs: ["127.0.0.1:$port", "127.0.0.1:1"].to_vec(), user: "u", admin: false })
+                let Result.Err(e) = try c.connect(real.public().text()) else { fail Error.BadLink }
+                assert e is .Unreachable { tried: 2, .. } && is_unreachable(e, { why => why is .Tls { .. } })
+                assert c.servers[0].name == "x"
+            }?
+            let liar = Fake.new()?
+            defer Fake.close(move liar)
+            let key = liar.key
+            liar.claims = true
+            liar.probe_key = SecretKey.generate()?
+            serve(liar) { port =>
+                assert (try probe("127.0.0.1:$port", Trust { server: key.public() })) is .Err(.WrongServer)
+                // What says most about the server is told, whichever comes first.
+                let tls = Fake.new()?
+                defer Fake.close(move tls)
+                serve(tls) { other =>
+                    for addrs in [["127.0.0.1:1", "127.0.0.1:$other", "127.0.0.1:$port"], ["127.0.0.1:$port", "127.0.0.1:$other", "127.0.0.1:1"]] {
+                        assert (try race(key, Trust { server: key.public() }, addrs)) is .Err(.Unreachable { tried: 3, last: .WrongServer })
+                    }
+                    assert (try race(key, Trust { server: key.public() }, ["127.0.0.1:1"])) is .Err(.Unreachable { tried: 1, last: .Io { .. } })
+                    for addrs in [["127.0.0.1:1", "127.0.0.1:$other"], ["127.0.0.1:$other", "127.0.0.1:1"]] {
+                        assert (try race(key, Trust { server: key.public() }, addrs)) is .Err(.Unreachable { tried: 2, last: .Tls { .. } })
+                    }
+                }?
+            }?
+            liar.claims = false
+            liar.probe_key = real
+            serve(liar) { port =>
+                let trust = Trust { server: key.public() }
+                assert (try probe("127.0.0.1:$port", trust)) is .Err(.WrongServer)
+            }?
+        }?
+    }
+}
+
+test "the name of a server that can't be shown becomes its host" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for name in ["", " x", "a\nb", "x\u{85}", std.text.repeat("x", 65)] {
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            fake.name = name.clone()
+            serve(fake) { port => assert probe("127.0.0.1:$port", Trust { server: fake.key.public() })? == "127.0.0.1" }?
+        }
+    }
+}
+
+test "answers that make no sense" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for (raw, code, message) in [
+            ("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]", 0u16, ""), ("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n[", 1, ""), ("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", 1, "")
+            ("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n[]", 2, ""), ("junk\r\n\r\n", 2, ""), ("", 2, "")
+            ("HTTP/1.1 503 x\r\ncontent-length: 0\r\n\r\n", 503, "Service Unavailable"), ("HTTP/1.1 599 x\r\ncontent-length: 0\r\n\r\n", 599, "error")
+            ("HTTP/1.1 409 x\r\ncontent-length: 13\r\n\r\n{\"error\":\"a\"}", 409, "a"), ("HTTP/1.1 409 x\r\ncontent-length: 11\r\n\r\n{\"error\":1}", 409, "Conflict"), ("HTTP/1.1 300 x\r\ncontent-length: 2\r\n\r\n[]", 300, "Multiple Choices"), ("HTTP/1.1 302 x\r\ncontent-length: 2\r\n\r\n[]", 302, "Found")
+        ] {
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            fake.raw = .Some(raw.clone())
+            serve(fake) { port =>
+                let c = Connection.pinned(fake.key, fake.key.public(), "127.0.0.1:$port")
+                let got = try c.items()
+                match code {
+                    0 => assert got is .Ok(list) && list.is_empty()
+                    1 => assert got is .Err(.BadResponse)
+                    2 => assert got is .Err(.Http { .. })
+                    _ => assert got == Result.Err(Error.Status { code, message: message.clone() })
+                }
+            }?
+        }
+    }
+}
+
+test "servers that hang cost one wait" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            // It takes connections and never says a word.
+            let hanging = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move hanging)
+            let nowhere = "127.0.0.1:${std.sys.Net.local_port(hanging)?}"
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            fake.entries = [film(1, "Arrival", .None, .None)].to_vec()
+            serve(fake) { port =>
+                let c = Client.open(dir)?
+                let server = c.pair(pair_link(fake, port), "x")?
+                // The others are asked after a quarter of a second, and the one that answers ends the rest.
+                let addrs = Vec.filled(63, nowhere.clone())
+                addrs.push(server.addrs[0].clone())
+                addrs.push("never:1")
+                c.servers[0].addrs = addrs
+                let start = now()
+                let _ = c.reach(server.key)?
+                let took = now() - start
+                assert took >= HEAD_START_NS && took < 2 * SECOND
+                // The second one waits as well.
+                c.servers[0].addrs = [nowhere.clone(), server.addrs[0].clone(), server.addrs[0].clone()].to_vec()
+                let start = now()
+                let (_, found) = c.reach(server.key)?
+                assert now() - start >= HEAD_START_NS && found.addrs == [server.addrs[0].clone(), nowhere.clone(), server.addrs[0].clone()].to_vec()
+                // Not when the first one says no at once.
+                c.servers[0].addrs = ["127.0.0.1:1", server.addrs[0].clone()].to_vec()
+                let start = now()
+                let _ = c.reach(server.key)?
+                assert now() - start < HEAD_START_NS
+                c.servers[0].addrs = [server.addrs[0].clone()].to_vec()
+                // All of these together take as long as one.
+                for i in 0..12 { c.servers.push(Server { key: SecretKey.generate()?.public().text(), name: "gone $i", addrs: Vec.filled(4, nowhere.clone()), user: "u", admin: false }) }
+                let l = Library.open(move c)
+                let start = now()
+                l.refresh()?
+                let took = now() - start
+                assert took >= 5 * SECOND && took < 5 * SECOND + 900_000_000
+                assert l.titles.len() == 1 && l.titles[0].available()
+            }?
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- one library
+
+fn box(key: str) -> Server { Server { key: key.clone(), name: key.clone(), addrs: [], user: "ana", admin: false } }
+
+fn on(a: Vec<Entry>, b: Vec<Entry>) -> std.Map<str, Vec<Entry>> {
+    let m: std.Map<str, Vec<Entry>> = std.Map.new()
+    m.insert("a", a.clone())
+    m.insert("b", b.clone())
+    m
+}
+
+fn answered(key: str, ns: u64) -> std.Map<str, u64> {
+    let m: std.Map<str, u64> = std.Map.new()
+    m.insert(key.clone(), ns)
+    m
+}
+
+/// The files of each title.
+fn ids(titles: [Title]) -> str {
+    let out = ""
+    for t in titles {
+        for s in t.sources { out.push("${s.item.id} ") }
+        out.push("| ")
+    }
+    out
+}
+
+fn yearless(e: Entry) -> Entry { Entry { item: Item { year: .None, ..e.item.clone() }, progress: e.progress } }
+
+test "files are matched by TMDB, then by name" {
+    let both = [box("a"), box("b")].to_vec()
+    // B has no names of TMDB: its episode joins that of A by its name, and a file with another name joins by its number.
+    let a = [film(1, "Vision Quest", .Some(7), .Some(2)), film(2, "Arrival", .Some(9), .None)].to_vec()
+    let b = [film(3, "VisionQuest", .None, .Some(2)), film(4, "Ankunft", .Some(9), .None), film(5, "VisionQuest", .None, .Some(6))].to_vec()
+    let titles = merge(both, on(a, b), answered("b", 0), 0)
+    assert ids(titles) == "2 4 | 1 3 | 5 | "
+    // Only B answered: its copy is the one to play and to show.
+    assert titles[1].item.id == 3 && titles[1].best() == Option.Some(1u64) && titles[1].available()
+    assert !merge(both, on(a, b), std.Map.new(), 0)[1].available()
+    // Without a year it joins the only title of that name.
+    let a = [film(1, "Vision Quest", .Some(7), .Some(2))].to_vec()
+    let b = [yearless(film(2, "vision-quest", .None, .Some(2))), yearless(film(3, "Vision Quest", .None, .Some(3)))].to_vec()
+    assert ids(merge(both, on(a, b), std.Map.new(), 0)) == "3 | 1 2 | "
+    // With two of that name nothing tells which.
+    let remake = film(4, "Vision Quest", .Some(8), .Some(2))
+    remake.item.year = .Some(2005)
+    a.push(remake)
+    assert ids(merge(both, on(a, b), std.Map.new(), 0)) == "3 | 4 | 1 | 2 | "
+    // Two copies of one title on one server are still one title.
+    let a = [film(1, "Dune", .Some(7), .None), film(2, "Dune", .Some(7), .None)].to_vec()
+    assert ids(merge(both, on(a, [yearless(film(3, "DUNE", .None, .None))].to_vec()), std.Map.new(), 0)) == "1 2 3 | "
+    // Films and series count apart at TMDB.
+    let series = film(2, "Other", .Some(7), .None)
+    series.item.tmdb_media = .Some("tv")
+    assert ids(merge(both, on([film(1, "Dune", .Some(7), .None)].to_vec(), [series].to_vec()), std.Map.new(), 0)) == "1 | 2 | "
+    // Letters without case, and those that become two.
+    assert ids(merge(both, on([film(1, "İ 日本 É", .None, .None)].to_vec(), [film(2, "i\u{307}日本é", .None, .None)].to_vec()), std.Map.new(), 0)) == "1 | 2 | "
+    assert ids(merge(both, on([film(1, "日本 É!", .None, .None)].to_vec(), [film(2, "日本é", .None, .None)].to_vec()), std.Map.new(), 0)) == "1 2 | "
+}
+
+test "files without a name stay apart" {
+    let titles = merge([box("a"), box("b")].to_vec(), on([film(1, "", .None, .None), film(2, "!!", .None, .None)].to_vec(), [film(1, "", .None, .None)].to_vec()), std.Map.new(), 0)
+    assert titles.len() == 3
+}
+
+test "titles are in order" {
+    let list: Vec<Entry> = []
+    for (id, title, year, episode) in [(1i64, "beta", 2000u16, 2u16), (2, "Beta", 2000, 1), (3, "ALPHA", 2001, 1), (4, "alpha", 1999, 1), (5, "Éa", 1, 1), (6, "z", 1, 1)] {
+        let e = film(id, title, .Some(id.to_u64()), .Some(episode))
+        e.item.year = .Some(year)
+        list.push(e)
+    }
+    list.push(yearless(film(7, "Alpha", .Some(70), .None)))
+    assert ids(merge([box("a")].to_vec(), on(list, []), std.Map.new(), 0)) == "7 | 4 | 3 | 2 | 1 | 6 | 5 | "
+}
+
+fn best_of(a: Entry, b: Entry, times: std.Map<str, u64>) -> i64 {
+    let t = merge([box("a"), box("b")].to_vec(), on([a.clone()].to_vec(), [b.clone()].to_vec()), times, 0)[0].clone()
+    t.sources[t.best() ?? 9].item.id
+}
+
+test "the best copy is the sharpest, then the largest, then the nearest" {
+    let times = answered("a", 5)
+    times.insert("b", 3)
+    let (a, b) = (sized(film(1, "x", .None, .None), 1920, 1080), sized(film(2, "x", .None, .None), 1280, 720))
+    assert best_of(a, b, times) == 1
+    b.item.size = 9
+    assert best_of(a, b, times) == 1
+    a.item.width = .Some(1280)
+    a.item.height = .Some(720)
+    assert best_of(a, b, times) == 2
+    a.item.size = 9
+    assert best_of(a, b, times) == 2
+    // The later one when nothing tells them apart, as in Rust.
+    times.insert("b", 5)
+    assert best_of(a, b, times) == 2
+    times.insert("b", 9)
+    assert best_of(a, b, times) == 1
+    // The product of these doesn't fit in 32 bits.
+    assert best_of(sized(a, 65_536, 65_536), b, times) == 1
+    // Without a size it is the least sharp.
+    let unknown = film(1, "x", .None, .None)
+    unknown.item.size = 99
+    assert best_of(unknown, sized(film(2, "x", .None, .None), 1, 1), times) == 2
+    unknown.item.height = .Some(1080)
+    assert best_of(unknown, sized(film(2, "x", .None, .None), 1, 1), times) == 2
+}
+
+fn with(id: i64, position: i64, at: i64) -> Entry { Entry { item: film(id, "Arrival", .Some(9), .None).item, progress: .Some(Progress { position, played: false, updated_at: at }) } }
+
+test "progress from the future doesn't count" {
+    let both = [box("a"), box("b")].to_vec()
+    let now: i64 = 1_700_000_000_000
+    let forged = with(1, 1, now + 3_600_000)
+    let honest = with(2, 2000, now - 1000)
+    let t = merge(both, on([forged].to_vec(), [honest.clone()].to_vec()), std.Map.new(), now)[0].clone()
+    assert t.sources[0].progress is .None && t.progress == honest.progress
+    // A clock may be a minute off.
+    assert merge(both, on([with(1, 1, now + 60_000)].to_vec(), [honest.clone()].to_vec()), std.Map.new(), now)[0].progress is .Some(p) && p.position == 1
+    assert merge(both, on([with(1, 1, now + 60_001)].to_vec(), [honest.clone()].to_vec()), std.Map.new(), now)[0].progress is .Some(p) && p.position == 2000
+    // The later one of two that are equally new.
+    assert merge(both, on([with(1, 1, now)].to_vec(), [with(2, 2, now)].to_vec()), std.Map.new(), now)[0].progress is .Some(p) && p.position == 2
+}
+
+test "two servers are one library" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            let one = Fake.new()?
+            defer Fake.close(move one)
+            let two = Fake.new()?
+            defer Fake.close(move two)
+            one.entries = [sized(film(1, "Shared", .None, .None), 1280, 720), film(2, "Only A", .None, .None)].to_vec()
+            two.entries = [sized(film(3, "Shared", .None, .None), 1920, 1080), film(4, "Only B", .None, .None)].to_vec()
+            two.name = "Attic"
+            let watched = Progress { position: 2000, played: false, updated_at: NOW * 1000 }
+            one.entries[0].progress = .Some(watched)
+            let c = Client.open(dir)?
+            serve(one) { port =>
+                let a = c.pair(pair_link(one, port), "x")?.key
+                let l = serve(two) { port =>
+                    let b = c.pair(pair_link(two, port), "x")?.key
+                    let l = Library.open(Client.open(dir)?)
+                    assert l.titles.is_empty()
+                    l.refresh()?
+                    assert ids(l.titles) == "2 | 4 | 1 3 | "
+                    let shared = l.titles[2].clone()
+                    assert shared.item.height == Option.Some(1080u32) && shared.sources[1].server_name == "Attic" && shared.sources[1].server == b
+                    // What the first knew went to the second, and nothing to where it was.
+                    assert two.state.with { mut s => s.progress.lookup(3) } == Option.Some(watched)
+                    assert one.state.with { mut s => s.progress.is_empty() }
+                    assert shared.sources[1].progress == Option.Some(watched)
+                    let later = Progress { position: 3000, updated_at: watched.updated_at + 1, ..watched }
+                    l.set_progress(shared.key, later)?
+                    assert one.state.with { mut s => s.progress.lookup(1) } == Option.Some(later) && two.state.with { mut s => s.progress.lookup(3) } == Option.Some(later)
+                    assert l.titles[2].progress == Option.Some(later)
+                    assert (try l.set_progress(.File { server: "x", id: 1 }, later)) is .Err(.Status { code: 404, message: "no such title" })
+                    l
+                }?
+                // The second is gone: its titles stay, but not to play.
+                l.refresh()?
+                assert ids(l.titles) == "2 | 4 | 1 3 | "
+                assert !l.titles[1].available() && l.titles[2].best() == Option.Some(0u64) && l.titles[2].item.height == Option.Some(720u32)
+                assert l.connection(a) is .Some(_) && l.connection(l.titles[1].sources[0].server) is .None
+                let e = try l.set_progress(l.titles[1].key.clone(), watched)
+                assert e is .Err(.Status { code: 503, .. })
+                // One copy that can be reached is enough.
+                l.set_progress(l.titles[2].key.clone(), watched)?
+            }?
+            // Later, without any server.
+            let l = Library.open(Client.open(dir)?)
+            assert ids(l.titles) == "2 | 4 | 1 3 | " && !l.titles.any({ t => t.available() })
+            // A server that isn't saved any more takes its titles with it.
+            l.client.servers.truncate(1)
+            l.refresh()?
+            assert ids(l.titles) == "2 | 1 | "
+            assert ids(Library.open(Client.open(dir)?).titles) == "2 | 1 | "
+            std.sys.Fs.write("$dir/catalog.json", std.bytes.of_str("junk"))?
+            assert Library.open(Client.open(dir)?).titles.is_empty()
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- downloads
+
+fn parts(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/downloads") ?? [] { if e.name.ends_with(".part") { out.push("$dir/downloads/${e.name}") } }
+    out
+}
+
+/// Whether file 5 of A is in this state.
+fn Downloads.is(d: Downloads, s: State) -> bool needs { std.sys.Fs } { d.get("a", 5) is .Some(x) && x.state == s }
+
+fn Downloads.done(d: Downloads) -> u64 needs { std.sys.Fs } { if d.get("a", 5) is .Some(x) { x.done } else { 0 } }
+
+/// Waits until file 5 of A has some bytes, or doesn't go on. Then tells why it failed, if it did.
+fn Downloads.wait(d: Downloads, least: u64) -> str needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    for _ in 0..5000 {
+        let Option.Some(x) = d.get("a", 5) else { fail .BadLink }
+        if x.state is .Failed { why } { return why.clone() }
+        if x.state != .Downloading || x.done >= least { return "" }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+    fail io(.TimedOut)
+}
+
+/// Runs `body` with downloads that move.
+@inline
+fn running(dir: str, body: |Downloads| -> () fails E) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error, E } {
+    let d = Downloads.open(dir)?
+    defer Downloads.close(move d)
+    scope {
+        let task = fork { d.run() }
+        defer {
+            d.stop()
+            std.tasks.Task.join_ok(move task)
+        }
+        body(d)?
+    }
+}
+
+/// Of the film below, made apart from the port.
+const HASH: str = "0800000000b6fb01"
+
+test "downloads go on, are checked and can go" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            for i in 0u64..12_000_001 { fake.media.push((((i * 7) ^ (i >> 13)) & 255).to_u8()) }
+            fake.entries = [film(5, "Arrival", .None, .None)].to_vec()
+            fake.entries[0].item.size = fake.media.len()
+            fake.entries[0].item.oshash = HASH
+            serve(fake) { port =>
+                let connection = Connection.pinned(fake.key, fake.key.public(), "127.0.0.1:$port")
+                let source = Source { server: "a", server_name: "Den", item: fake.entries[0].item.clone(), progress: .None, available: true, latency_ns: .Some(0) }
+                let title = merge([box("a")].to_vec(), on(fake.entries, []), std.Map.new(), 0)[0].clone()
+                // Slow enough to be stopped on the way.
+                fake.state.with { mut s => s.pace_ns = 60_000_000 }
+                running(dir) { d =>
+                    assert d.list().is_empty() && d.get("a", 5) is .None
+                    d.start(connection, source)?
+                    assert d.wait(PART)?.is_empty()
+                }?
+                // It stopped in the middle, as after a crash.
+                let part = parts(dir)[0].clone()
+                let size = std.sys.Fs.stat(part)?.len
+                assert size >= PART && size < fake.media.len()
+                let d = Downloads.open(dir)?
+                let x = d.get("a", 5)
+                assert x is .Some(x) && x.state == .Paused && x.done == size && x.server_name == "Den" && x.item == source.item
+                assert d.local_path(title) is .None
+                Downloads.close(move d)
+                fake.state.with { mut s => s.pace_ns = 0 }
+                running(dir) { d =>
+                    d.start(connection, source)?
+                    d.start(connection, source)?
+                    assert d.wait(std.u64.MAX)?.is_empty() && d.is(.Complete)
+                    let Option.Some(path) = d.local_path(title) else { fail Error.BadLink }
+                    assert path.ends_with(".mkv") && d.local_file("a", 5) == Option.Some(path.clone())
+                    assert std.sys.Fs.read(path)? == fake.media && parts(dir).is_empty()
+                    let asked = fake.state.with { mut s => s.heads.len() }
+                    d.start(connection, source)?
+                    assert d.list().len() == 1 && d.list()[0].done == fake.media.len() && fake.state.with { mut s => s.heads.len() } == asked
+                    d.remove("a", 5)?
+                    assert d.list().is_empty() && d.local_path(title) is .None && std.sys.Fs.list("$dir/downloads")?.is_empty()
+                    // Stopped, damaged, and so refused by its hash. Then again from the start.
+                    fake.state.with { mut s => s.pace_ns = 60_000_000 }
+                    d.start(connection, source)?
+                    assert d.wait(PART)?.is_empty()
+                    d.pause("a", 5)
+                    fake.state.with { mut s => s.pace_ns = 0 }
+                    assert d.is(.Paused)
+                    let bytes = std.sys.Fs.read(parts(dir)[0])?
+                    bytes[1000] ^= 255
+                    std.sys.Fs.write(parts(dir)[0], bytes)?
+                    d.start(connection, source)?
+                    assert d.wait(std.u64.MAX)?.contains("hash")
+                    assert d.done() == 0
+                    assert parts(dir).is_empty()
+                    // More bytes than the film has: they can't be of this one.
+                    std.sys.Fs.write("$dir/downloads/${base_of("a", 5)}.part", Vec.filled(fake.media.len() + 1, 1u8))?
+                    d.start(connection, source)?
+                    assert d.wait(std.u64.MAX)?.is_empty() && d.is(.Complete)
+                    d.remove("a", 5)?
+                    // All of it was there already: nothing to ask for, only to check.
+                    std.sys.Fs.write("$dir/downloads/${base_of("a", 5)}.part", fake.media.clone())?
+                    let asked = fake.state.with { mut s => s.heads.len() }
+                    d.start(connection, source)?
+                    assert d.wait(std.u64.MAX)?.is_empty() && d.is(.Complete) && fake.state.with { mut s => s.heads.len() } == asked
+                    // Someone cut it: it can't be played.
+                    let Option.Some(whole) = d.local_file("a", 5) else { fail Error.BadLink }
+                    std.sys.Fs.write(whole, [1u8].to_vec())?
+                    assert d.local_file("a", 5) is .None
+                    d.remove("a", 5)?
+                    // The server can't choose what the file ends in. A hash may be in capitals.
+                    let odd = source.clone()
+                    odd.item.container = "json"
+                    odd.item.oshash = std.text.ascii_upper_str(HASH)
+                    d.start(connection, odd)?
+                    assert d.wait(std.u64.MAX)?.is_empty() && d.is(.Complete)
+                    let Option.Some(bin) = d.local_path(title) else { fail Error.BadLink }
+                    assert bin.ends_with(".bin") && std.sys.Fs.read(bin)? == fake.media
+                    // Another file at the server: the copy goes.
+                    let replaced = source.clone()
+                    replaced.item.oshash = "0000000000000001"
+                    d.start(connection, replaced)?
+                    assert !std.sys.Fs.exists(bin)?
+                    assert d.wait(std.u64.MAX)?.contains("hash")
+                    assert d.local_file("a", 5) is .None
+                    // The file is shorter at the server than in the catalog.
+                    let longer = source.clone()
+                    longer.item.size += 10
+                    d.start(connection, longer)?
+                    assert d.wait(std.u64.MAX)?.contains("less than asked")
+                    d.remove("a", 5)?
+                    d.remove("a", 5)?
+                }?
+            }?
+        }?
+    }
+}
+
+test "a download that waits for its turn can be stopped" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            // Nothing runs: `pause` and `remove` must still end.
+            let key = SecretKey.generate()?
+            let d = Downloads.open(dir)?
+            defer Downloads.close(move d)
+            let source = Source { server: "a", server_name: "Den", item: film(5, "Arrival", .None, .None).item, progress: .None, available: true, latency_ns: .None }
+            let connection = Connection.pinned(key, key.public(), "127.0.0.1:1")
+            d.start(connection, source)?
+            assert d.get("a", 5) is .Some(x) && x.state == .Downloading
+            d.pause("a", 5)
+            assert d.get("a", 5) is .Some(x) && x.state == .Paused
+            d.start(connection, source)?
+            d.work()
+            // The first work was given up, so the second still waits.
+            assert d.get("a", 5) is .Some(x) && x.state == .Downloading
+            d.work()
+            assert d.get("a", 5) is .Some(x) && x.state is .Failed { .. }
+            // Started again while the old task still has the file: the new one waits for it, and `pause` only for the old.
+            d.start(connection, source)?
+            d.jobs.with { mut jobs => jobs.working.insert(base_of("a", 5), jobs.tickets) }
+            scope {
+                let paused = fork { d.pause("a", 5) }
+                while !(d.jobs.with { mut jobs => jobs.by_base.lookup(base_of("a", 5)) is .Some(job) && job.stop == .Pause }) { std.sys.Clock.sleep(TURN) }
+                let again = try d.start(connection, source)
+                assert again is .Ok(_) && d.get("a", 5) is .Some(x) && x.state == .Downloading
+                let working = fork { d.work(); d.work() }
+                std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+                assert d.get("a", 5) is .Some(x) && x.state == .Downloading
+                d.jobs.with { mut jobs => let _ = jobs.working.remove(base_of("a", 5)) }
+                std.tasks.Task.join_ok(move paused)
+                std.tasks.Task.join_ok(move working)
+            }
+            assert d.get("a", 5) is .Some(x) && x.state is .Failed { .. }
+            d.start(connection, source)?
+            d.remove("a", 5)?
+            d.work()
+            assert d.list().is_empty() && std.sys.Fs.list("$dir/downloads")?.is_empty()
+            // Nobody comes for it any more.
+            d.stop()
+            d.start(connection, source)?
+            assert d.get("a", 5) is .Some(x) && x.state == .Paused
+        }?
+    }
+}
+
+test "progress waits for its server" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("client") { dir =>
+            let fake = Fake.new()?
+            defer Fake.close(move fake)
+            fake.entries = [film(5, "Arrival", .None, .None)].to_vec()
+            let d = Downloads.open(dir)?
+            defer Downloads.close(move d)
+            let time = now_ms()
+            serve(fake) { port =>
+                let c = Client.open(dir)?
+                let key = c.pair(pair_link(fake, port), "x")?.key
+                let l = Library.open(move c)
+                l.refresh()?
+                let offline = Library.open(Client.open(dir)?)
+                let watched = Progress { position: 90_000, played: false, updated_at: time - 5000 }
+                d.set_progress(key, 5, watched)?
+                d.set_progress(key, 5, Progress { position: 1, updated_at: time - 6000, ..watched })?
+                assert d.progress(offline.titles[0]) == Option.Some(watched)
+                assert d.sync(mut offline)? == 0 && d.sync(mut l)? == 1 && d.sync(mut l)? == 0
+                assert fake.state.with { mut s => s.progress.lookup(5) } == Option.Some(watched)
+                // From a clock that is ahead: now.
+                d.set_progress(key, 5, Progress { position: 7, updated_at: time + 600_000, ..watched })?
+                assert d.progress(l.titles[0]) is .Some(p) && p.position == 7 && p.updated_at <= now_ms() && p.updated_at >= time
+                assert d.sync(mut l)? == 1
+                // A file that its server doesn't have is given up.
+                d.set_progress(key, 999, watched)?
+                assert d.sync(mut l)? == 0
+                assert std.sys.Fs.read("$dir/downloads/progress.json")? == std.bytes.of_str("[]")
+                assert d.list().is_empty()
+                // Each file has its own, and a server that is away gets them later.
+                let gone = Library { client: Client.open(dir)?, titles: l.titles.clone(), connections: std.Map.new() }
+                gone.connections.insert(key.clone(), Connection.pinned(fake.key, fake.key.public(), "127.0.0.1:1"))
+                d.set_progress(key, 5, watched)?
+                d.set_progress(key, 6, watched)?
+                assert d.read_pending().len() == 2 && d.sync(mut gone)? == 0 && d.read_pending().len() == 1 && d.read_pending()[0].file == 5
+            }?
+        }?
+    }
+}
+
+test "the time of an answer" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // The body takes longer than the head may, but never stands still for long.
+        let fake = Fake.new()?
+        defer Fake.close(move fake)
+        fake.slow = [(700i64, "HTTP/1.1 200 OK\r\n\r\n"), (1900, "a"), (1900, "b"), (1900, "c")].to_vec()
+        serve(fake) { port =>
+            let r = send("127.0.0.1:$port", Trust { server: fake.key.public() }, Request { method: "GET", path: "/" }, 3, CONNECT_NS)?
+            assert r.body == std.bytes.of_str("abc") && r.body_ns >= 5_600_000_000 && r.body_ns < 6_400_000_000
+        }?
+    }
+}
+
+test "a body that stands still" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let fake = Fake.new()?
+        defer Fake.close(move fake)
+        fake.slow = [(0i64, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\na"), (12_000, "bc")].to_vec()
+        serve(fake) { port =>
+            let start = now()
+            let r = try send("127.0.0.1:$port", Trust { server: fake.key.public() }, Request { method: "GET", path: "/" }, 3, CONNECT_NS)
+            assert r is .Err(.Io { why }) && why.kind == .TimedOut
+            let took = now() - start
+            assert took >= IDLE_NS && took < IDLE_NS + SECOND
+        }?
+    }
+}
+
+test "answers that end or are more than was asked for" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let fake = Fake.new()?
+        defer Fake.close(move fake)
+        fake.raw = .Some("HTTP/1.1 206 x\r\ncontent-length: 3\r\n\r\nabc")
+        serve(fake) { port =>
+            let c = Connection.pinned(fake.key, fake.key.public(), "127.0.0.1:$port")
+            assert c.read(1, 0, 2)?.len() == 3 && c.read(1, 0, 9)?.len() == 3
+            assert (try c.read(1, 0, 1)) is .Err(.BadResponse)
+            assert (try c.hls(1, "master.m3u8")) is .Err(.BadResponse)
+        }?
+        fake.raw = .Some("HTTP/1.1 200 x\r\ncontent-length: 3\r\n\r\nabc")
+        serve(fake) { port => assert (try Connection.pinned(fake.key, fake.key.public(), "127.0.0.1:$port").read(1, 0, 2)) is .Err(.BadResponse) }?
+        // Without a length only a proper end is one.
+        fake.raw = .Some("HTTP/1.1 200 x\r\n\r\nabc")
+        fake.abrupt = true
+        serve(fake) { port =>
+            fake.state.with { mut s => s.heads.clear() }
+            assert (try Connection.pinned(fake.key, fake.key.public(), "127.0.0.1:$port").hls(1, "master.m3u8")) is .Err(.Http { .. })
+            // Once more, and no more.
+            assert fake.state.with { mut s => s.heads.len() } == 2
+        }?
+    }
+}
+
+test "parts of a stream" {
+    for (name, limit) in [
+        ("master.m3u8", 65_536u64), ("v/index.m3u8", 8_388_608), ("v/init.mp4", 1_048_576), ("a/1.m4s", 2_097_152), ("v/1.m4s", 68_157_440), ("init.mp4", 0), ("v/1.ts", 0), ("", 0), ("/v/1.m4s", 0), ("v//1.m4s", 0)
+        ("v/.1.m4s", 0), ("../1.m4s", 0), ("v/1.m4s?x", 0), ("v/a b.m4s", 0), ("v/1.m4s/", 0)
+    ] { assert (hls_limit(name) ?? 0) == limit }
+    assert hls_limit("${std.text.repeat("v", 76)}.m4s") is .Some(_) && hls_limit("${std.text.repeat("v", 77)}.m4s") is .None
+}
+
+test "blanks around a link" {
+    for (text, want) in [("", ""), (" ", ""), ("a", "a"), (" a b ", "a b"), ("\t\né\u{a0}", "é"), ("\u{3000}日 本\u{2003}\u{2003}", "日 本"), ("😀 ", "😀"), (" 😀é日", "😀é日"), ("\u{200b}", "\u{200b}")] { assert trim(text) == want }
+}

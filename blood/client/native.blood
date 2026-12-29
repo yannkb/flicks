@@ -1,0 +1,74 @@
+/// The calls into `native/*.c`, which `native/client.h` describes.
+namespace client
+
+pub shareable extern service Native {
+    fn key_public(secret: [u8], mut out: [u8]) -> i32 = "cl_key_public"
+    fn point_ok(point: [u8]) -> i32 = "cl_point_ok"
+    fn sign(secret: [u8], message: [u8], mut out: [u8]) -> i32 = "cl_sign"
+    fn verify(point: [u8], message: [u8], signature: [u8]) -> i32 = "cl_verify"
+    fn certificate(point: [u8], name: [u8], issuer: [u8], issuer_name: [u8], authority: i32, from: i64, to: i64, mut out: [u8]) -> u64 = "cl_certificate"
+    fn certificate_ok(der: [u8]) -> i32 = "cl_certificate_ok"
+    fn tls_open(point: [u8], name: [u8], extra: [u8]) -> u64 = "cl_tls_open"
+    fn tls_serve(secret: [u8], chain: [u8]) -> u64 = "cl_tls_serve"
+    fn tls_feed(tls: u64, data: [u8]) -> i32 = "cl_tls_feed"
+    fn tls_drain(tls: u64, mut out: [u8]) -> i64 = "cl_tls_drain"
+    fn tls_handshake(tls: u64) -> i32 = "cl_tls_handshake"
+    fn tls_write(tls: u64, data: [u8]) -> i32 = "cl_tls_write"
+    fn tls_read(tls: u64, mut out: [u8]) -> i64 = "cl_tls_read"
+    fn tls_end(tls: u64) = "cl_tls_end"
+    fn tls_why(tls: u64, mut out: [u8]) -> u64 = "cl_tls_why"
+    fn tls_close(tls: u64) = "cl_tls_close"
+    fn lookup_open(name: [u8], mut fd: i32) -> u64 = "cl_lookup_open"
+    fn lookup_take(lookup: u64, mut out: [u8]) -> i32 = "cl_lookup_take"
+    fn lookup_close(lookup: u64) = "cl_lookup_close"
+    fn make_private(path: [u8]) -> i32 = "cl_make_private"
+}
+
+/// What a call answers instead of a number.
+priv const NONE: i64 = -1
+priv const FAILED: i64 = -2
+priv const ENDED: i64 = -3
+
+@derive(Eq, Show)
+pub enum Error {
+    Io { why: std.sys.IoError }
+    /// The system gave no random bytes.
+    Random
+    KeyFile { path: str }
+    ServerList { path: str }
+    /// The server was refused before it could answer.
+    Tls { why: str }
+    /// The answer isn't HTTP, or stopped early.
+    Http { why: str }
+    BadLink
+    BadAddress
+    BadResponse
+    WrongServer
+    Unreachable { tried: u64, last: Error }
+    NotPaired
+    /// What the server said no with.
+    Status { code: u16, message: str }
+    NoHome
+    /// The task that asked was cancelled.
+    Cancelled
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { why } => if why.path.is_empty() { "${why.kind}" } else { "${why.kind}: ${why.path}" }
+        .Random => "the OS random source failed"
+        .KeyFile { path } => "$path is not a Flicks key file"
+        .ServerList { path } => "$path is not a Flicks server list"
+        .Tls { why } => "TLS: $why"
+        .Http { why } => "HTTP: $why"
+        .BadLink => "not a Flicks pairing link"
+        .BadAddress => "not a host:port address"
+        .BadResponse => "the server answered with a malformed response"
+        .WrongServer => "that address isn't the server the link names (its key or signature doesn't match)"
+        .Unreachable { tried, last } => "couldn't reach the server at any of its $tried addresses (last: ${Error.message(last)})"
+        .NotPaired => "this device isn't paired with that server"
+        .Status { code, message } => "$message ($code)"
+        .NoHome => "can't find the home directory"
+        .Cancelled => "stopped"
+    }
+}

@@ -1,0 +1,158 @@
+/// The other half is `crates/client/examples/client.rs`, which also has the server for `ask`. `library DIR LINK` is for a
+/// real server (`flicks serve`), next to `flicks ls` and `flicks download`.
+namespace compare.client
+
+@derive(std.Json)
+struct Catalogs { servers: Vec<client.Server>, catalogs: std.Map<str, Vec<client.Entry>>, latencies: std.Map<str, u64> }
+
+fn records(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let r = std.bytes.Reader.new(d)
+    while r.u32_be() is .Some(size) {
+        let .Some(x) = r.take(size.to_u64()) else { break }
+        out.push(x.to_vec())
+    }
+    out
+}
+
+fn hex(d: [u8]) -> str { std.enc.hex_str(d) }
+
+fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+fn progress(p: Option<client.Progress>) -> str { if p is .Some(p) { "${p.position} ${p.played} ${p.updated_at}" } else { "-" } }
+
+fn merged(d: [u8]) -> Vec<client.Title> needs { std.sys.Clock } fails { std.json.Bad } {
+    let c = std.json.decode_bytes<Catalogs>(d)?
+    client.merge(c.servers, c.catalogs, c.latencies, std.sys.Clock.wall().ns / 1_000_000)
+}
+
+fn describe(d: [u8]) -> str needs { client.Native, std.sys.Clock } {
+    let (kind, d) = (d[0], d[1..])
+    match kind {
+        0 => "${client.valid_name(text_of(d))}"
+        1 => "${client.valid_addr(text_of(d))} ${client.host_of(text_of(d))} ${client.host_header(text_of(d))}"
+        2 => match client.Link.parse(text_of(d)) {
+            .None => "none"
+            .Some(l) => "${hex(l.server.bytes())} ${hex(l.code)} ${std.text.join(l.addrs, "|")}"
+        }
+        3 => if client.decode(text_of(d), 64) is .Some(b) { hex(b) } else { "none" }
+        4 => if (try std.json.decode_bytes<Vec<client.Entry>>(d)) is .Ok(e) { std.json.encode(e) } else { "bad" }
+        5 => {
+            let out = ""
+            let titles = try { merged(d)? } catch { _ => return "bad" }
+            for t in titles {
+                let best = if t.best() is .Some(at) { "$at" } else { "-1" }
+                out.push("${compare.h264.hash(std.bytes.of_str(std.json.encode(t.item)))} $best ${progress(t.progress)} |")
+                for s in t.sources { out.push(" ${s.server} ${s.item.id} ${s.available} ${progress(s.progress)},") }
+                out.push("\n")
+            }
+            "${out}end"
+        }
+        6 => if client.SecretKey.from_bytes(d) is .Some(k) { hex(k.public().bytes()) } else { "none" }
+        7 => "${client.PublicKey.from_bytes(d) is .Some(_)}"
+        8 => if client.PublicKey.from_bytes(d[0..33]) is .Some(k) { "Some(${k.verify(d[97..], d[33..97])})" } else { "None" }
+        9 => {
+            let f = records(d)
+            let time = std.bytes.Reader.new(f[5])
+            let at = time.u64_be() ?? 0
+            let said = client.transcript(f[0], f[4], text_of(f[1]))
+            let proof = client.pair_proof(f[0], f[6], said)
+            let request = client.request_message(f[0], text_of(f[1]), text_of(f[2]), text_of(f[3]), f[4], at, f[6])
+            "${hex(request.bytes())} ${hex(said.bytes())} ${hex(proof)} ${hex(client.PairRequest.message(said, proof).bytes())} ${hex(client.PairReply.message(said, text_of(f[2]), at & 1 == 1).bytes())}"
+        }
+        10 => "${client.is_dns_name(text_of(d))}"
+        _ => ""
+    }
+}
+
+fn kind(e: client.Error) -> str {
+    match e { .Io { .. } => "io", .Http { .. } => "http", .BadResponse => "large", .BadAddress => "address", _ => "other" }
+}
+
+/// Whether the certificates of servers are taken: an address and the file of an authority for each.
+fn certificates(args: [str]) needs { client.Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..args.len() / 2 {
+        let extra = std.sys.Fs.read(args[2 * i + 2])?
+        let line = try {
+            let server = client.SecretKey.generate()?.public()
+            let _ = client.send(args[2 * i + 1], client.Trust { server, extra }, client.Request { method: "GET", path: "/" }, client.MAX_RESPONSE, 5_000_000_000)?
+            "taken"
+        } catch {
+            client.Error.Http { .. } => "taken"
+            e => "refused ${e.message()}"
+        }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+}
+
+/// Pairs with a server, unless `link` is empty, then lists the library of the data folder `dir`, and downloads the first
+/// file of each title that can be reached.
+fn library(mut o: std.bytes.Bytes, dir: str, link: str) needs { client.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { client.Error } {
+    let c = client.Client.open(dir)?
+    if !link.is_empty() { o.push_str("paired with ${c.pair(link, "Blood")?.name}\n") }
+    let l = client.Library.open(move c)
+    l.refresh()?
+    let d = client.Downloads.open(dir)?
+    defer client.Downloads.close(move d)
+    scope {
+        let task = fork { d.run() }
+        defer {
+            d.stop()
+            std.tasks.Task.join_ok(move task)
+        }
+        for t in l.titles {
+            o.push_str("${t.item.title} ${t.item.year ?? 0} ${t.item.size} ${t.item.oshash} ${progress(t.progress)} ${t.sources.len()} ${t.available()}\n")
+            let Option.Some(at) = t.best() else { continue }
+            let Option.Some(connection) = l.connection(t.sources[at].server) else { continue }
+            let _ = connection.call<Option<client.Progress>>("PUT", "/progress/${t.sources[at].item.id}", std.json.encode(client.Progress { position: 5, played: false, updated_at: 1_700_000_000_000 }))?
+            d.start(connection, t.sources[at])?
+            while d.get(t.sources[at].server, t.sources[at].item.id) is .Some(x) && x.state == .Downloading { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+        }
+        for x in d.list() { o.push_str("${x.item.title} ${x.state} ${x.done}\n") }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, client.Native, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args[0] == "certificates" { return certificates(args)? }
+        let list = if args[0] == "library" { [] } else { records(std.sys.Fs.read(args[1])?) }
+        let o = std.bytes.Bytes.new()
+        match args[0] {
+            "text" => for d in list { o.push_str("${describe(d)}\n") }
+            "sign" => {
+                let out: Vec<u8> = []
+                for d in list {
+                    if d[0] != 0 { continue }
+                    let (key, signature) = try { let k = client.SecretKey.generate()?; (k.public(), k.sign(d)?) } catch { _ => continue }
+                    out.push_u32_be((98 + d.len()).to_u32())
+                    out.push(8)
+                    out.push_bytes(key.bytes())
+                    out.push_bytes(signature)
+                    out.push_bytes(d)
+                }
+                std.sys.Fs.write(args[2], out)?
+            }
+            "ask" => if client.PublicKey.parse(args[3]) is .Some(server) {
+                for i in 0..list.len() {
+                    let line = try {
+                        let r = client.send("127.0.0.1:${args[2]}", client.Trust { server }, client.Request { method: "GET", path: "/$i" }, client.MAX_RESPONSE, 5_000_000_000)?
+                        "${r.status} ${r.body.len()} ${compare.h264.hash(r.body)}"
+                    } catch { e => kind(e) }
+                    o.push_str("$i $line\n")
+                }
+            }
+            "time" => for d in list {
+                if d[0] != 5 { continue }
+                let start = std.perf.now_ns()
+                let c = try { std.json.decode_bytes<Catalogs>(d[1..])? } catch { _ => continue }
+                let read = std.perf.now_ns()
+                let n = client.merge(c.servers, c.catalogs, c.latencies, 0).len()
+                o.push_str("read in ${(read - start) / 1000} us, merged $n titles in ${(std.perf.now_ns() - read) / 1000} us\n")
+            }
+            _ => {}
+        }
+        if args[0] == "library" { try { library(mut o, args[1], args[2])? } catch { e => o.push_str("${e.message()}\n") } }
+        std.sys.Stdio.write_out(o)?
+    }
+}

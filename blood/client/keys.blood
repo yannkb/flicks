@@ -1,0 +1,119 @@
+/// Keys, text forms and signed messages, for both sides. A public key is a compressed P-256 point (33 bytes), a
+/// signature is `r || s` (64 bytes), and both travel as base64url without padding. Every signed message starts with a
+/// label of its own and a NUL, and a field of any length has its length before it as a big-endian u32.
+namespace client
+
+pub const PUBLIC_KEY_LEN: u64 = 33
+priv const SECRET_LEN: u64 = 32
+priv const SIGNATURE_LEN: u64 = 64
+
+/// A key that can sign.
+@derive(Copy)
+pub struct SecretKey { priv bytes: [u8; 32] }
+
+/// A point on the curve: nothing else can be made into one.
+@derive(Copy, Eq)
+pub struct PublicKey { priv bytes: [u8; 33] }
+
+pub fn SecretKey.from_bytes(bytes: [u8]) -> Option<SecretKey> needs { Native } {
+    if bytes.len() != SECRET_LEN { return .None }
+    let key = SecretKey { bytes: [0; 32] }
+    std.slice.copy_bytes(mut key.bytes, bytes)
+    let public: [u8; 33] = [0; 33]
+    if Native.key_public(key.bytes, mut public) == 1 { .Some(key) } else { .None }
+}
+
+/// A new random key.
+pub fn SecretKey.generate() -> SecretKey needs { Native, std.sys.Random } fails { Error } {
+    // 32 random bytes are a key but for one time in 2^32.
+    for _ in 0..8 { if SecretKey.from_bytes(random(SECRET_LEN)?) is .Some(key) { return key } }
+    fail .Random
+}
+
+pub fn SecretKey.bytes(k: SecretKey) -> [u8] { k.bytes }
+
+pub fn SecretKey.public(k: SecretKey) -> PublicKey needs { Native } {
+    let key = PublicKey { bytes: [0; 33] }
+    let _ = Native.key_public(k.bytes, mut key.bytes)
+    key
+}
+
+pub fn SecretKey.sign(k: SecretKey, message: [u8]) -> [u8; 64] needs { Native } fails { Error } {
+    let out: [u8; 64] = [0; 64]
+    if Native.sign(k.bytes, message, mut out) != 1 { fail .Random }
+    out
+}
+
+pub fn PublicKey.from_bytes(bytes: [u8]) -> Option<PublicKey> needs { Native } {
+    if bytes.len() != PUBLIC_KEY_LEN || Native.point_ok(bytes) != 1 { return .None }
+    let key = PublicKey { bytes: [0; 33] }
+    std.slice.copy_bytes(mut key.bytes, bytes)
+    .Some(key)
+}
+
+pub fn PublicKey.parse(text: str) -> Option<PublicKey> needs { Native } {
+    if decode(text, PUBLIC_KEY_LEN) is .Some(bytes) { PublicKey.from_bytes(bytes) } else { .None }
+}
+
+pub fn PublicKey.bytes(k: PublicKey) -> [u8] { k.bytes }
+
+pub fn PublicKey.text(k: PublicKey) -> str { encode(k.bytes) }
+
+pub fn PublicKey.verify(k: PublicKey, message: [u8], signature: [u8]) -> bool needs { Native } {
+    signature.len() == SIGNATURE_LEN && Native.verify(k.bytes, message, signature) == 1
+}
+
+/// The text form of every key, code, nonce and signature.
+pub fn encode(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// `None` for anything but the text form of at most `most` bytes.
+pub fn decode(text: str, most: u64) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 || text.len() / 4 * 3 + text.len() % 4 * 3 / 4 > most { return .None }
+    try { .Some(std.enc.base64_decode_vec(text, .UrlNoPad)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail .Random }
+}
+
+/// What a signature covers.
+pub struct Message { priv bytes: Vec<u8> }
+
+pub fn Message.new(label: str) -> Message {
+    let bytes = std.bytes.of_str(label)
+    bytes.push(0)
+    Message { bytes }
+}
+
+/// Adds a field with its length before it.
+pub fn Message.field(mut m: Message, bytes: [u8]) {
+    m.bytes.push_u32_be(bytes.len().to_u32())
+    m.bytes.push_bytes(bytes)
+}
+
+/// Adds a field that always has the same length.
+pub fn Message.fixed(mut m: Message, bytes: [u8]) { m.bytes.push_bytes(bytes) }
+
+pub fn Message.bytes(m: Message) -> [u8] { m.bytes }
+
+pub const NONCE_LEN: u64 = 16
+
+/// What the signature of a request covers.
+pub fn request_message(server: [u8], method: str, path: str, range: str, body: [u8], timestamp: u64, nonce: [u8]) -> Message {
+    let m = Message.new("flicks-req-v1")
+    m.field(server)
+    m.field(method)
+    m.field(path)
+    m.field(range)
+    m.fixed(std.crypto.sha256(body))
+    m.bytes.push_u64_be(timestamp)
+    m.fixed(nonce)
+    m
+}
+
+/// The `Authorization` header of a request: who asks, when, a number used once, and the signature.
+pub fn authorization(device: SecretKey, server: [u8], method: str, path: str, range: str, body: [u8], timestamp: u64) -> str needs { Native, std.sys.Random } fails { Error } {
+    let nonce = random(NONCE_LEN)?
+    let signature = device.sign(request_message(server, method, path, range, body, timestamp, nonce).bytes())?
+    "Flicks ${device.public().text()} $timestamp ${encode(nonce)} ${encode(signature)}"
+}

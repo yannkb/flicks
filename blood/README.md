@@ -13,6 +13,9 @@ A rewrite of [Flicks](https://github.com/anomalyco/flicks) from Rust to Blood, c
 12 crates are MIT OR Apache-2.0 (94,744 lines): their ports carry the same licence.
 The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, as the owner of this fork reported on 28/12/2026. It is not under an open licence: all rights stay with Anomaly.
 
+## Before the first build
+`scripts/awslc.sh` puts AWS-LC, for TLS and P-256, into `client/vendor/awslc`. It isn't in the repository. The script checks its SHA-256.
+
 ## Order
 
 | Step | Crates | Rust lines | Open licence | State |
@@ -22,7 +25,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
-| 6 | `client`: the protocol | 2,625 | no | |
+| 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
@@ -195,3 +198,29 @@ Not there: `permissions`, which is for Windows only, and the priority of the thr
 Tests need the hardware of a Mac with Apple silicon. Other versions of macOS could encode a little differently: the tests allow for some of that.
 
 `compare/hardware.py` makes and damages the films, `compare/colors.py` makes the pictures.
+
+The protocol (`client`), against the same functions in Rust (29/12/2026):
+
+- 858,000 random names, addresses, links, catalogs, keys, messages and libraries to merge give the same text.
+- 47,000 answers of a server, good and damaged, in pieces of all sizes, are read the same: status, body, kind of error.
+- 3,000 signatures made on each side are good on the other.
+- Of 76 kinds of certificates 72 are judged the same, and 4 are refused that Rust takes. 7 public sites are taken and 5 bad ones refused by both.
+- With the real server in Rust it pairs, lists, saves progress and downloads 252 MB byte for byte. Each side goes on with the data folder of the other.
+- 252 MB of films download in 0.42 to 0.48 s from this machine. Rust takes 0.51 to 0.52 s for 189 MB.
+- A request to the server takes 0.5 ms as in Rust, and 1.5 ms through a proxy (Rust 0.9), for which the certificate is checked each time.
+- 60,000 files of 3 servers are merged in 133 to 141 ms (Rust 117 to 121).
+- Of 250 random ways to break it, 28 change nothing and 16 don't compile. The tests notice 205 of the other 206.
+
+Different from Rust:
+
+- Signatures have a random number in them, not one made from the message (RFC 6979).
+- Refused here only: an RSA or EC key that isn't for signing, an authority in between that isn't for certificates, a trusted authority that has expired, isn't marked as one, is for clients only or calls something critical that nobody knows, a server's certificate for clients by Netscape's old mark or with the name of its issuer, and compact public keys (tag 5).
+- TUBITAK's root is left out: Rust takes it for names in `.tr` only.
+- Each connection is a new one for TLS. Rust takes up the last one.
+- A capital sigma at the end of a word sorts as in the middle of one.
+- JSON: half a surrogate pair is read as U+FFFD, not refused. Twice the same `error`, or a list for an object, may be read otherwise.
+- A download that is started while it is being paused waits for the old one to end. In Rust both can write for a moment.
+- A head between 408 KB and about twice that is refused. In Rust it depends on how the bytes arrive.
+- Paths have to be UTF-8, and the texts of errors of the system and of TLS differ.
+
+`compare/answers.py` makes and damages what is read, `compare/certificates.py` makes the certificates and runs both halves.

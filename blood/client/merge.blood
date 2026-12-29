@@ -1,0 +1,262 @@
+/// One library from every saved server. Files are the same title when TMDB says so or, without it, by their title, year,
+/// season and episode. The copy to play is on a server that answered, then the sharpest, then the largest, then the
+/// nearest. A server that doesn't answer keeps its titles from last time, marked as not there. The newest progress wins,
+/// and is written back to the servers that are behind.
+namespace client
+
+/// The last catalog of each server, in the data folder.
+pub const CATALOG_FILE: str = "catalog.json"
+
+/// What makes files on different servers the same title.
+@derive(Eq, Ord, Show)
+pub enum Key {
+    Tmdb { media: Option<str>, id: u64, season: Option<u16>, episode: Option<u16> }
+    /// The title's letters and digits, in lower case.
+    Name { title: str, year: Option<u16>, season: Option<u16>, episode: Option<u16> }
+    /// A title without letters or digits: this file alone.
+    File { server: str, id: i64 }
+}
+
+/// How far ahead of this clock progress may be. Later than that, it comes from a wrong clock or a forged answer, and
+/// would win for ever.
+priv const AHEAD_MS: i64 = 60_000
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000 }
+
+/// Lower case as Rust has it, but for a capital sigma at the end of a word.
+priv fn push_lower(mut out: str, c: std.text.Char) {
+    if c == 304 { out.push("i\u{307}") } else { std.text.push_char(mut out, std.text.lower_char(c)) }
+}
+
+priv fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() { push_lower(mut out, c) }
+    out
+}
+
+priv fn Key.name(item: Item, server: str) -> Key {
+    let title = ""
+    for c in item.title.chars() { if std.text.is_alphanumeric(c) { push_lower(mut title, c) } }
+    if title.is_empty() { return .File { server: server.clone(), id: item.id } }
+    .Name { title, year: item.year, season: item.season, episode: item.episode }
+}
+
+/// One file of a title, on one server.
+@derive(Eq, Show)
+pub struct Source {
+    /// The server's key.
+    pub server: str
+    pub server_name: str
+    pub item: Item
+    pub progress: Option<Progress>
+    /// The server answered last time. Else this is from an earlier catalog.
+    pub available: bool
+    /// How long it took to reach the server.
+    pub latency_ns: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct Title {
+    pub key: Key
+    /// What to show: the best copy's, or the first one's when no server answered.
+    pub item: Item
+    /// In the order of the servers.
+    pub sources: Vec<Source>
+    /// The newest of any copy.
+    pub progress: Option<Progress>
+}
+
+pub fn Title.available(t: Title) -> bool { t.sources.any { s => s.available } }
+
+/// The place in `sources` of the copy to play, or `None` when no server with one answered.
+pub fn Title.best(t: Title) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..t.sources.len() {
+        if t.sources[i].available && (best is .None || !is_better(t.sources[best ?? 0], t.sources[i])) { best = .Some(i) }
+    }
+    best
+}
+
+priv fn pixels(i: Item) -> u64 { (i.width ?? 0).to_u64() * (i.height ?? 0).to_u64() }
+
+/// Whether `a` is strictly better than `b`.
+priv fn is_better(a: Source, b: Source) -> bool {
+    let (x, y) = (pixels(a.item), pixels(b.item))
+    if x != y { return x > y }
+    if a.item.size != b.item.size { return a.item.size > b.item.size }
+    (a.latency_ns ?? 0) < (b.latency_ns ?? 0)
+}
+
+/// The later one when they are equally new.
+priv fn newer(a: Option<Progress>, b: Option<Progress>) -> Option<Progress> {
+    let (.Some(x), .Some(y)) = (a, b) else { return if a is .None { b } else { a } }
+    if y.updated_at >= x.updated_at { b } else { a }
+}
+
+priv fn newest(sources: [Source]) -> Option<Progress> {
+    let out: Option<Progress> = .None
+    for s in sources { out = newer(out, s.progress) }
+    out
+}
+
+/// `p`, unless it claims to be from the future.
+priv fn current(p: Option<Progress>, now: i64) -> Option<Progress> {
+    if p is .Some(x) && x.updated_at > now.saturating_add(AHEAD_MS) { .None } else { p }
+}
+
+/// Puts the files of every server together. Servers with a time in `latencies` answered. Files that TMDB knows go first,
+/// so that a copy it doesn't know joins them by name, or without a year when only one title has that name.
+pub fn merge(servers: [Server], catalogs: std.Map<str, Vec<Entry>>, latencies: std.Map<str, u64>, now: i64) -> Vec<Title> {
+    let titles: Vec<Title> = []
+    let by_key: std.BTreeMap<Key, u64> = std.BTreeMap.new()
+    // By name without the year. `None` when two titles share it.
+    let yearless: std.BTreeMap<Key, Option<u64>> = std.BTreeMap.new()
+    for matched in [true, false] {
+        for server in servers {
+            let Option.Some(entries) = catalogs.get_view(server.key) else { continue }
+            let latency: Option<u64> = latencies.lookup(server.key)
+            for e in entries {
+                if (e.item.tmdb_id is .Some(_)) != matched { continue }
+                let name = Key.name(e.item, server.key)
+                let key = match e.item.tmdb_id {
+                    .Some(id) => Key.Tmdb { media: e.item.tmdb_media.clone(), id, season: e.item.season, episode: e.item.episode }
+                    .None => name.clone()
+                }
+                let found: Option<u64> = by_key.get_cloned(key)
+                if found is .None && !matched { found = yearless.get_cloned(name) ?? .None }
+                let at = found ?? titles.len()
+                if at == titles.len() { titles.push(Title { key: key.clone(), item: e.item.clone(), sources: [], progress: .None }) }
+                if matched && name is .Name { title, year: .Some(_), season, episode } {
+                    let alias = Key.Name { title: title.clone(), year: .None, season, episode }
+                    let same = (yearless.get_cloned(alias) ?? .Some(at)) == Option.Some(at)
+                    yearless.insert(alias, if same { .Some(at) } else { .None })
+                }
+                if !by_key.contains(key) { by_key.insert(key, at) }
+                if !by_key.contains(name) { by_key.insert(name, at) }
+                titles[at].sources.push(Source {
+                    server: server.key.clone(), server_name: server.name.clone(), item: e.item.clone(), progress: current(e.progress, now)
+                    available: latency is .Some(_), latency_ns: latency
+                })
+            }
+        }
+    }
+    for t in mut titles {
+        // Keeps the order within a server.
+        t.sources.sort_by { (a: Source, b: Source) -> std.Ordering => place(servers, a.server).cmp(place(servers, b.server)) }
+        t.progress = newest(t.sources)
+        if t.best() is .Some(at) { t.item = t.sources[at].item.clone() }
+    }
+    sorted(move titles)
+}
+
+priv fn place(servers: [Server], key: str) -> u64 { servers.find_index({ s => s.key == key }) ?? servers.len() }
+
+@derive(Eq, Ord)
+priv struct Place { title: str, year: Option<u16> = .None, season: Option<u16>, episode: Option<u16>, id: i64 = 0, at: u64 }
+
+/// By title, year, season and episode.
+priv fn sorted(move titles: Vec<Title>) -> Vec<Title> {
+    let order: Vec<Place> = []
+    for i in 0..titles.len() {
+        let item = titles[i].item
+        order.push(Place { title: lower(item.title), year: item.year, season: item.season, episode: item.episode, at: i })
+    }
+    order.sort()
+    let from: Vec<Option<Title>> = []
+    for t in move titles { from.push(.Some(move t)) }
+    let out: Vec<Title> = []
+    for o in order { if std.mem.take(mut from[o.at]) is .Some(t) { out.push(t) } }
+    out
+}
+
+/// Every saved server's catalog, put together.
+pub struct Library {
+    pub client: Client
+    pub titles: Vec<Title>
+    /// To the servers that answered last time, by key.
+    priv connections: std.Map<str, Connection>
+}
+
+/// The library as it was, no server reached yet.
+pub fn Library.open(move client: Client) -> Library needs { std.sys.Clock, std.sys.Fs } {
+    let titles = merge(client.servers, read_catalogs(client), std.Map.new(), now_ms())
+    Library { client, titles, connections: std.Map.new() }
+}
+
+/// None when there is no such file, or it can't be read.
+priv fn read_catalogs(c: Client) -> std.Map<str, Vec<Entry>> needs { std.sys.Fs } {
+    try { std.json.decode_bytes<std.Map<str, Vec<Entry>>>(std.sys.Fs.read("${c.dir}/$CATALOG_FILE")?)? } catch {
+        std.sys.IoError { .. } => std.Map.new()
+        std.json.Bad { .. } => std.Map.new()
+    }
+}
+
+/// A connection to the server with this key, if it answered last time.
+pub fn Library.connection(l: Library, server: str) -> Option<Connection> {
+    l.connections.lookup(server)
+}
+
+priv struct Fetched { connection: Connection, server: Server, latency_ns: u64, entries: Vec<Entry> }
+
+priv fn fetch_catalog(c: Client, key: str) -> Fetched needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let started = now()
+    let (connection, server) = c.reach(key)?
+    let latency_ns = now() - started
+    let entries = connection.items()?
+    Fetched { connection, server, latency_ns, entries }
+}
+
+/// Asks all servers at once, keeps what they said for next time, and writes the newest progress to the copies that are
+/// behind.
+pub fn Library.refresh(mut l: Library) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let catalogs = read_catalogs(l.client)
+    for key in catalogs.keys() { if place(l.client.servers, key) == l.client.servers.len() { let _ = catalogs.remove(key) } }
+    l.connections = std.Map.new()
+    let latencies: std.Map<str, u64> = std.Map.new()
+    let client = l.client
+    let n = client.servers.len()
+    // One that doesn't answer takes as long as all that don't.
+    let answers = std.tasks.for_n_bounded<Result<Fetched, Error>>(n, std.num.max(n, 1)) { i => try fetch_catalog(client, client.servers[i].key) }
+    for a in move answers {
+        let Result.Ok(f) = a else { continue }
+        let Fetched { connection, server, latency_ns, entries } = f
+        l.client.update(server)?
+        catalogs.insert(server.key.clone(), entries)
+        latencies.insert(server.key.clone(), latency_ns)
+        l.connections.insert(server.key.clone(), connection)
+    }
+    write_private("${l.client.dir}/$CATALOG_FILE", std.json.encode(catalogs))?
+    l.titles = merge(l.client.servers, catalogs, latencies, now_ms())
+    for t in mut l.titles {
+        let Option.Some(newest) = t.progress else { continue }
+        for s in mut t.sources {
+            if s.progress is .Some(p) && p.updated_at >= newest.updated_at { continue }
+            let Option.Some(c) = l.connections.get_view(s.server) else { continue }
+            // One that fails gets it next time.
+            if (try put_progress(c, s.item.id, newest)) is .Ok(stored) { s.progress = current(stored, now_ms()) }
+        }
+    }
+}
+
+priv fn put_progress(c: Connection, file: i64, p: Progress) -> Option<Progress> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    c.call<Option<Progress>>("PUT", "/progress/$file", std.json.encode(p))?
+}
+
+/// Saves progress to every copy of a title that can be reached. Fails when none took it: one that was away gets it on a
+/// later refresh.
+pub fn Library.set_progress(mut l: Library, key: Key, progress: Progress) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let Option.Some(at) = l.titles.find_index({ t => t.key == key }) else { fail .Status { code: 404, message: "no such title" } }
+    let failed: Option<Error> = .Some(.Status { code: 503, message: "every server with that title is offline" })
+    for s in mut l.titles[at].sources {
+        let Option.Some(c) = l.connections.get_view(s.server) else { continue }
+        match try put_progress(c, s.item.id, progress) {
+            .Ok(stored) => {
+                s.progress = current(stored, now_ms())
+                failed = .None
+            }
+            .Err(e) => if failed is .Some(_) { failed = .Some(e) }
+        }
+    }
+    l.titles[at].progress = newest(l.titles[at].sources)
+    if failed is .Some(e) { fail e }
+}

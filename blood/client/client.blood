@@ -1,0 +1,356 @@
+/// This device: its key, the servers it is paired with, and connections to them.
+namespace client
+
+/// In the data folder.
+pub const KEY_FILE: str = "client.key"
+pub const SERVERS_FILE: str = "servers.json"
+
+/// The most bytes that one `Connection.read` asks for.
+pub const MAX_READ: u64 = 8 * 1024 * 1024
+/// The most addresses tried for one server.
+priv const MAX_ADDRS: u64 = 64
+/// How long the first address has before the others are tried as well.
+priv const HEAD_START_NS: u64 = 250_000_000
+priv const SECRET_MODE: u32 = 384 // 0600
+priv const FOLDER_MODE: u32 = 448 // 0700
+
+/// Where this device keeps its key, its servers and its downloads.
+pub fn data_dir() -> str needs { std.sys.Env } fails { Error } {
+    let mac = std.os.target() is .MacOs
+    if !mac && std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(base) { return "$base/flicks" }
+    let Option.Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .NoHome }
+    if mac { "$home/Library/Application Support/Flicks" } else { "$home/.local/share/flicks" }
+}
+
+priv fn of_io(e: std.sys.IoError) -> Error { .Io { why: e.clone() } }
+
+/// Replaces a file by way of one beside it. Only its owner can read it.
+priv fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        let beside = "$path.tmp"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(beside), .Truncate, SECRET_MODE)?
+        {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.rename(beside, path)?
+    } catch { e => fail of_io(e) }
+}
+
+/// Reads a key file: the 32 bytes as they are.
+pub fn load_key(path: str) -> SecretKey needs { Native, std.sys.Fs } fails { Error } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, SECRET_LEN)? } catch {
+        std.sys.IoError { kind, .. } if kind == .Invalid => fail .KeyFile { path: path.clone() }
+        e => fail of_io(e)
+    }
+    SecretKey.from_bytes(bytes) ?? fail .KeyFile { path: path.clone() }
+}
+
+/// Reads a key file, or makes it when there is none. Only its owner can read it.
+pub fn load_or_create_key(path: str) -> SecretKey needs { Native, std.sys.Fs, std.sys.Random } fails { Error } {
+    try { return load_key(path)? } catch {
+        Error.Io { why } if why.kind == .NotFound => {}
+        e => fail e
+    }
+    let key = SecretKey.generate()?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, SECRET_MODE)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, key.bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch { e => fail of_io(e) }
+    key
+}
+
+pub struct Client {
+    pub dir: str
+    priv key: SecretKey
+    pub servers: Vec<Server>
+    /// Authorities to trust besides the public ones.
+    priv extra: Vec<u8> = []
+}
+
+/// Opens the data folder, which only its owner can enter, and makes it and the key when there are none.
+pub fn Client.open(dir: str) -> Client needs { Native, std.sys.Fs, std.sys.Random } fails { Error } {
+    try { make_folders(dir)? } catch { e => fail of_io(e) }
+    // One from before can be open to others.
+    let failed = Native.make_private(dir)
+    if failed != 0 { fail of_io(std.sys.io_of(failed, dir)) }
+    let key = load_or_create_key("$dir/$KEY_FILE")?
+    let path = "$dir/$SERVERS_FILE"
+    let servers: Vec<Server> = try { std.json.decode_bytes<Vec<Server>>(std.sys.Fs.read(path)?)? } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => []
+        std.sys.IoError { kind, path } => fail .Io { why: std.sys.IoError { kind, path } }
+        std.json.Bad { .. } => fail .ServerList { path }
+    }
+    Client { dir: dir.clone(), key, servers }
+}
+
+priv fn make_folders(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    let at = std.text.rfind(dir, "/") ?? 0
+    if at > 0 { make_folders(dir[0..at])? }
+    try { std.sys.Fs.create_dir_mode(dir, FOLDER_MODE)? } catch {
+        // `a/` was just made as `a`, or another process was faster.
+        std.sys.IoError { kind, .. } if kind == .Exists => {}
+        e => fail e
+    }
+}
+
+/// Also trusts this authority for the certificates of proxies, in place of an earlier one.
+pub fn Client.trust(mut c: Client, der: [u8]) needs { Native } fails { Error } {
+    if Native.certificate_ok(der) != 1 { fail .Tls { why: "not a certificate" } }
+    c.extra = der.to_vec()
+}
+
+pub fn Client.public_key(c: Client) -> PublicKey needs { Native } { c.key.public() }
+
+/// Pairs with the server that a link names, as `device`, and saves it in place of an earlier one with the same key.
+pub fn Client.pair(mut c: Client, link: str, device: str) -> Server needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let Option.Some(link) = Link.parse(trim(link)) else { fail .BadLink }
+    let (connection, name) = race(c.key, Trust { server: link.server, extra: c.extra.clone() }, link.addrs)?
+    let request = PairRequest.new(c.key, link.server.bytes, link.code, device)?
+    let body = std.bytes.of_str(std.json.encode(request))
+    let reply = json<PairReply>(connection.ask(Request { method: "POST", path: "/pair/redeem", body })?)?
+    if !reply.verify(link.server, transcript(link.server.bytes, c.key.public().bytes, device)) { fail .WrongServer }
+    let addrs = [connection.addr.clone()].to_vec()
+    for a in link.addrs { if a != connection.addr { addrs.push(a.clone()) } }
+    let server = Server { key: link.server.text(), name, addrs, user: reply.user.clone(), admin: reply.admin }
+    c.servers.retain { s => s.key != server.key }
+    c.servers.push(server.clone())
+    c.save()?
+    server
+}
+
+/// Without Unicode's blanks at both ends.
+priv fn trim(text: str) -> str {
+    let (from, to, at) = (text.len(), 0u64, 0u64)
+    for c in text.chars() {
+        let next = at + if c < 128 { 1u64 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if !std.text.is_whitespace(c) {
+            if from > at { from = at }
+            to = next
+        }
+        at = next
+    }
+    if from < to { text[from..to].clone() } else { "" }
+}
+
+priv fn Client.save(c: Client) needs { std.sys.Fs } fails { Error } { write_private("${c.dir}/$SERVERS_FILE", std.json.encode_pretty(c.servers))? }
+
+/// Reaches the server with this key and saves what is new about it.
+pub fn Client.connect(mut c: Client, key: str) -> Connection needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let (connection, server) = c.reach(key)?
+    c.update(server)?
+    connection
+}
+
+/// Tries the addresses of the server with this key, the one that answered last time first, and keeps the first that
+/// proves itself. Also gives its record, with that address first and the name it has now, for `Client.update`.
+pub fn Client.reach(c: Client, key: str) -> (Connection, Server) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let Option.Some(at) = c.servers.find_index({ s => s.key == key }) else { fail .NotPaired }
+    let server = c.servers[at].clone()
+    let Option.Some(public) = PublicKey.parse(server.key) else { fail .Tls { why: "couldn't encode a key" } }
+    let (connection, name) = race(c.key, Trust { server: public, extra: c.extra.clone() }, server.addrs)?
+    let addrs = [connection.addr.clone()].to_vec()
+    let found = false
+    for a in server.addrs { if !found && a == connection.addr { found = true } else { addrs.push(a.clone()) } }
+    server.addrs = addrs
+    server.name = name
+    (connection, server)
+}
+
+/// Saves what `Client.reach` gave, if anything changed.
+pub fn Client.update(mut c: Client, server: Server) needs { std.sys.Fs } fails { Error } {
+    let Option.Some(at) = c.servers.find_index({ s => s.key == server.key }) else { return }
+    if c.servers[at] == server { return }
+    c.servers[at] = server.clone()
+    c.save()?
+}
+
+/// How much an error says about a server: an answer more than a refused handshake, and that more than none.
+priv fn telling(e: Error) -> u8 {
+    match e { .WrongServer | .Status { .. } | .BadResponse => 2, .Tls { .. } => 1, _ => 0 }
+}
+
+/// The first address that proves itself, and the server's name.
+priv fn race(key: SecretKey, trust: Trust, addrs: [str]) -> (Connection, str) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let tried = std.num.min(addrs.len(), MAX_ADDRS)
+    if tried == 0 { fail .Unreachable { tried, last: .BadAddress } }
+    let failed_first = std.sync.WaitFlag.new()
+    let last = std.sync.Mutex.new<Error>(.BadAddress)
+    let won = std.tasks.race_n_ok<(u64, str), Error>(tried, tried) { i =>
+        if i > 0 { let _ = failed_first.wait_cancel(.Some(HEAD_START_NS)) }
+        let got: Result<str, Error> = try probe(addrs[i], trust)
+        if got is .Err(e) {
+            last.with { mut worst => if telling(e) >= telling(worst) { worst = e.clone() } }
+            if i == 0 { failed_first.notify_all() }
+        }
+        match got { .Ok(name) => .Ok((i, name)), .Err(e) => .Err(e) }
+    }
+    std.sync.WaitFlag.close(move failed_first)
+    let last = std.sync.Mutex.into_inner(move last)
+    match won {
+        .Ok(w) => (Connection { addr: addrs[w.0].clone(), trust: trust.clone(), key }, w.1.clone())
+        .Err(_) => fail .Unreachable { tried, last }
+    }
+}
+
+@derive(std.Json)
+priv struct Info { key: str, name: str, signature: str }
+
+/// Asks `/info` with a number used once, and gives the server's name when the answer is signed by its key.
+priv fn probe(addr: str, trust: Trust) -> str needs { Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let nonce = random(NONCE_LEN)?
+    let info = json<Info>(send(addr, trust, Request { method: "GET", path: "/info?probe=${encode(nonce)}" }, MAX_RESPONSE, CONNECT_NS)?)?
+    let m = Message.new("flicks-info-v1")
+    m.field(nonce)
+    m.field(info.name)
+    let signed = if decode(info.signature, SIGNATURE_LEN) is .Some(signature) { trust.server.verify(m.bytes(), signature) } else { false }
+    if info.key != trust.server.text() || !signed { fail .WrongServer }
+    if valid_name(info.name) { info.name.clone() } else { host_of(addr) }
+}
+
+@derive(std.Json)
+priv struct Refusal { error: Option<std.json.Value> }
+
+priv fn check(r: Response) fails { Error } {
+    if r.status >= 200 && r.status < 300 { return }
+    let said = try { std.json.decode_bytes<Refusal>(r.body)? } catch { std.json.Bad { .. } => Refusal { error: .None } }
+    let message = match said.error {
+        .Some(.Str { value }) => value.clone()
+        _ => reason(r.status)
+    }
+    fail .Status { code: r.status, message }
+}
+
+/// Reads an answer. No body is `null`.
+priv fn json<T: std.Json>(r: Response) -> T fails { Error } {
+    check(r)?
+    try {
+        if r.body.is_empty() { std.json.decode<T>("null")? } else { std.json.decode_bytes<T>(r.body)? }
+    } catch { std.json.Bad { .. } => fail .BadResponse }
+}
+
+/// A server that proved, at this address, that it holds its key.
+pub struct Connection {
+    /// `host:port`.
+    pub addr: str
+    pub trust: Trust
+    /// Signs the requests.
+    priv key: SecretKey
+}
+
+/// A server at a known address, without a probe: only a certificate for `server` or for the name in `addr` will do.
+pub fn Connection.pinned(key: SecretKey, server: PublicKey, addr: str) -> Connection { Connection { addr: addr.clone(), trust: Trust { server }, key } }
+
+priv fn Connection.sign(c: Connection, mut r: Request) needs { Native, std.sys.Clock, std.sys.Random } fails { Error } {
+    let seconds = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / SECOND
+    r.authorization = authorization(c.key, c.trust.server.bytes, r.method, r.path, r.range, r.body, seconds)?
+}
+
+priv fn Connection.ask(c: Connection, r: Request) -> Response needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    send(c.addr, c.trust, r, MAX_RESPONSE, CONNECT_NS)?
+}
+
+priv fn Connection.get(c: Connection, path: str, range: str, limit: u64, head_ns: u64) -> Response needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r = Request { method: "GET", path: path.clone(), range: range.clone() }
+    c.sign(mut r)?
+    let got = send(c.addr, c.trust, r, limit, head_ns)?
+    check(got)?
+    got
+}
+
+/// A signed request, with `body` as JSON unless it is empty. A status that isn't good fails with what the server says.
+pub fn Connection.call<T: std.Json>(c: Connection, method: str, path: str, body: str) -> T needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r = Request { method: method.clone(), path: path.clone(), body: std.bytes.of_str(body) }
+    c.sign(mut r)?
+    json<T>(c.ask(r)?)?
+}
+
+/// All files, 200 at a time and at most two million.
+pub fn Connection.items(c: Connection) -> Vec<Entry> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let out: Vec<Entry> = []
+    for page in 0u64..10_000 {
+        let more = c.call<Vec<Entry>>("GET", "/items?limit=200&offset=${page * 200}", "")?
+        let last = more.len() < 200
+        out.append_move(move more)
+        if last { break }
+    }
+    out
+}
+
+/// A picture that an item names.
+pub fn Connection.artwork(c: Connection, name: str) -> Vec<u8> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if name.is_empty() || name.len() > 80 { fail .BadResponse }
+    for b in std.bytes.of_str(name) { if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' { fail .BadResponse } }
+    let r = c.get("/artwork/$name", "", MAX_RESPONSE, CONNECT_NS)?
+    r.body
+}
+
+/// The most bytes of a part of an HLS stream, or `None` for what isn't one. Never an address, a folder above or a query
+/// that a playlist brings.
+priv fn hls_limit(resource: str) -> Option<u64> {
+    if resource.len() > 80 { return .None }
+    for part in resource.split("/") {
+        if part.is_empty() || part.starts_with(".") { return .None }
+        for b in std.bytes.of_str(part) { if !std.text.is_ascii_alnum(b) && b != '.' { return .None } }
+    }
+    if resource == "master.m3u8" { return .Some(64 << 10) }
+    if resource.ends_with(".m3u8") { return .Some(8 << 20) }
+    if resource.ends_with("/init.mp4") { return .Some(1 << 20) }
+    if !resource.ends_with(".m4s") { return .None }
+    // At most 32 s of stereo sound, or 64 MiB of film and its head.
+    .Some(if resource.starts_with("a") { 2 << 20 } else { 65 << 20 })
+}
+
+/// A part of the file's HLS stream. Tries once more when the connection breaks or the server is busy.
+pub fn Connection.hls(c: Connection, file: i64, resource: str) -> Response needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let Option.Some(limit) = hls_limit(resource) else { fail .BadAddress }
+    if file <= 0 { fail .BadAddress }
+    let again = false
+    while true {
+        try {
+            // The server may take up to 12 s to encode a part that nobody asked for yet.
+            let r = c.get("/hls/$file/$resource", "", limit, 15 * SECOND)?
+            if r.status != 200 { fail .BadResponse }
+            return r
+        } catch {
+            e => {
+                let passing = match e { .Io { .. } | .Tls { .. } | .Http { .. } => true, .Status { code, .. } => code == 503, _ => false }
+                if again || !passing { fail e }
+            }
+        }
+        again = true
+        try { std.tasks.sleep(std.time.Duration { ns: 200_000_000 })? } catch { std.tasks.Cancelled {} => fail .Cancelled }
+    }
+    fail .BadResponse
+}
+
+/// Bytes `start` to `end` of a file, that one included: fewer when it ends before.
+pub fn Connection.read(c: Connection, file: i64, start: u64, end: u64) -> Vec<u8> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if end < start || end - start >= MAX_READ { fail .Status { code: 416, message: "ranges are 1 to $MAX_READ bytes" } }
+    let r = c.get("/files/$file", "bytes=$start-$end", MAX_RESPONSE, CONNECT_NS)?
+    if r.status != 206 || r.body.len() > end - start + 1 { fail .BadResponse }
+    r.body
+}
+
+/// The usual words for a status.
+priv fn reason(status: u16) -> str {
+    match status {
+        100 => "Continue", 101 => "Switching Protocols", 102 => "Processing", 103 => "Early Hints"
+        300 => "Multiple Choices", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified"
+        305 => "Use Proxy", 307 => "Temporary Redirect", 308 => "Permanent Redirect"
+        400 => "Bad Request", 401 => "Unauthorized", 402 => "Payment Required", 403 => "Forbidden", 404 => "Not Found"
+        405 => "Method Not Allowed", 406 => "Not Acceptable", 407 => "Proxy Authentication Required", 408 => "Request Timeout"
+        409 => "Conflict", 410 => "Gone", 411 => "Length Required", 412 => "Precondition Failed", 413 => "Payload Too Large"
+        414 => "URI Too Long", 415 => "Unsupported Media Type", 416 => "Range Not Satisfiable", 417 => "Expectation Failed"
+        418 => "I'm a teapot", 421 => "Misdirected Request", 422 => "Unprocessable Entity", 423 => "Locked"
+        424 => "Failed Dependency", 425 => "Too Early", 426 => "Upgrade Required", 428 => "Precondition Required"
+        429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable"
+        504 => "Gateway Timeout", 505 => "HTTP Version Not Supported", 506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage", 508 => "Loop Detected", 510 => "Not Extended", 511 => "Network Authentication Required"
+        _ => "error"
+    }
+}

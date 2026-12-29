@@ -1,0 +1,128 @@
+/// This device's side of pairing. The link holds the server's key, a one-time code and the server's addresses. The
+/// device never sends the code: it proves that it knows it, for its own key only.
+namespace client
+
+pub const CODE_LEN: u64 = 16
+/// Of an address in a link, in bytes.
+pub const MAX_ADDR: u64 = 256
+/// Of a user, a device or a server, in bytes.
+pub const MAX_NAME: u64 = 64
+
+/// What a device sends to `POST /pair/redeem`.
+@derive(std.Json, Eq, Show)
+pub struct PairRequest { pub key: str, pub name: str, pub proof: str, pub signature: str }
+
+@derive(std.Json, Eq, Show)
+pub struct PairReply { pub user: str, pub admin: bool, pub signature: str }
+
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+
+/// 1 to 64 bytes, without control characters or blanks around it.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME { return false }
+    let (first, last) = (true, false)
+    for c in name.chars() {
+        let blank = std.text.is_whitespace(c)
+        if is_control(c) || first && blank { return false }
+        first = false
+        last = blank
+    }
+    !last
+}
+
+/// `host:port`, with an IPv6 address in brackets, and nothing that would break the quotes the server prints a link in.
+pub fn valid_addr(addr: str) -> bool {
+    if addr.len() > MAX_ADDR || split_addr(addr) is .None { return false }
+    for c in addr.chars() { if std.text.is_whitespace(c) || is_control(c) { return false } }
+    for b in std.bytes.of_str(addr) { if b == '&' || b == '=' || b == '#' || b == '/' || b == '?' || b == '\'' { return false } }
+    let host = addr[0..(std.text.rfind(addr, ":") ?? 0)]
+    if host.is_empty() { return false }
+    if !host.contains(":") { return true }
+    host.starts_with("[") && host.ends_with("]") && host.len() > 2 && (try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])) is .Ok(_)
+}
+
+pub fn transcript(server: [u8], device: [u8], name: str) -> Message {
+    let m = Message.new("flicks-pair-v1")
+    m.field(server)
+    m.field(device)
+    m.field(name)
+    m
+}
+
+pub fn pair_proof(server: [u8], code: [u8], transcript: Message) -> [u8; 32] {
+    let salt = std.bytes.of_str("flicks pair v1")
+    salt.push_bytes(server)
+    let key: [u8; 32] = [0; 32]
+    // It only fails for keys of more than 8,160 bytes.
+    let _ = try std.crypto.hkdf_sha256_expand_into(std.crypto.hkdf_sha256_extract(salt, code), "", mut key)
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(transcript.bytes())
+    mac.finish()
+}
+
+pub fn PairRequest.new(device: SecretKey, server: [u8], code: [u8], name: str) -> PairRequest needs { Native } fails { Error } {
+    let key = device.public()
+    let said = transcript(server, key.bytes(), name)
+    let proof = pair_proof(server, code, said)
+    PairRequest { key: key.text(), name: name.clone(), proof: encode(proof), signature: encode(device.sign(PairRequest.message(said, proof).bytes())?) }
+}
+
+/// What the device signs.
+pub fn PairRequest.message(transcript: Message, proof: [u8]) -> Message {
+    let m = Message.new("flicks-pair-req-v1")
+    m.field(transcript.bytes())
+    m.fixed(proof)
+    m
+}
+
+/// What the server signs.
+pub fn PairReply.message(transcript: Message, user: str, admin: bool) -> Message {
+    let m = Message.new("flicks-pair-ok-v1")
+    m.field(transcript.bytes())
+    m.field(user)
+    m.fixed([if admin { 1u8 } else { 0u8 }])
+    m
+}
+
+/// Whether the server signed this reply, the user and whether they are an admin included, for this transcript.
+pub fn PairReply.verify(r: PairReply, server: PublicKey, transcript: Message) -> bool needs { Native } {
+    let Option.Some(signature) = decode(r.signature, SIGNATURE_LEN) else { return false }
+    server.verify(PairReply.message(transcript, r.user, r.admin).bytes(), signature)
+}
+
+/// `flicks://pair?key=<server key>&code=<code>&addr=<host:port>..`
+pub struct Link { pub server: PublicKey, pub code: Vec<u8>, pub addrs: Vec<str> }
+
+pub fn Link.parse(link: str) -> Option<Link> needs { Native } {
+    let start = "flicks://pair?"
+    if !link.starts_with(start) { return .None }
+    let server: Option<PublicKey> = .None
+    let code: Option<Vec<u8>> = .None
+    let addrs: Vec<str> = []
+    let query = link[start.len()..].clone()
+    let parts = query.split("&")
+    for i in 0..std.num.min(parts.len(), 64) {
+        let part = parts[i]
+        let at = part.find("=") ?? part.len()
+        if at == part.len() { return .None }
+        let value = part[at + 1..]
+        match part[0..at] {
+            "key" => {
+                let bytes = decode(value, PUBLIC_KEY_LEN)?
+                server = PublicKey.from_bytes(bytes)
+            }
+            "code" => {
+                code = decode(value, CODE_LEN)
+                if code is .Some(bytes) && bytes.len() != CODE_LEN { code = .None }
+            }
+            "addr" => {
+                if !valid_addr(value) { return .None }
+                addrs.push(value.clone())
+            }
+            _ => {}
+        }
+    }
+    // A link that leads nowhere is none.
+    if addrs.is_empty() { return .None }
+    .Some(Link { server: server?, code: code?, addrs })
+}
