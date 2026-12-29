@@ -1,0 +1,238 @@
+/// Decodes H.264 and H.265 with the hardware. Pictures stay in the memory of the graphics chip, without a copy.
+///
+/// Ported from `crates/platform/src/{lib,ffi}.rs`, adapted from FilmCraft (MIT OR Apache-2.0).
+namespace platform
+
+/// How many pictures are decoded at once.
+const BATCH: u64 = 8
+
+/// A picture in the memory of the graphics chip. It stays when its decoder is gone, until `release`.
+pub linear struct Frame {
+    pts: i64
+    info: FrameInfo
+    /// A `CVPixelBufferRef`.
+    priv image: u64
+}
+
+@derive(Copy)
+struct Held { pts: i64, info: FrameInfo, image: u64 }
+
+/// The `CVPixelBufferRef`, to draw or encode it. It is good until `release`.
+pub fn Frame.handle(f: Frame) -> u64 { f.image }
+
+pub fn Frame.release(move f: Frame) needs { Mac } {
+    let Frame { image, .. } = move f
+    Mac.picture_release(image)
+}
+
+/// Copies both planes, without gaps between their lines: brightness, and pairs of colours.
+pub fn Frame.planes(f: Frame) -> (Vec<u8>, Vec<u8>) needs { Mac } fails { Error } { (f.plane(0)?, f.plane(1)?) }
+
+fn Frame.plane(f: Frame, at: u32) -> Vec<u8> needs { Mac } fails { Error } {
+    let bytes: u64 = if f.info.format == .P010 { 2 } else { 1 }
+    let (width, height) = (f.info.width.to_u64(), f.info.height.to_u64())
+    let (row, rows) = if at == 0 { (width * bytes, height) } else { ((width + 1) / 2 * 2 * bytes, (height + 1) / 2) }
+    let out = std.Vec.filled(row * rows, 0u8)
+    let f_at = Fail {}
+    if Mac.picture_read(f.image, at, row, rows, mut out, mut f_at) == 0 { fail if f_at.step == 0 { invalid("unmapped plane") } else { f_at.error() } }
+    out
+}
+
+/// What CoreVideo calls the pixels.
+fn FrameInfo.kind(i: FrameInfo) -> u32 {
+    match (i.format, i.color.full_range) {
+        (.Nv12, false) => 0x34323076 // 420v
+        (.Nv12, true) => 0x34323066 // 420f
+        (.P010, false) => 0x78343230 // x420
+        (.P010, true) => 0x78663230 // xf20
+    }
+}
+
+/// Decodes one film from one place on. After a jump or an error, take a new one. It has to be closed.
+pub linear struct Decoder {
+    priv session: u64
+    priv stream: Stream
+    /// Finished, in the order they are shown.
+    priv ready: Vec<Held>
+    /// The times of those that the Mac still has.
+    priv waiting: Vec<i64>
+    priv last: Option<i64>
+    /// The next picture has to be one that needs no other.
+    priv first: bool
+    /// Pictures that need some from before the start are left out.
+    priv skip: bool
+    /// The same for H.264: those shown before this time.
+    priv from: Option<i64>
+    /// Colours are written on the pictures, for the encoder.
+    priv tag: bool
+    priv finished: bool
+}
+
+/// Opens a decoder for a film with these settings (`avcC` or `hvcC`, without the head of the box). It fails where the
+/// hardware can't decode it.
+pub fn Decoder.new(codec: Codec, config: [u8]) -> Decoder needs { Mac } fails { Error } { Decoder.open(Stream.parse(codec, config)?, false)? }
+
+priv fn read_for_transcode(codec: Codec, config: [u8]) -> Stream fails { Error } {
+    let s = Stream.parse(codec, config)?
+    if s.frame.width.to_u64() * s.frame.height.to_u64() > 4096 * 2304 { fail unsupported("source exceeds transcode pixel budget") }
+    s
+}
+
+/// What the pictures of a film will be, if it can be encoded again.
+pub fn transcode_format(codec: Codec, config: [u8]) -> FrameInfo fails { Error } { read_for_transcode(codec, config)?.frame }
+
+/// Opens a decoder whose pictures go to an encoder. It may work without hardware. What the file says about colours
+/// counts more than what the film says.
+pub fn Decoder.for_transcode(codec: Codec, config: [u8], color: Option<container.mp4.Color>) -> Decoder needs { Mac } fails { Error } {
+    let s = read_for_transcode(codec, config)?
+    match color {
+        .Some(.Nclx { primaries, transfer, matrix, full_range }) => {
+            s.frame.color = s.frame.color.or(primaries, transfer, matrix)?
+            s.frame.color.full_range = full_range
+        }
+        .Some(.Nclc { primaries, transfer, matrix }) => { s.frame.color = s.frame.color.or(primaries, transfer, matrix)? }
+        _ => {}
+    }
+    Decoder.open(move s, true)?
+}
+
+/// These colours, except where a number is 2.
+priv fn Color.or(c: Color, primaries: u16, transfer: u16, matrix: u16) -> Color fails { Error } {
+    let out = [c.primaries, c.transfer, c.matrix]
+    let given = [primaries, transfer, matrix]
+    for i in 0..3u64 {
+        if given[i] > 255 { fail invalid("container colour code") }
+        if given[i] != 2 { out[i] = given[i].to_u8() }
+    }
+    Color { full_range: c.full_range, primaries: out[0], transfer: out[1], matrix: out[2] }
+}
+
+priv fn Decoder.open(move s: Stream, transcode: bool) -> Decoder needs { Mac } fails { Error } {
+    let sets: Vec<u8> = []
+    let sizes: Vec<u32> = []
+    for u in s.sets {
+        sets.append_copy(u)
+        sizes.push(u.len().to_u32())
+    }
+    let f = Fail {}
+    let session = Mac.decoder_open(if s.codec == .Hevc { 1 } else { 0 }, sets, sizes, s.prefix.to_u32(), s.frame.kind(), if transcode { 1 } else { 0 }, mut f)
+    if session == 0 { fail f.error() }
+    Decoder { session, stream: move s, ready: [], waiting: [], last: .None, first: true, skip: false, from: .None, tag: transcode, finished: false }
+}
+
+pub fn Decoder.close(move d: Decoder) needs { Mac } {
+    let Decoder { session, ready, .. } = move d
+    for p in ready { Mac.picture_release(p.image) }
+    Mac.decoder_close(session)
+}
+
+/// Decodes one whole picture and gives those that are finished, in the order they are shown, which can be earlier ones.
+/// Times count in any unit. After an error only `close` is left.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], pts: i64) -> Vec<Frame> needs { Mac } fails { Error } {
+    if d.finished { fail .Finished }
+    // Unless all goes well.
+    d.finished = true
+    d.take(data, pts)?
+    let out = d.show(false)?
+    d.finished = false
+    out
+}
+
+/// The pictures that are left at the end. After it only `close` is left.
+pub fn Decoder.flush(mut d: Decoder) -> Vec<Frame> needs { Mac } fails { Error } {
+    if d.finished { fail .Finished }
+    d.finished = true
+    let f = Fail {}
+    f.check(Mac.decoder_wait(d.session, 1, mut f))?
+    d.collect()?
+    if !d.waiting.is_empty() { fail invalid("missing decoded picture") }
+    d.show(true)?
+}
+
+priv fn Decoder.take(mut d: Decoder, data: [u8], pts: i64) needs { Mac } fails { Error } {
+    let kinds = d.stream.check(data)?
+    let hevc = d.stream.codec == .Hevc
+    // Kinds 16 to 21 need no other picture.
+    let entry = if hevc { kinds.any { k => k >= 16 && k <= 21 } } else { kinds.any { k => k == 5 } }
+    if hevc && !kinds.any({ k => k <= 21 }) {
+        // Only the end of a sequence. What waits comes out later.
+        d.first = true
+        return
+    }
+    if d.first {
+        if !entry && (hevc || !d.stream.is_intra(data)?) { fail invalid("run must start at a random-access picture") }
+        if !entry { d.from = .Some(pts) }
+        d.skip = hevc && kinds.any { k => k is 16 | 17 | 18 | 21 }
+        d.first = false
+    } else if hevc {
+        if entry { d.skip = kinds.any { k => k is 16 | 17 | 18 } }
+        if d.skip && kinds.any({ k => k is 8 | 9 }) { return }
+    }
+    if d.from is .Some(from) && pts < from { return }
+    let f = Fail {}
+    let dropped: u32 = 0
+    f.check(Mac.decoder_submit(d.session, data, pts, mut dropped, mut f))?
+    if dropped != 0 { fail invalid("VideoToolbox dropped input") }
+    d.waiting.push(pts)
+    // Another sequence comes, which starts anew.
+    if hevc && kinds.any({ k => k is 36 | 37 }) { d.first = true }
+    if d.waiting.len() >= BATCH { f.check(Mac.decoder_wait(d.session, 0, mut f))? }
+    d.collect()?
+}
+
+/// Takes what the Mac has finished.
+priv fn Decoder.collect(mut d: Decoder) needs { Mac } fails { Error } {
+    let p = RawPicture {}
+    while Mac.decoder_next(d.session, mut p) != 0 {
+        try { d.keep(p)? } catch {
+            e => {
+                if p.image != 0 { Mac.picture_release(p.image) }
+                fail e
+            }
+        }
+    }
+    if d.ready.len() + d.waiting.len() > d.stream.reorder + BATCH { fail invalid("decoder output queue exceeded limit") }
+}
+
+priv fn Decoder.keep(mut d: Decoder, p: RawPicture) needs { Mac } fails { Error } {
+    if p.status != 0 { fail Error.Platform { step: "VideoToolbox output callback", status: p.status } }
+    if p.image == 0 { fail invalid("VideoToolbox dropped a picture") }
+    let info = d.stream.frame
+    if p.planes != 2 || p.format != info.kind() { fail invalid("unexpected decoded pixel format") }
+    if p.surface == 0 { fail invalid("decoded buffer has no IOSurface") }
+    // The Mac may have cut it already.
+    if p.width == info.crop.2 && p.height == info.crop.3 { info.crop = (0, 0, p.width, p.height) } else if p.width != info.width || p.height != info.height {
+        fail invalid("unexpected decoded dimensions")
+    }
+    info.width = p.width
+    info.height = p.height
+    if p.scale != 1 || p.valid == 0 { fail invalid("invalid output timestamp") }
+    let .Some(at) = d.waiting.find_index({ t => t == p.pts }) else { fail invalid("unexpected callback timestamp") }
+    try { d.waiting.swap_remove(at)? } catch { _ => 0 }
+    if d.tag { Mac.picture_tag(p.image, info.color.primaries.to_i32(), info.color.transfer.to_i32(), info.color.matrix.to_i32()) }
+    // After those with the same time.
+    let held = Held { pts: p.pts, info, image: p.image }
+    let n = d.ready.len()
+    d.ready.push(held)
+    while n > 0 && d.ready[n - 1].pts > p.pts {
+        d.ready[n] = d.ready[n - 1]
+        n -= 1
+    }
+    d.ready[n] = held
+}
+
+/// Gives the pictures that nothing can come before any more, or `all`.
+priv fn Decoder.show(mut d: Decoder, all: bool) -> Vec<Frame> fails { Error } {
+    let n: u64 = 0
+    while n < d.ready.len() && (all || d.ready.len() - n + d.waiting.len() > d.stream.reorder) {
+        let pts = d.ready[n].pts
+        if d.waiting.any({ t => t < pts }) { break }
+        if d.last is .Some(last) && pts < last { fail invalid("timestamps exceed SPS reorder depth") }
+        d.last = .Some(pts)
+        n += 1
+    }
+    let out = std.Vec.new_linear<Frame>()
+    for p in d.ready[..n] { out.push_linear(Frame { pts: p.pts, info: p.info, image: p.image }) }
+    d.ready = d.ready[n..].to_vec()
+    out
+}

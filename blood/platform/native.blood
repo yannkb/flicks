@@ -1,0 +1,96 @@
+/// The calls into `native/*.c`, which `native/platform.h` describes.
+namespace platform
+
+/// Where a call failed, as a place in `STEPS`, and the number the Mac gave.
+@repr(C) @derive(Copy)
+struct Fail { step: i32 = 0, status: i32 = 0 }
+
+@repr(C) @derive(Copy)
+struct RawPicture {
+    image: u64 = 0
+    pts: i64 = 0
+    status: i32 = 0
+    scale: i32 = 0
+    valid: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    format: u32 = 0
+    planes: u32 = 0
+    surface: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct RawPacket {
+    pts: i64 = 0
+    size: u64 = 0
+    config: u64 = 0
+    status: i32 = 0
+    scale: i32 = 0
+    valid: u32 = 0
+    dropped: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct RawSound { priming: u32 = 0, trailing: u32 = 0, most_bytes: u32 = 0 }
+
+@repr(C) @derive(Copy)
+struct RawSoundPacket { from: i64 = 0, count: u32 = 0, frames: u32 = 0, size: u32 = 0 }
+
+/// The decoders and encoders of the Mac.
+pub extern service Mac {
+    fn decoder_open(hevc: i32, sets: [u8], sizes: [u32], prefix: u32, format: u32, soft: i32, mut fail_at: Fail) -> u64 = "pf_decoder_open"
+    fn decoder_submit(decoder: u64, data: [u8], pts: i64, mut dropped: u32, mut fail_at: Fail) -> i32 = "pf_decoder_submit"
+    fn decoder_wait(decoder: u64, last: i32, mut fail_at: Fail) -> i32 = "pf_decoder_wait"
+    fn decoder_next(decoder: u64, mut out: RawPicture) -> i32 = "pf_decoder_next"
+    fn decoder_close(decoder: u64) = "pf_decoder_close"
+    fn picture_tag(image: u64, primaries: i32, transfer: i32, matrix: i32) = "pf_picture_tag"
+    fn picture_read(image: u64, plane: u32, row: u64, rows: u64, mut out: [u8], mut fail_at: Fail) -> i32 = "pf_picture_read"
+    fn picture_release(image: u64) = "pf_picture_release"
+    fn encoder_open(width: u32, height: u32, bitrate: u32, most_bytes: u32, rate: f64, mut fail_at: Fail) -> u64 = "pf_encoder_open"
+    fn encoder_submit(encoder: u64, image: u64, pts: i64, duration: i64, key: i32, mut fail_at: Fail) -> i32 = "pf_encoder_submit"
+    fn encoder_wait(encoder: u64, mut fail_at: Fail) -> i32 = "pf_encoder_wait"
+    fn encoder_next(encoder: u64, mut out: RawPacket) -> i32 = "pf_encoder_next"
+    fn encoder_read(encoder: u64, mut data: [u8], mut config: [u8], mut fail_at: Fail) -> i32 = "pf_encoder_read"
+    fn encoder_close(encoder: u64) = "pf_encoder_close"
+    fn sound_open(rate: u32, bitrate: u32, mut out: RawSound, mut fail_at: Fail) -> u64 = "pf_sound_open"
+    fn sound_next(sound: u64, pcm: [f32], mut at: u64, mut out: [u8], mut packet: RawSoundPacket, mut fail_at: Fail) -> i32 = "pf_sound_next"
+    fn sound_close(sound: u64) = "pf_sound_close"
+}
+
+const STEPS: [str; 25] = [
+    "reading a plane", "CMVideoFormatDescriptionCreateFromParameterSets", "VTDecompressionSessionCreate", "CMBlockBufferCreateWithMemoryBlock"
+    "CMBlockBufferReplaceDataBytes", "CMSampleBufferCreateReady", "VTDecompressionSessionDecodeFrame", "VTDecompressionSessionFinishDelayedFrames"
+    "VTDecompressionSessionWaitForAsynchronousFrames", "CVPixelBufferLockBaseAddress", "VTPixelTransferSessionCreate", "VTCompressionSessionCreate"
+    "H.264 compression properties", "SDR pixel transfer properties", "VTCompressionSessionPrepareToEncodeFrames", "encoder pool allocation"
+    "VTPixelTransferSessionTransferImage", "VTCompressionSessionEncodeFrame", "VTCompressionSessionCompleteFrames", "CMBlockBufferCopyDataBytes"
+    "AudioConverterNew", "AAC bitrate", "AAC priming", "AAC packet size", "AAC encode"
+]
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Right, but not for this hardware.
+    Unsupported { what: str }
+    Invalid { what: str }
+    /// The Mac refused it.
+    Platform { step: str, status: i32 }
+    /// It failed before, or was finished.
+    Finished
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Unsupported { what } => "unsupported hardware stream: $what"
+        .Invalid { what } => "invalid video data: $what"
+        .Platform { step, status } => "$step failed ($status)"
+        .Finished => "codec run is finished or failed"
+    }
+}
+
+fn invalid(what: str) -> Error { Error.Invalid { what: what.clone() } }
+
+fn unsupported(what: str) -> Error { Error.Unsupported { what: what.clone() } }
+
+fn Fail.error(f: Fail) -> Error { Error.Platform { step: STEPS[std.num.clamp<i32>(f.step, 0, 24).to_u64()].clone(), status: f.status } }
+
+/// Checks what a call into the Mac gave.
+fn Fail.check(f: Fail, ok: i32) fails { Error } { if ok == 0 { fail f.error() } }

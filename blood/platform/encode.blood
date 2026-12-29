@@ -1,0 +1,192 @@
+/// Encodes pictures as H.264 and sound as AAC, for streams that others can play.
+///
+/// Ported from `crates/platform/src/{h264_encode_ffi,aac_encode_ffi}.rs`.
+namespace platform
+
+const MOST_FRAMES: u64 = 2048
+const MOST_BYTES: u64 = 64 << 20
+
+/// Whether H.264 can be encoded here.
+pub fn has_h264_encoder() -> bool { true }
+
+pub struct VideoSample {
+    /// In microseconds.
+    pts: i64
+    /// NAL units with their length in 4 bytes before them.
+    data: Vec<u8>
+    /// Nothing before it is needed.
+    key: bool
+}
+
+pub struct EncodedVideo {
+    /// `avcC`, as the encoder wrote it.
+    avcc: Vec<u8> = []
+    samples: Vec<VideoSample> = []
+}
+
+/// Encodes one part of a film, which can be decoded alone: H.264 High 4.2 with the colours of BT.709, in the order
+/// the pictures are shown. `finish` or `close` has to end it.
+pub linear struct H264Encoder {
+    priv session: u64
+    priv duration: i64
+    priv out: EncodedVideo
+    priv bytes: u64
+    priv submitted: u64
+    priv last: Option<i64>
+    priv failed: bool
+}
+
+/// `bitrate` is in bits a second. `frame_us` is how long a picture usually lasts, which only the bitrate depends on.
+pub fn H264Encoder.new(width: u16, height: u16, bitrate: u32, frame_us: u32) -> H264Encoder needs { Mac } fails { Error } {
+    if width < 2 || width > 1920 || height < 2 || height > 1080 || width % 2 != 0 || height % 2 != 0 || bitrate < 64_000 || bitrate > 16_000_000 || frame_us < 16_666 || frame_us > 1_000_000 {
+        fail unsupported("H.264 rendition size, bitrate or frame rate")
+    }
+    let f = Fail {}
+    // In one second, a quarter more than the average.
+    let session = Mac.encoder_open(width.to_u32(), height.to_u32(), bitrate, bitrate * 5 / 4 / 8, 1_000_000.0 / frame_us.to_f64(), mut f)
+    if session == 0 { fail f.error() }
+    H264Encoder { session, duration: frame_us.to_i64(), out: EncodedVideo {}, bytes: 0, submitted: 0, last: .None, failed: false }
+}
+
+/// Encodes a picture, scaled to the size of the stream. Each comes later than the one before. The first can always be
+/// decoded alone, and others with `key`. After an error only `close` is left.
+pub fn H264Encoder.encode(mut e: H264Encoder, frame: Frame, pts_us: i64, key: bool) needs { Mac } fails { Error } {
+    if e.failed { fail .Finished }
+    // Unless all goes well.
+    e.failed = true
+    let late = if e.last is .Some(last) { last >= pts_us } else { false }
+    if e.submitted >= MOST_FRAMES || late { fail invalid("encoder frame count or timestamp") }
+    let f = Fail {}
+    f.check(Mac.encoder_submit(e.session, frame.image, pts_us, e.duration, if key || e.submitted == 0 { 1 } else { 0 }, mut f))?
+    e.submitted += 1
+    e.last = .Some(pts_us)
+    // Pictures don't pile up when the encoder is slow.
+    if e.submitted % 8 == 0 { e.complete()? }
+    e.failed = false
+}
+
+pub fn H264Encoder.finish(move e: H264Encoder) -> EncodedVideo needs { Mac } fails { Error } {
+    let done = try { e.end()?; Option<Error>.None } catch { x => .Some(x) }
+    let H264Encoder { session, out, .. } = move e
+    Mac.encoder_close(session)
+    if done is .Some(x) { fail x.clone() }
+    out
+}
+
+pub fn H264Encoder.close(move e: H264Encoder) needs { Mac } {
+    let H264Encoder { session, .. } = move e
+    Mac.encoder_close(session)
+}
+
+priv fn H264Encoder.end(mut e: H264Encoder) needs { Mac } fails { Error } {
+    if e.failed || e.submitted == 0 { fail .Finished }
+    e.complete()?
+}
+
+/// Waits for all packets and takes them.
+priv fn H264Encoder.complete(mut e: H264Encoder) needs { Mac } fails { Error } {
+    let f = Fail {}
+    f.check(Mac.encoder_wait(e.session, mut f))?
+    let p = RawPacket {}
+    while Mac.encoder_next(e.session, mut p) != 0 { e.keep(p)? }
+    if e.out.samples.len() != e.submitted { fail invalid("missing compressed frame") }
+}
+
+priv fn H264Encoder.keep(mut e: H264Encoder, p: RawPacket) needs { Mac } fails { Error } {
+    if p.status != 0 { fail Error.Platform { step: "H.264 output callback", status: p.status } }
+    if p.dropped != 0 { fail invalid("encoder dropped frame") }
+    if e.out.samples.len() >= MOST_FRAMES { fail invalid("encoder output count") }
+    if p.valid == 0 || p.scale <= 0 { fail invalid("encoder PTS") }
+    let pts = p.pts
+    // The encoder keeps the scale it was given.
+    if p.scale != 1_000_000 {
+        pts = try { p.pts.checked_mul(1_000_000)? } catch { _ => fail invalid("encoder timestamp overflow") } / p.scale.to_i64()
+    }
+    if p.size == 0 || p.size > 16 << 20 || p.size > MOST_BYTES - e.bytes { fail invalid("encoder output size") }
+    let first = e.out.samples.is_empty()
+    if first && (p.config < 7 || p.config > 65_535) { fail invalid("missing or invalid encoder avcC") }
+    let data = std.Vec.filled(p.size, 0u8)
+    let config = std.Vec.filled(if first { p.config } else { 0 }, 0u8)
+    let f = Fail {}
+    f.check(Mac.encoder_read(e.session, mut data, mut config, mut f))?
+    if first {
+        if config[0] != 1 || config[4] & 3 != 3 { fail invalid("missing or invalid encoder avcC") }
+        e.out.avcc = move config
+    }
+    let key = has_key(data)?
+    if first && !key { fail invalid("segment does not start with IDR") }
+    e.bytes += p.size
+    e.out.samples.push(VideoSample { pts, data, key })
+}
+
+/// Checks the lengths of the NAL units and looks for one of kind 5.
+priv fn has_key(data: [u8]) -> bool fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let key = false
+    while r.remaining() > 0 {
+        let .Some(size) = r.u32_be() else { fail invalid("AVC sample length") }
+        let .Some(unit) = r.take(size.to_u64()) else { fail invalid("AVC NAL length") }
+        if unit.is_empty() { fail invalid("empty AVC NAL") }
+        if unit[0] & 31 == 5 { key = true }
+    }
+    key
+}
+
+// ---------------------------------------------------------------- sound
+
+/// Encodes one part of the sound as AAC-LC in stereo. `encode` or `close` has to end it.
+pub linear struct AacEncoder {
+    priv session: u64
+    priv rate: u32
+    /// Samples the encoder puts before the sound. The first packets have them.
+    priming: u32
+    priv most_bytes: u32
+}
+
+pub fn AacEncoder.supports_rate(rate: u32) -> bool { rate is 8000 | 11025 | 12000 | 16000 | 22050 | 24000 | 32000 | 44100 | 48000 }
+
+pub fn AacEncoder.new(rate: u32) -> AacEncoder needs { Mac } fails { Error } {
+    if !AacEncoder.supports_rate(rate) { fail unsupported("AAC sample rate") }
+    let f = Fail {}
+    let s = RawSound {}
+    let session = Mac.sound_open(rate, std.num.min<u32>(rate * 4, 192_000), mut s, mut f)
+    if session == 0 { fail f.error() }
+    let wrong: Option<str> = if s.priming > 8192 || s.trailing > 8192 { .Some("AAC priming size") } else if s.most_bytes == 0 || s.most_bytes > 65_536 { .Some("AAC packet size") } else { .None }
+    if wrong is .Some(what) {
+        Mac.sound_close(session)
+        fail unsupported(what)
+    }
+    AacEncoder { session, rate, priming: s.priming, most_bytes: s.most_bytes }
+}
+
+pub fn AacEncoder.close(move e: AacEncoder) needs { Mac } {
+    let AacEncoder { session, .. } = move e
+    Mac.sound_close(session)
+}
+
+/// Encodes at most 33 seconds, left and right in turn, into packets of 1024 samples each.
+pub fn AacEncoder.encode(move e: AacEncoder, pcm: [f32]) -> Vec<Vec<u8>> needs { Mac } fails { Error } {
+    let AacEncoder { session, rate, most_bytes, .. } = move e
+    defer Mac.sound_close(session)
+    if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > rate.to_u64() * 33 * 2 || pcm.any({ x => !x.is_finite() }) { fail invalid("AAC PCM size or samples") }
+    let out: Vec<Vec<u8>> = []
+    let buffer = std.Vec.filled(most_bytes.to_u64(), 0u8)
+    let (at, bytes) = (0u64, 0u64)
+    for _ in 0..(pcm.len() / 2 + 1023) / 1024 + 32 {
+        let p = RawSoundPacket {}
+        let f = Fail {}
+        f.check(Mac.sound_next(session, pcm, mut at, mut buffer, mut p, mut f))?
+        if p.count == 0 {
+            if at != pcm.len() { fail invalid("AAC ended before consuming PCM") }
+            return out
+        }
+        if p.count != 1 || p.from < 0 || !(p.frames is 0 | 1024) { fail invalid("AAC output packet description") }
+        let from = p.from.to_u64()
+        let to = from.saturating_add(p.size.to_u64())
+        if p.size == 0 || to > buffer.len() { fail invalid("AAC output size") }
+        bytes += p.size.to_u64()
+        if bytes > MOST_BYTES { fail invalid("AAC output limit") }
+        out.push(buffer[from..to].to_vec())
+    }
+    fail invalid("AAC encoder did not finish")
+}

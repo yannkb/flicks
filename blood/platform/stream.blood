@@ -1,0 +1,179 @@
+/// What the settings of a film say, and whether the hardware can take it.
+///
+/// Ported from `crates/platform/src/config.rs`.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub enum Codec { H264, Hevc }
+
+/// How samples lie in memory: brightness, then pairs of colours, for one of four each.
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    /// 8 bits.
+    Nv12
+    /// 10 bits, in the upper bits of 16.
+    P010
+}
+
+/// Numbers of ITU-T H.273; 2 when it isn't said.
+@derive(Copy, Eq, Show)
+pub struct Color { full_range: bool, primaries: u8, transfer: u8, matrix: u8 }
+
+@derive(Copy, Eq, Show)
+pub struct FrameInfo {
+    /// Of the picture in memory, which can have more than what is shown.
+    width: u32
+    height: u32
+    /// What is shown: x, y, width and height.
+    crop: (u32, u32, u32, u32)
+    format: PixelFormat
+    color: Color
+    /// Width and height of a sample, 0 if not given.
+    sar: (u16, u16)
+}
+
+struct Stream {
+    codec: Codec
+    /// How many bytes tell the length of a NAL unit.
+    prefix: u64
+    /// NAL units with the settings.
+    sets: Vec<Vec<u8>>
+    frame: FrameInfo
+    /// How many pictures can come before one that is shown earlier.
+    reorder: u64
+}
+
+const BAD_CONFIG: str = "invalid configuration or SPS"
+
+/// What a sequence says, whatever its codec.
+struct Found {
+    prefix: u64, sets: Vec<Vec<u8>>, width: u32, height: u32, crop: (u32, u32, u32, u32), chroma: u32, bits: u32, chroma_bits: u32
+    interlaced: bool, reorder: u64, color: Color, sar: (u16, u16)
+}
+
+fn read_h264(data: [u8]) -> Found fails { Error } {
+    let c = try { container.mp4.Avc.parse(data)? } catch { _ => fail invalid(BAD_CONFIG) }
+    // Several sequences can differ in size, and which one counts isn't known yet.
+    if c.sps.len() != 1 || c.pps.is_empty() { fail unsupported("requires one SPS and at least one PPS") }
+    if c.sps[0].is_empty() { fail invalid(BAD_CONFIG) }
+    let s = try { h264.Sps.read(container.unescape_rbsp(c.sps[0][1..]))? } catch { _ => fail invalid(BAD_CONFIG) }
+    let v = s.vui ?? h264.Vui { sar: (0, 0) }
+    let sets: Vec<Vec<u8>> = [c.sps[0].clone()]
+    for p in c.pps { sets.push(p.clone()) }
+    Found {
+        prefix: c.length_size.to_u64(), sets, width: s.width(), height: s.height(), crop: s.shown(), chroma: s.chroma_kind(), bits: s.luma_bits
+        chroma_bits: s.chroma_bits, interlaced: !s.whole, reorder: std.num.min<u64>(s.reorder(), s.kept())
+        color: Color { full_range: v.full_range, primaries: v.primaries, transfer: v.transfer, matrix: v.matrix }, sar: v.sar
+    }
+}
+
+fn hevc_kind(unit: [u8]) -> u8 { if unit.is_empty() { 0 } else { unit[0] >> 1 & 63 } }
+
+fn read_hevc(data: [u8]) -> Found fails { Error } {
+    let c = try { container.mp4.Hevc.parse(data)? } catch { _ => fail invalid(BAD_CONFIG) }
+    let sets: Vec<Vec<u8>> = []
+    for a in c.arrays { if a.kind is 32 | 33 | 34 { for u in a.units { sets.push(u.clone()) } } }
+    let of = [0u64; 3]
+    let at: u64 = 0
+    for i in 0..sets.len() {
+        let kind = hevc_kind(sets[i])
+        if kind is 32 | 33 | 34 { of[(kind - 32).to_u64()] += 1 }
+        if kind == 33 && of[1] == 1 { at = i }
+    }
+    if of[1] == 0 { fail invalid(BAD_CONFIG) }
+    if of[1] > 1 || of[0] == 0 || of[2] == 0 { fail unsupported("requires VPS, one SPS and PPS") }
+    if sets[at].len() < 2 { fail invalid(BAD_CONFIG) }
+    let s = try { hevc.Sps.read(container.unescape_rbsp(sets[at][2..]))? } catch { _ => fail invalid(BAD_CONFIG) }
+    let v = s.vui ?? hevc.Vui { sar: (0, 0) }
+    Found {
+        prefix: c.length_size.to_u64(), sets, width: s.width, height: s.height, crop: s.shown(), chroma: if s.apart { 0 } else { s.chroma }, bits: s.luma_bits
+        chroma_bits: s.chroma_bits, interlaced: v.fields, reorder: s.waiting.to_u64()
+        color: Color { full_range: v.full_range, primaries: v.primaries, transfer: v.transfer, matrix: v.matrix }, sar: v.sar
+    }
+}
+
+/// Reads `avcC` or `hvcC`.
+fn Stream.parse(codec: Codec, data: [u8]) -> Stream fails { Error } {
+    if data.len() > 256 * 1024 || data.is_empty() || data[0] != 1 { fail invalid("bad or oversized configuration record") }
+    let f = match codec { .H264 => read_h264(data)?, .Hevc => read_hevc(data)? }
+    if !(f.prefix is 1 | 2 | 4) || f.sets.len() > 64 { fail invalid(BAD_CONFIG) }
+    if f.interlaced || f.chroma != 1 || f.bits != f.chroma_bits || !(f.bits is 8 | 10) {
+        fail unsupported("requires progressive 8/10-bit 4:2:0 with reorder depth <=16")
+    }
+    let (x, y, w, h) = f.crop
+    if f.width == 0 || f.height == 0 || f.width > 8192 || f.height > 8192 || w == 0 || h == 0 || x.saturating_add(w) > f.width || y.saturating_add(h) > f.height {
+        fail unsupported("picture dimensions outside 1..8192")
+    }
+    let frame = FrameInfo { width: f.width, height: f.height, crop: f.crop, format: if f.bits == 10 { .P010 } else { .Nv12 }, color: f.color, sar: f.sar }
+    let s = Stream { codec, prefix: f.prefix, sets: f.sets.clone(), frame, reorder: f.reorder }
+    for u in s.sets { if !s.is_set(s.kind(u)?) { fail invalid(BAD_CONFIG) } }
+    s
+}
+
+/// The kind of a NAL unit.
+fn Stream.kind(s: Stream, unit: [u8]) -> u8 fails { Error } {
+    if unit.is_empty() { fail invalid("empty NAL") }
+    if unit[0] & 128 != 0 { fail invalid("forbidden NAL bit") }
+    if s.codec == .H264 { return unit[0] & 31 }
+    if unit.len() < 2 { fail invalid("short HEVC NAL") }
+    if unit[1] & 7 == 0 || unit[0] & 1 != 0 || unit[1] & 0xf8 != 0 { fail unsupported("invalid temporal ID or multilayer HEVC") }
+    unit[0] >> 1 & 63
+}
+
+fn Stream.is_set(s: Stream, kind: u8) -> bool { match s.codec { .H264 => kind is 7 | 8, .Hevc => kind is 32 | 33 | 34 } }
+
+/// Whether all slices of a picture need no other. Films whose groups of pictures are open start with one of those, and
+/// not with kind 5.
+fn Stream.is_intra(s: Stream, data: [u8]) -> bool fails { Error } {
+    let bad = "invalid H.264 slice header"
+    let units = try { container.length_prefixed_nals(data, s.prefix)? } catch { _ => fail invalid(bad) }
+    let any = false
+    for u in units {
+        let unit = data[u.from..u.to]
+        if !(s.kind(unit)? is 1 | 5) { continue }
+        let body = container.unescape_rbsp(unit[1..])
+        let r = container.BitReader.new(body)
+        let kind = try { r.read_ue()?; r.read_ue()? } catch { _ => fail invalid(bad) }
+        if !(kind is 2 | 7) { return false }
+        any = true
+    }
+    any
+}
+
+/// Checks the NAL units of a picture and gives their kinds.
+fn Stream.check(s: Stream, data: [u8]) -> Vec<u8> fails { Error } {
+    if data.is_empty() || data.len() > 16 * 1024 * 1024 { fail invalid("empty or oversized access unit") }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if out.len() >= 4096 { fail invalid("too many NALs") }
+        if data.len() - at < s.prefix { fail invalid("short NAL length") }
+        let size: u64 = 0
+        for b in data[at..at + s.prefix] { size = size << 8 | b.to_u64() }
+        at += s.prefix
+        if data.len() - at < size { fail invalid("NAL length exceeds sample") }
+        let unit = data[at..at + size]
+        at += size
+        let kind = s.kind(unit)?
+        if s.is_set(kind) && !s.has_set(unit) { fail unsupported("in-band parameter change; recreate decoder") }
+        out.push(kind)
+    }
+    let picture = match s.codec {
+        .H264 => out.any { k => k is 1 | 5 }
+        // The end of a sequence or of the film can come with the last picture or alone.
+        .Hevc => out.any { k => k <= 21 || k is 36 | 37 }
+    }
+    if !picture { fail invalid("access unit has no picture") }
+    out
+}
+
+fn Stream.has_set(s: Stream, unit: [u8]) -> bool {
+    let a = trimmed(unit)
+    s.sets.any { x => trimmed(x) == a }
+}
+
+fn trimmed(unit: [u8]) -> [u8] {
+    let n = unit.len()
+    while n > 0 && unit[n - 1] == 0 { n -= 1 }
+    unit[..n]
+}

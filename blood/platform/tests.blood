@@ -1,0 +1,768 @@
+namespace platform
+
+// ---------------------------------------------------------------- films
+
+// Made by ffmpeg, as records of `compare/hardware.py`.
+
+/// 20 pictures. Rust makes this of them: 3678511942.
+const OPEN_H264: str = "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"
+
+/// 20 pictures. Rust makes this of them: 390215539.
+const OPEN_HEVC: str = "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"
+
+/// 8 pictures. Rust makes this of them: 1709596316.
+const HDR_HEVC: str = "AAAAfAABBAAAAAAAAAECIAAAAJAAAAAAAB7wAPz9+voAAA8DoAABABhAAQwB//8CIAAAAwCQAAADAAADAB6VkAmhAAEALkIBAQIgAAADAJAAAAMAAAMAHqAkgSdSNllZJJMrwFuEiASCAAADAAIAAAMAMBCiAAEAB0QBwXK0IkAAAAElAQAAAAAAAAAAAAABGCgBrwYY/vMSRxpSxYPvpQOjH8H+tOCAuAQUZesHRsB/r1Gyn/Wkw8gwEemzt7K4CUyE8qiHx6JUnbzLuM56n1aEdLikiCLDlUmqwiShkY2fgQM3DtRFBlQcTWAV3ad3LZM5ko11aSTBXUS+oEC0uQEffjzmEwYoVL32vVlxkFFjlAxsW/a6uNl8lfGMBb9N3TwubZS4cNSAp0DbZZqx1boUSMTYXGwyqauU7JaL2TAjmwQqbJwXEUzBb41yBmsqKYrK/wqQEV96FTFLuKCKg6gZK0v+HbGFP3Oicz7fTT6p3NgyusOLjeR0et3okoeQVGUV7qw7dvXoaakcRJ1psX3FgxiBhlQj1CV6wz4QwH01dmxUIsXX5XAAAAArAQAAAAAAAAADAAAAHgIB0BlfhEYMEP7/cdXzX6WrXhjSFdkGZJ+/7XmucQAAABgBAAAAAAAAAAIAAAALAgHgRJfhgyTmiWgAAAAZAQAAAAAAAAABAAAADAAB4CT/+iwZYOaJaAAAADEBAAAAAAAAAAUAAAAkAgHQKJXX3EQGDBD+pwzzPnAw2z1EWxrX6hPfRdIE28HckPHgAAAAGAEAAAAAAAAABAAAAAsAAeCCL1/cYMsBZwAAACgBAAAAAAAAAAcAAAAbAgHQOLVdfcQwGDBA/o+buRArSQD1umvoxhJ0AAAAGAEAAAAAAAAABgAAAAsAAeDCLX/cYMsBZwAAAAEC"
+
+struct Film { codec: Codec, config: Vec<u8>, pictures: Vec<(i64, Vec<u8>)> }
+
+fn Film.read(text: str) -> Film fails { std.Malformed } {
+    let d = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?
+    let f = Film { codec: .H264, config: [], pictures: [] }
+    let r = std.bytes.Reader.new(d)
+    while r.u32_be() is .Some(size) {
+        let .Some(x) = r.take(size.to_u64()) else { break }
+        if x[0] == 0 {
+            if x[1] == 1 { f.codec = .Hevc }
+            f.config = x[9..].to_vec()
+        } else if x[0] == 1 { f.pictures.push((x[8].to_i64(), x[9..].to_vec())) }
+    }
+    f
+}
+
+/// Decodes all pictures, up to the first error.
+fn run(config: [u8], codec: Codec, pictures: [(i64, Vec<u8>)]) -> (Vec<Frame>, Option<Error>) needs { Mac } {
+    let d = try { Decoder.new(codec, config)? } catch { e => return (std.Vec.new_linear<Frame>(), .Some(e)) }
+    play(move d, pictures)
+}
+
+fn play(move d: Decoder, pictures: [(i64, Vec<u8>)]) -> (Vec<Frame>, Option<Error>) needs { Mac } {
+    let out = std.Vec.new_linear<Frame>()
+    let wrong = try {
+        for p in pictures { Vec.drain_with(d.decode(p.1, p.0)?) { move f => out.push_linear(move f) } }
+        Vec.drain_with(d.flush()?) { move f => out.push_linear(move f) }
+        Option<Error>.None
+    } catch { e => .Some(e) }
+    (move d).close()
+    (move out, wrong)
+}
+
+fn release(move frames: Vec<Frame>) needs { Mac } { Vec.drain_with(move frames) { move f => (move f).release() } }
+
+/// The message of the first error, or how many pictures there are.
+fn outcome(config: [u8], codec: Codec, pictures: [(i64, Vec<u8>)]) -> str needs { Mac } {
+    let (frames, wrong) = run(config, codec, pictures)
+    let n = frames.len_linear()
+    release(move frames)
+    if wrong is .Some(e) { e.message() } else { "$n" }
+}
+
+fn times(frames: Vec<Frame>) -> Vec<i64> { [f.pts for f in frames.view_linear()] }
+
+fn hash(d: [u8]) -> u32 {
+    let s: u32 = 7
+    for v in d { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+    s
+}
+
+/// How far two numbers are from each other.
+fn far(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// One number for the times and samples of all pictures.
+fn fold(frames: Vec<Frame>) -> u32 needs { Mac } fails { Error } {
+    let s: u32 = 7
+    for f in frames.view_linear() {
+        let p = f.planes()?
+        for x in [f.pts.to_u32(), hash(p.0), hash(p.1)] { s = s.wrapping_mul(31).wrapping_add(x) }
+    }
+    s
+}
+
+/// Film with start codes, as the decoders without hardware take it.
+fn with_starts(s: Stream, data: [u8], first: bool) -> Vec<u8> fails { container.BitError } {
+    let out: Vec<u8> = []
+    if first {
+        for u in s.sets {
+            out.append_copy([0, 0, 0, 1])
+            out.append_copy(u)
+        }
+    }
+    for u in container.length_prefixed_nals(data, s.prefix)? {
+        out.append_copy([0, 0, 0, 1])
+        out.append_copy(data[u.from..u.to].to_vec())
+    }
+    out
+}
+
+const MARKS: [u8; 14] = [0, 0, 0, 3, 72, 1, 128, 0, 0, 0, 3, 74, 1, 128]
+
+test "decodes as Rust does" {
+    provide { Mac } {
+        for (text, count, want) in [(OPEN_H264, 20u64, 637561935u32), (OPEN_HEVC, 20, 390215539), (HDR_HEVC, 8, 1709596316)] {
+            let film = Film.read(text)?
+            let (frames, wrong) = run(film.config, film.codec, film.pictures)
+            defer release(move frames)
+            let (n, sum) = (times(frames), fold(frames)?)
+            assert wrong is .None
+            assert n == [i.to_i64() for i in 0..count]
+            assert sum == want
+        }
+    }
+}
+
+test "the same samples as without hardware" {
+    provide { Mac, std.tasks.PoolTasks } {
+        let film = Film.read(OPEN_H264)?
+        let s = Stream.parse(film.codec, film.config)?
+        let d = h264.Decoder.new(1)
+        let soft: Vec<h264.Picture> = []
+        for i in 0..film.pictures.len() { soft.append_move(d.decode(with_starts(s, film.pictures[i].1, i == 0)?, film.pictures[i].0)?) }
+        soft.append_move(d.flush())
+        let (frames, _) = run(film.config, film.codec, film.pictures)
+        defer release(move frames)
+        let same = frames.len_linear() == soft.len()
+        for i in 0..soft.len() {
+            let p = frames.view_linear()[i].planes()?
+            let pairs: Vec<u8> = []
+            for k in 0..soft[i].u.len() {
+                pairs.push(soft[i].u[k])
+                pairs.push(soft[i].v[k])
+            }
+            same = same && p.0 == soft[i].y && p.1 == pairs
+        }
+        assert same
+    }
+}
+
+test "what a film says of its pictures" {
+    provide { Mac } {
+        let film = Film.read(HDR_HEVC)?
+        let want = FrameInfo { width: 72, height: 72, crop: (0, 0, 70, 66), format: .P010, color: Color { full_range: true, primaries: 9, transfer: 16, matrix: 9 }, sar: (1, 1) }
+        assert transcode_format(film.codec, film.config)? == want
+        // The Mac cuts them.
+        let (frames, _) = run(film.config, film.codec, film.pictures)
+        let info = frames.view_linear()[0].info
+        release(move frames)
+        want.width = 70
+        want.height = 66
+        assert info == want
+    }
+}
+
+test "pictures stay when the decoder is gone, and nothing comes after the end" {
+    provide { Mac } {
+        let film = Film.read(OPEN_H264)?
+        let (frames, _) = run(film.config, film.codec, film.pictures[..1])
+        defer release(move frames)
+        assert [f.planes()?.0.len() for f in frames.view_linear()] == [64 * 64]
+        let d = Decoder.new(film.codec, film.config)?
+        defer (move d).close()
+        release(d.flush()?)
+        let after = [
+            try { release(d.flush()?); "" } catch { e => e.message() }
+            try { release(d.decode(film.pictures[0].1, 0)?); "" } catch { e => e.message() }
+        ]
+        for a in after { assert a == "codec run is finished or failed" }
+    }
+}
+
+test "starts in the middle of a film" {
+    provide { Mac } {
+        for text in [OPEN_H264, OPEN_HEVC] {
+            let film = Film.read(text)?
+            let s = Stream.parse(film.codec, film.config)?
+            let at: u64 = 0
+            for i in 1..film.pictures.len() {
+                let kinds = s.check(film.pictures[i].1)?
+                let entry = if film.codec == .Hevc { kinds.any { k => k == 21 } } else { s.is_intra(film.pictures[i].1)? && !kinds.any { k => k == 5 } }
+                if entry && at == 0 { at = i }
+            }
+            assert at > 0
+            let from = film.pictures[at].0
+            let (all, _) = run(film.config, film.codec, film.pictures)
+            defer release(move all)
+            let (some, wrong) = run(film.config, film.codec, film.pictures[at..])
+            defer release(move some)
+            let got = [(f.pts, hash(f.planes()?.0)) for f in some.view_linear()]
+            let want = [(f.pts, hash(f.planes()?.0)) for f in all.view_linear() if f.pts >= from]
+            assert wrong is .None
+            assert got.len() > 4 && got == want
+            // Pictures shown before it, which need others, don't come out.
+            if film.codec == .H264 { assert film.pictures[at..].any { p => p.0 < from } }
+            // Others need pictures that aren't there.
+            assert outcome(film.config, film.codec, film.pictures[1..]) == "invalid video data: run must start at a random-access picture"
+        }
+    }
+}
+
+test "the end of a sequence in a film" {
+    provide { Mac } {
+        let film = Film.read(OPEN_HEVC)?
+        let s = Stream.parse(film.codec, film.config)?
+        // Alone, at the end of all, and with the last picture.
+        let alone = film.pictures.clone()
+        alone.push((99, MARKS.to_vec()))
+        assert outcome(film.config, .Hevc, alone) == "20"
+        let with = film.pictures.clone()
+        with[19].1.append_copy(MARKS.to_vec())
+        assert outcome(film.config, .Hevc, with) == "20"
+        // Before a picture that can be decoded alone. Those that come after it and are shown before it need others.
+        let at: u64 = 0
+        let lost: Vec<i64> = []
+        for i in 0..film.pictures.len() {
+            let kinds = s.check(film.pictures[i].1)?
+            if kinds.any({ k => k == 21 }) { at = i }
+            if i > at && kinds.any({ k => k is 8 | 9 }) { lost.push(film.pictures[i].0) }
+        }
+        assert at > 0 && lost.len() == 2
+        for way in 0..2u64 {
+            let cut = film.pictures.clone()
+            if way == 0 { cut[at - 1].1.append_copy(MARKS.to_vec()) } else {
+                cut = film.pictures[..at].to_vec()
+                cut.push((99, MARKS.to_vec()))
+                for p in film.pictures[at..] { cut.push((p.0, p.1.clone())) }
+            }
+            let (frames, wrong) = run(film.config, .Hevc, cut)
+            let got = times(frames)
+            release(move frames)
+            assert wrong is .None
+            assert got == [i.to_i64() for i in 0..20u64 if !lost.any { l => l == i.to_i64() }]
+        }
+        // It isn't the start of anything.
+        assert outcome(film.config, .Hevc, [(0, MARKS.to_vec())]) == "0"
+        assert outcome(film.config, .Hevc, [(0, MARKS.to_vec()), film.pictures[1].clone()]) == "invalid video data: run must start at a random-access picture"
+    }
+}
+
+test "wrong times" {
+    provide { Mac } {
+        let film = Film.read(OPEN_H264)?
+        // The same twice is fine, as some films have it.
+        let twice = film.pictures.clone()
+        twice[19].0 = 19
+        assert outcome(film.config, .H264, twice) == "20"
+        // They keep the order of the film, where 19 comes before 18.
+        let (all, _) = run(film.config, .H264, film.pictures)
+        defer release(move all)
+        let (same, _) = run(film.config, .H264, twice)
+        defer release(move same)
+        let (a, b) = (all.view_linear(), same.view_linear())
+        assert b[18].pts == 19 && b[19].pts == 19
+        assert hash(b[18].planes()?.0) == hash(a[19].planes()?.0) && hash(b[19].planes()?.0) == hash(a[18].planes()?.0)
+        let low = film.pictures.clone()
+        for i in 0..20u64 { low[i].0 -= 1000 }
+        assert outcome(film.config, .H264, low) == "20"
+        let back = film.pictures.clone()
+        back[19].0 = 2
+        assert outcome(film.config, .H264, back) == "invalid video data: timestamps exceed SPS reorder depth"
+    }
+}
+
+test "damaged pictures" {
+    provide { Mac } {
+        let end = "codec run is finished or failed"
+        for text in [OPEN_H264, OPEN_HEVC] {
+            let film = Film.read(text)?
+            let d = film.pictures[0].1
+            let unit: Vec<u8> = if film.codec == .H264 { [5] } else { [38, 1] }
+            let many: Vec<u8> = []
+            for _ in 0..4097 {
+                many.append_copy([0, 0, 0, unit.len().to_u8()])
+                many.append_copy(unit)
+            }
+            let bad: Vec<(Vec<u8>, str)> = [
+                ([], "invalid video data: empty or oversized access unit"), ([0, 0, 0], "invalid video data: short NAL length"), ([0, 0, 0, 0], "invalid video data: empty NAL")
+                (std.Vec.filled(32, 255u8), "invalid video data: NAL length exceeds sample"), ([0, 0, 0, 1, 128], "invalid video data: forbidden NAL bit")
+                (std.Vec.filled(16 * 1024 * 1024 + 1, 0u8), "invalid video data: empty or oversized access unit"), (many, "invalid video data: too many NALs")
+            ]
+            if film.codec == .H264 {
+                bad.push(([0, 0, 0, 2, 6, 5], "invalid video data: access unit has no picture"))
+                bad.push(([0, 0, 0, 2, 0x67, 5], "unsupported hardware stream: in-band parameter change; recreate decoder"))
+                bad.push(([0, 0, 0, 1, 1], "invalid video data: invalid H.264 slice header"))
+            } else {
+                bad.push(([0, 0, 0, 2, 78, 1], "invalid video data: access unit has no picture"))
+                bad.push(([0, 0, 0, 3, 66, 1, 9], "unsupported hardware stream: in-band parameter change; recreate decoder"))
+                bad.push(([0, 0, 0, 1, 38], "invalid video data: short HEVC NAL"))
+                for head in [[38u8, 0], [39, 1], [38, 9]] { bad.push(([0, 0, 0, 2, head[0], head[1]], "unsupported hardware stream: invalid temporal ID or multilayer HEVC")) }
+            }
+            for (data, want) in bad {
+                let d = Decoder.new(film.codec, film.config)?
+                let got = try { release(d.decode(data, 0)?); "" } catch { e => e.message() }
+                let after = try { release(d.decode(film.pictures[0].1, 0)?); "" } catch { e => e.message() }
+                (move d).close()
+                assert got == want
+                assert after == end
+            }
+            // Heads are right, but there is nothing in them.
+            for cut in [8u64, 16, 32] {
+                let short: Vec<u8> = []
+                for u in container.length_prefixed_nals(d, 4)? {
+                    let n = std.num.min<u64>(u.to - u.from, cut)
+                    short.append_copy([0, 0, 0, n.to_u8()])
+                    short.append_copy(d[u.from..u.from + n].to_vec())
+                }
+                assert outcome(film.config, film.codec, [(0, short)]).starts_with("VideoToolbox output callback failed")
+            }
+            // Closed while the Mac still works.
+            for _ in 0..8 {
+                let d = Decoder.new(film.codec, film.config)?
+                defer (move d).close()
+                release(d.decode(film.pictures[0].1, 0)?)
+            }
+        }
+    }
+}
+
+test "settings that came again in the film" {
+    provide { Mac } {
+        let film = Film.read(OPEN_H264)?
+        let s = Stream.parse(film.codec, film.config)?
+        let again: Vec<u8> = []
+        for u in s.sets {
+            // Zeros at the end don't count.
+            again.append_copy([0, 0, 0, u.len().to_u8() + 1])
+            again.append_copy(u)
+            again.push(0)
+        }
+        again.append_copy(film.pictures[0].1)
+        film.pictures[0].1 = again
+        assert outcome(film.config, .H264, film.pictures) == "20"
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+/// The message for a film with these settings.
+fn refusal(codec: Codec, config: [u8]) -> str { try { Stream.parse(codec, config)?; "" } catch { e => e.message() } }
+
+struct Shape { width: u32 = 4, height: u32 = 4, chroma: u32 = 1, bits: u32 = 8, chroma_bits: u32 = 8, whole: bool = true, reorder: Option<u32> = .None, crop: Option<(u32, u32)> = .None }
+
+/// `avcC` of a film of this shape, in blocks of 16 samples.
+fn avcc(s: Shape) -> Vec<u8> {
+    let w = container.BitWriter.new()
+    w.write_bits(0x64_00_33, 24)
+    for v in [0u32, s.chroma] { w.write_ue(v) }
+    if s.chroma == 3 { w.write_bit(false) }
+    for v in [s.bits - 8, s.chroma_bits - 8] { w.write_ue(v) }
+    w.write_bits(0, 2)
+    for v in [0u32, 0, 0, 1] { w.write_ue(v) }
+    w.write_bit(false)
+    for v in [s.width - 1, s.height - 1] { w.write_ue(v) }
+    w.write_bit(s.whole)
+    if !s.whole { w.write_bit(false) }
+    w.write_bit(true)
+    w.write_bit(s.crop is .Some(_))
+    if s.crop is .Some(c) { for v in [0u32, c.0, 0, c.1] { w.write_ue(v) } }
+    w.write_bit(s.reorder is .Some(_))
+    if s.reorder is .Some(n) {
+        w.write_bits(1, 9)
+        w.write_bit(true)
+        for v in [0u32, 0, 0, 0, n, 16] { w.write_ue(v) }
+    }
+    w.rbsp_trailing()
+    let sps = container.escape_rbsp((move w).finish())
+    let out: Vec<u8> = [1, 0x64, 0, 0x33, 0xff, 0xe1, 0, sps.len().to_u8() + 1, 0x67]
+    out.append_copy(sps)
+    out.append_copy([1, 0, 2, 0x68, 0xee])
+    out
+}
+
+test "which films the hardware can take" {
+    let fine: Vec<Shape> = [Shape {}, Shape { bits: 10, chroma_bits: 10 }, Shape { reorder: .Some(99) }, Shape { width: 512, height: 512 }]
+    for x in fine { assert refusal(.H264, avcc(x)) == "" }
+    for x in [Shape { width: 513 }, Shape { height: 513 }] { assert refusal(.H264, avcc(x)) == "unsupported hardware stream: picture dimensions outside 1..8192" }
+    let others: Vec<Shape> = [
+        Shape { chroma: 0 }, Shape { chroma: 2 }, Shape { chroma: 3 }, Shape { bits: 9, chroma_bits: 9 }, Shape { bits: 10 }, Shape { chroma_bits: 10 }, Shape { whole: false }
+    ]
+    for x in others { assert refusal(.H264, avcc(x)) == "unsupported hardware stream: requires progressive 8/10-bit 4:2:0 with reorder depth <=16" }
+    let cut = Stream.parse(.H264, avcc(Shape { crop: .Some((3, 5)) }))?
+    assert (cut.frame.width, cut.frame.height, cut.reorder) == (64, 64, 16)
+    assert cut.frame.crop == (0, 0, 58, 54)
+    assert cut.frame.color == Color { full_range: false, primaries: 2, transfer: 2, matrix: 2 }
+    // No more than what is kept: that is 184320 blocks at this level.
+    assert Stream.parse(.H264, avcc(Shape { width: 200, height: 200 }))?.reorder == 4
+    assert Stream.parse(.H264, avcc(Shape { reorder: .Some(2) }))?.reorder == 2
+    // Nothing is said of the shape of its pixels.
+    assert Stream.parse(.H264, avcc(Shape {}))?.frame.sar == (0, 0) && cut.frame.sar == (0, 0)
+    // To encode them again, there is a limit for all pixels.
+    assert transcode_format(.H264, avcc(Shape { width: 256, height: 144 }))?.width == 4096
+    let wrong = try { transcode_format(.H264, avcc(Shape { width: 256, height: 145 }))?; "" } catch { e => e.message() }
+    assert wrong == "unsupported hardware stream: source exceeds transcode pixel budget"
+}
+
+test "without hardware only to encode again" {
+    provide { Mac } {
+        // This chip has no H.264 with 10 bits.
+        let config = avcc(Shape { bits: 10, chroma_bits: 10 })
+        let play = try {
+            (move Decoder.new(.H264, config)?).close()
+            ""
+        } catch { e => e.message() }
+        let again = try {
+            (move Decoder.for_transcode(.H264, config, .None)?).close()
+            ""
+        } catch { e => e.message() }
+        assert play == "VTDecompressionSessionCreate failed (-12911)" && again == ""
+    }
+}
+
+test "pictures of a kind that is left out only after some" {
+    provide { Mac } {
+        // Kind 8 can be left out at the start, but not after a picture that starts all anew. Rust gives all 20.
+        let film = Film.read(OPEN_HEVC)?
+        film.pictures[1].1[4] = 8 << 1
+        assert outcome(film.config, .Hevc, film.pictures) == "20"
+    }
+}
+
+test "waiting before the end" {
+    provide { Mac } {
+        let film = Film.read(OPEN_H264)?
+        let d = Decoder.new(.H264, film.config)?
+        defer (move d).close()
+        for p in film.pictures[..3] { release(d.decode(p.1, p.0)?) }
+        let f = Fail {}
+        assert Mac.decoder_wait(d.session, 0, mut f) == 1
+        // All that weren't there yet are now.
+        let p = RawPicture {}
+        let n: u64 = 0
+        while Mac.decoder_next(d.session, mut p) != 0 {
+            Mac.picture_release(p.image)
+            n += 1
+        }
+        assert n == d.waiting.len()
+    }
+}
+
+test "damaged settings" {
+    let film = Film.read(OPEN_HEVC)?
+    let invalid = "invalid video data: invalid configuration or SPS"
+    let head = "invalid video data: bad or oversized configuration record"
+    let good = avcc(Shape {})
+    assert refusal(.H264, []) == head
+    assert refusal(.H264, [0, 1, 2]) == head
+    let long = good.clone()
+    long.append_copy(std.Vec.filled(256 * 1024 - good.len(), 0u8))
+    assert refusal(.H264, long) == ""
+    long.push(0)
+    assert refusal(.H264, long) == head
+    assert refusal(.H264, good[..12]) == invalid
+    assert refusal(.Hevc, film.config[..60]) == invalid
+    // Lengths of 3 bytes.
+    let odd = good.clone()
+    odd[4] = 0xfe
+    assert refusal(.H264, odd) == invalid
+    odd[4] = 0xfd
+    assert Stream.parse(.H264, odd)?.prefix == 2
+    // A picture's settings of another kind.
+    let kind = good.clone()
+    kind[good.len() - 2] = 0x69
+    assert refusal(.H264, kind) == invalid
+    kind[good.len() - 2] = 0xe8
+    assert refusal(.H264, kind) == "invalid video data: forbidden NAL bit"
+    let none = good[..good.len() - 5].to_vec()
+    none.push(0)
+    assert refusal(.H264, none) == "unsupported hardware stream: requires one SPS and at least one PPS"
+    // 65 settings in all.
+    let many = good[..good.len() - 5].to_vec()
+    many.push(63)
+    for _ in 0..63 { many.append_copy([0, 2, 0x68, 0xee]) }
+    assert Stream.parse(.H264, many)?.sets.len() == 64
+    many[good.len() - 5] = 64
+    many.append_copy([0, 2, 0x68, 0xee])
+    assert refusal(.H264, many) == invalid
+}
+
+/// `hvcC` with these NAL units.
+fn hvcc(units: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.Vec.filled(23, 0u8)
+    out[0] = 1
+    out[21] = 3
+    out[22] = units.len().to_u8()
+    for u in units {
+        out.append_copy([hevc_kind(u), 0, 1, 0, u.len().to_u8()])
+        out.append_copy(u)
+    }
+    out
+}
+
+test "which settings an H.265 film has to have" {
+    let film = Film.read(OPEN_HEVC)?
+    let sets = Stream.parse(.Hevc, film.config)?.sets
+    assert sets.len() == 3
+    let missing = "unsupported hardware stream: requires VPS, one SPS and PPS"
+    let (a, b, c) = (sets[0].clone(), sets[1].clone(), sets[2].clone())
+    assert refusal(.Hevc, hvcc([a.clone(), b.clone(), c.clone()])) == ""
+    // Without the part that says more about the film (the bit before it is found by trying).
+    let without: u64 = 0
+    for i in 16..b.len() * 8 {
+        let other = b.clone()
+        other[i / 8] = other[i / 8] ^ (128u32 >> (i % 8).to_u32()).to_u8()
+        let read = try { Option<hevc.Sps>.Some(hevc.Sps.read(container.unescape_rbsp(other[2..]))?) } catch { _ => .None }
+        if read is .Some(x) && x.vui is .None {
+            without += 1
+            assert Stream.parse(.Hevc, hvcc([a.clone(), other, c.clone()]))?.frame.sar == (0, 0)
+        }
+    }
+    assert without > 0
+    // Others don't count.
+    assert Stream.parse(.Hevc, hvcc([a.clone(), b.clone(), c.clone(), [78, 1, 5]]))?.sets.len() == 3
+    assert refusal(.Hevc, hvcc([a.clone(), c.clone()])) == "invalid video data: invalid configuration or SPS"
+    assert refusal(.Hevc, hvcc([a.clone(), b.clone()])) == missing
+    assert refusal(.Hevc, hvcc([b.clone(), c.clone()])) == missing
+    assert refusal(.Hevc, hvcc([a.clone(), b.clone(), b.clone(), c.clone()])) == missing
+    assert refusal(.Hevc, hvcc([a.clone(), [66], c.clone()])) == "invalid video data: invalid configuration or SPS"
+}
+
+/// An H.265 film of ffmpeg with half pictures (`field=1`).
+const FIELDS: str = "AQFgAAAAQAAAAAAAHvAA/P34+AAADwSgAAEAGEABDAH//wFgAAADAEAAAAMAAAMAHpWYCaEAAQAoQgEBAWAAAAMAQAAAAwAAAwAeoCCBBZZWaSTK8BaGgAAAAwCAAAAMBKIAAQAHRAHBcrQiQCcAAQAGTgGBAQ+A"
+
+test "H.265 films of half pictures" {
+    assert refusal(.Hevc, std.enc.base64_decode_vec(std.bytes.of_str(FIELDS), .Standard)?) == "unsupported hardware stream: requires progressive 8/10-bit 4:2:0 with reorder depth <=16"
+}
+
+test "slices that need no other picture" {
+    let s = Stream.parse(.H264, avcc(Shape {}))?
+    // Kinds 7 (I), 2 (I) and 5 (P), after the number of the first block.
+    let (i, also, p): (Vec<u8>, Vec<u8>, Vec<u8>) = ([0, 0, 0, 2, 0x41, 0x88], [0, 0, 0, 2, 0x41, 0xb0], [0, 0, 0, 2, 0x41, 0x98])
+    assert s.is_intra(i)? && s.is_intra(also)? && !s.is_intra(p)?
+    let both = i.clone()
+    both.append_copy(p)
+    assert !s.is_intra(both)?
+    assert !s.is_intra([0, 0, 0, 2, 6, 5])?
+    let wrong = try { s.is_intra([0, 0, 0, 9, 1])?; "" } catch { e => e.message() }
+    assert wrong == "invalid video data: invalid H.264 slice header"
+}
+
+test "any damage gives an error or a film" {
+    let seed: u64 = 7
+    for text in [OPEN_H264, OPEN_HEVC, HDR_HEVC] {
+        let film = Film.read(text)?
+        let s = Stream.parse(film.codec, film.config)?
+        for n in 0..film.config.len() { refusal(film.codec, film.config[..n]) }
+        for _ in 0..3000 {
+            seed = seed ^ seed << 13
+            seed = seed ^ seed >> 7
+            seed = seed ^ seed << 17
+            let c = film.config.clone()
+            c[seed % c.len()] = c[seed % c.len()] ^ ((seed >> 32).to_u8() | 1)
+            refusal(film.codec, c)
+            let d = film.pictures[seed % 8].1.clone()
+            d[(seed >> 8) % std.num.min<u64>(d.len(), 40)] = (seed >> 40).to_u8()
+            try { s.check(d)?; s.is_intra(d)? } catch { _ => false }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- encoders
+
+/// Encodes these pictures `width` by `height`, one each 41667 µs, with a key picture at `key`.
+fn encode(frames: Vec<Frame>, width: u16, height: u16, key: u64) -> EncodedVideo needs { Mac } fails { Error } {
+    let e = H264Encoder.new(width, height, 600_000, 41667)?
+    for i in 0..frames.len_linear() {
+        try { e.encode(frames.view_linear()[i], i.to_i64() * 41667, i == key)? } catch {
+            x => {
+                (move e).close()
+                fail x
+            }
+        }
+    }
+    (move e).finish()?
+}
+
+test "how many bits H.264 takes" {
+    provide { Mac } {
+        let film = Film.read(OPEN_H264)?
+        let (frames, _) = run(film.config, .H264, film.pictures)
+        defer release(move frames)
+        let e = H264Encoder.new(160, 122, 64_000, 41667)?
+        for i in 0..100u64 {
+            try { e.encode(frames.view_linear()[i % 20], i.to_i64() * 41667, false)? } catch {
+                x => {
+                    (move e).close()
+                    fail x
+                }
+            }
+        }
+        let n: u64 = 0
+        for x in (move e).finish()?.samples { n += x.data.len() }
+        // Rust makes 29092 bytes. With the limit a fifth higher, it is a seventh more.
+        assert far(n, 29092) < 1500
+    }
+}
+
+/// Opens a film to encode it again.
+fn colors(film: Film, color: Option<container.mp4.Color>) -> str needs { Mac } {
+    let d = try { Decoder.for_transcode(film.codec, film.config, color)? } catch { e => return e.message() }
+    let c = d.stream.frame.color
+    (move d).close()
+    "${c.full_range} ${c.primaries} ${c.transfer} ${c.matrix}"
+}
+
+test "colours that the file says" {
+    provide { Mac } {
+        let film = Film.read(HDR_HEVC)?
+        assert colors(film, .None) == "true 9 16 9"
+        assert colors(film, .Some(.Nclc { primaries: 2, transfer: 1, matrix: 2 })) == "true 9 1 9"
+        assert colors(film, .Some(.Nclx { primaries: 1, transfer: 2, matrix: 6, full_range: false })) == "false 1 16 6"
+        for c in [(256u16, 1u16, 1u16), (1, 300, 1), (1, 1, 999)] {
+            assert colors(film, .Some(.Nclc { primaries: c.0, transfer: c.1, matrix: c.2 })) == "invalid video data: container colour code"
+        }
+    }
+}
+
+test "encodes H.264 that can be decoded" {
+    provide { Mac, std.tasks.PoolTasks } {
+        let film = Film.read(OPEN_H264)?
+        let (frames, _) = run(film.config, .H264, film.pictures)
+        defer release(move frames)
+        let out = encode(frames, 160, 122, 9)?
+        let (again, wrong) = run(out.avcc, .H264, [(s.pts, s.data.clone()) for s in out.samples])
+        defer release(move again)
+        let seen = times(again)
+        // The brightness stays, on average.
+        let (from, to) = (frames.view_linear()[0].planes()?.0, again.view_linear()[0].planes()?.0)
+        let width = again.view_linear()[0].info.width.to_u64()
+        assert out.avcc[1..4] == [0x64, 0, 0x2a]
+        assert [s.pts for s in out.samples] == [i.to_i64() * 41667 for i in 0..20u64]
+        assert out.samples[0].key && out.samples[9].key && !out.samples[1].key && !out.samples[8].key
+        assert wrong is .None
+        assert seen == [i.to_i64() * 41667 for i in 0..20u64]
+        let info = Stream.parse(.H264, out.avcc)?.frame
+        assert (info.crop.2, info.crop.3) == (160, 122)
+        assert info.color == Color { full_range: false, primaries: 1, transfer: 1, matrix: 1 }
+        let (sum, sum_to) = (0u64, 0u64)
+        for y in 0..64u64 { for x in 0..64u64 { sum += from[y * 64 + x].to_u64() } }
+        for y in 0..122u64 { for x in 0..160u64 { sum_to += to[y * width + x].to_u64() } }
+        assert far(sum / 4096, sum_to / (160 * 122)) <= 4
+    }
+}
+
+/// The middle of the brightness and both colours, in tenths.
+fn middle(f: Frame) -> [u64; 3] needs { Mac } fails { Error } {
+    let p = f.planes()?
+    let sums = [0u64, 0, 0]
+    for v in p.0 { sums[0] += v.to_u64() }
+    for i in 0..p.1.len() { sums[1 + i % 2] += p.1[i].to_u64() }
+    [sums[0] * 10 / p.0.len(), sums[1] * 20 / p.1.len(), sums[2] * 20 / p.1.len()]
+}
+
+test "encodes HDR and other colours as Rust does" {
+    provide { Mac } {
+        let normal = container.mp4.Color.Nclc { primaries: 1, transfer: 1, matrix: 1 }
+        let hdr = container.mp4.Color.Nclc { primaries: 9, transfer: 16, matrix: 9 }
+        // What Rust makes of them.
+        let cases: Vec<(str, Option<container.mp4.Color>, [u64; 3])> = [
+            (HDR_HEVC, .None, [860, 1257, 1341]), (HDR_HEVC, .Some(normal), [909, 1233, 1305]), (OPEN_H264, .None, [829, 1233, 1347]), (OPEN_H264, .Some(hdr), [866, 1231, 1349])
+        ]
+        for (text, color, want) in cases {
+            let film = Film.read(text)?
+            let d = Decoder.for_transcode(film.codec, film.config, color)?
+            let (frames, _) = play(move d, film.pictures)
+            defer release(move frames)
+            let out = encode(frames, 160, 122, 0)?
+            let (again, _) = run(out.avcc, .H264, [(out.samples[0].pts, out.samples[0].data.clone())])
+            defer release(move again)
+            let got = middle(again.view_linear()[0])?
+            for i in 0..3u64 { assert far(got[i], want[i]) <= 3 }
+        }
+    }
+}
+
+test "what the H.264 encoder refuses" {
+    provide { Mac } {
+        for (w, h, rate, us) in [(0u16, 2u16, 64_000u32, 16_666u32), (2, 0, 64_000, 16_666), (1922, 2, 64_000, 16_666), (2, 1082, 64_000, 16_666), (1279, 720, 64_000, 16_666), (1280, 721, 64_000, 16_666), (64, 64, 63_999, 16_666), (64, 64, 16_000_001, 16_666), (64, 64, 64_000, 16_665), (64, 64, 64_000, 1_000_001)] {
+            let got = try { (move H264Encoder.new(w, h, rate, us)?).close(); "" } catch { e => e.message() }
+            assert got == "unsupported hardware stream: H.264 rendition size, bitrate or frame rate"
+        }
+        for (w, h) in [(2u16, 2u16), (2, 1080), (1920, 2)] { (move H264Encoder.new(w, h, 64_000, 16_666)?).close() }
+        for us in [16_666u32, 1_000_000] { (move H264Encoder.new(1920, 1080, 16_000_000, us)?).close() }
+        let film = Film.read(OPEN_H264)?
+        let (frames, _) = run(film.config, .H264, film.pictures[..1])
+        defer release(move frames)
+        let e = H264Encoder.new(160, 122, 600_000, 41667)?
+        let first = try { e.encode(frames.view_linear()[0], 10, false)?; "" } catch { x => x.message() }
+        let twice = try { e.encode(frames.view_linear()[0], 10, false)?; "" } catch { x => x.message() }
+        let after = try { e.encode(frames.view_linear()[0], 20, false)?; "" } catch { x => x.message() }
+        let end = try { (move e).finish()?; "" } catch { x => x.message() }
+        let none = try { (move H264Encoder.new(160, 122, 600_000, 41667)?).finish()?; "" } catch { x => x.message() }
+        assert first == "" && twice == "invalid video data: encoder frame count or timestamp"
+        for x in [after, end, none] { assert x == "codec run is finished or failed" }
+        assert has_h264_encoder()
+    }
+}
+
+test "damaged packets" {
+    assert has_key([0, 0, 0, 1, 0x65])? && has_key([0, 0, 0, 1, 0x65, 0, 0, 0, 1, 0x41])? && !has_key([0, 0, 0, 1, 0x41])?
+    for (d, want) in [(b"\0\0\0".to_vec(), "AVC sample length"), (b"\0\0\0\x02a".to_vec(), "AVC NAL length"), (b"\0\0\0\0".to_vec(), "empty AVC NAL")] {
+        assert (try { has_key(d)?; "" } catch { e => e.message() }) == "invalid video data: $want"
+    }
+}
+
+/// What the encoder makes of this sound.
+fn sound(rate: u32, pcm: [f32]) -> Vec<Vec<u8>> needs { Mac } fails { Error } { (move AacEncoder.new(rate)?).encode(pcm)? }
+
+test "encodes AAC that can be decoded, at its place" {
+    provide { Mac } {
+        for (rate, place) in [(44100u32, 4u8), (48000, 3)] {
+            let e = AacEncoder.new(rate)?
+            let start = e.priming.to_u64()
+            // A tick between silence.
+            let pcm = std.Vec.filled(9000 * 2, 0f32)
+            pcm[5000 * 2] = 0.9
+            pcm[5000 * 2 + 1] = 0.9
+            let packets = (move e).encode(pcm)?
+            assert packets.len() * 1024 >= 9000 + start
+            let d = aac.Decoder.new(aac.Config.read(aac.config_bytes(place, 2))?)?
+            let (at, best, seen) = (0u64, 0f32, 0u64)
+            for p in packets {
+                let out = d.decode(p)?
+                assert out.len() == 2
+                for i in 0..out[0].len() {
+                    let v = if out[0][i] < 0.0 { 0.0 - out[0][i] } else { out[0][i] }
+                    if v > best {
+                        best = v
+                        at = seen + i
+                    }
+                }
+                seen += out[0].len()
+            }
+            assert far(at, 5000 + start) <= 1
+            assert best > 0.1
+        }
+    }
+}
+
+test "how many bits a second AAC takes" {
+    provide { Mac } {
+        // Noise takes all it gets: 4 for each sample, and at most 192,000.
+        for (rate, most) in [(16000u32, 64_000u64), (48000, 192_000)] {
+            let pcm: Vec<f32> = []
+            let x: u32 = 1
+            for _ in 0..rate * 4 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+                pcm.push((x >> 16).to_f32() / 65536.0 - 0.5)
+            }
+            let bits: u64 = 0
+            for p in sound(rate, pcm)? { bits += p.len() * 8 }
+            assert far(bits / 2, most) < most / 8
+        }
+    }
+}
+
+test "what the AAC encoder refuses" {
+    provide { Mac } {
+        for rate in [0u32, 7350, 96000] { assert (try { sound(rate, [0.0, 0.0])?; "" } catch { e => e.message() }) == "unsupported hardware stream: AAC sample rate" }
+        let nan = std.f32.from_bits(0x7fc00000)
+        let bad: Vec<Vec<f32>> = [[], [0.0], [nan, 0.0], [0.0, std.f32.from_bits(0x7f800000)], std.Vec.filled(8000 * 33 * 2 + 2, 0f32)]
+        for pcm in bad { assert (try { sound(8000, pcm)?; "" } catch { e => e.message() }) == "invalid video data: AAC PCM size or samples" }
+        assert sound(8000, std.Vec.filled(8000 * 33 * 2, 0f32))?.len() > 257
+        assert !sound(48000, [0.5, 0.5])?.is_empty()
+        for rate in [8000u32, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000] {
+            let e = AacEncoder.new(rate)?
+            let start = e.priming.to_u64()
+            (move e).close()
+            let packets = sound(rate, std.Vec.filled(8192, 0f32))?
+            assert packets.len() * 1024 >= 4096 + start && packets.len() <= 16
+        }
+    }
+}

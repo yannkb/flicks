@@ -1,0 +1,151 @@
+/// The other half is `crates/platform/examples/platform.rs`.
+namespace compare.platform
+
+fn bit(x: bool) -> str { if x { "1" } else { "0" } }
+
+fn describe(i: platform.FrameInfo) -> str {
+    let (c, s) = (i.crop, i.color)
+    "${i.width} ${i.height} ${c.0} ${c.1} ${c.2} ${c.3} ${bit(i.format == .P010)} ${bit(s.full_range)} ${s.primaries} ${s.transfer} ${s.matrix} ${i.sar.0} ${i.sar.1}"
+}
+
+fn show(mut o: std.bytes.Bytes, f: platform.Frame) needs { platform.Mac } {
+    let line = try { let p = f.planes()?; "${f.pts} ${describe(f.info)} ${compare.h264.hash(p.0)} ${compare.h264.hash(p.1)}" } catch { e => e.message() }
+    o.push_str("$line\n")
+}
+
+fn sound(mut o: std.bytes.Bytes, d: [u8]) needs { platform.Mac } {
+    let pcm: Vec<f32> = []
+    let r = std.bytes.Reader.new(d)
+    while r.u32_le() is .Some(x) { pcm.push(std.f32.from_bits(x)) }
+    for rate in [8000u32, 11025, 22050, 44100, 48000, 96000] { try { sound_at(mut o, pcm, rate)? } catch { e => o.push_str("${e.message()}\n") } }
+}
+
+fn sound_at(mut o: std.bytes.Bytes, pcm: [f32], rate: u32) needs { platform.Mac } fails { platform.Error } {
+    let e = platform.AacEncoder.new(rate)?
+    o.push_str("$rate ${e.priming}\n")
+    for p in (move e).encode(pcm)? { o.push_str("${p.len()} ${compare.h264.hash(p)}\n") }
+}
+
+/// Without NAL units of kind 6 (SEI), where the encoder puts a number of its own that differs each time.
+fn same(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in (try { container.length_prefixed_nals(d, 4)? } catch { _ => [] }) { if d[u.from] & 31 != 6 { out.append_copy(d[u.from - 4..u.to].to_vec()) } }
+    out
+}
+
+const SIZES: [(u16, u16); 6] = [(160, 122), (640, 360), (1280, 720), (2, 2), (1920, 1080), (1921, 10)]
+
+fn encode(mut o: std.bytes.Bytes, frames: Vec<platform.Frame>, n: u64) needs { platform.Mac } fails { platform.Error } {
+    let size = SIZES[n % SIZES.len()]
+    let e = platform.H264Encoder.new(size.0, size.1, 600_000 + n.to_u32() * 400_000, 41667)?
+    for i in 0..frames.len() {
+        try { e.encode(frames[i], i.to_i64() * 41667 + frames[i].pts % 1000, i % 9 == 5)? } catch {
+            x => {
+                (move e).close()
+                fail x
+            }
+        }
+    }
+    let out = (move e).finish()?
+    o.push_str("avcC ${out.avcc}\n")
+    for s in out.samples { o.push_str("${s.pts} ${bit(s.key)} ${s.data.len()} ${compare.h264.hash(same(s.data))}\n") }
+}
+
+fn color(body: [u8]) -> Option<container.mp4.Color> {
+    let r = std.bytes.Reader.new(body[2..])
+    let (primaries, transfer, matrix) = (r.u16_be() ?? 0, r.u16_be() ?? 0, r.u16_be() ?? 0)
+    match body[1] { 1 => .Some(.Nclc { primaries, transfer, matrix }), 2 | 3 => .Some(.Nclx { primaries, transfer, matrix, full_range: body[1] == 3 }), _ => .None }
+}
+
+fn release(move frames: Vec<platform.Frame>) needs { platform.Mac } { Vec.drain_with(move frames) { move f => (move f).release() } }
+
+fn check(mut o: std.bytes.Bytes, d: [u8]) {
+    let r = std.bytes.Reader.new(d)
+    let stream: Option<platform.Stream> = .None
+    while r.u32_be() is .Some(size) {
+        let .Some(x) = r.take(size.to_u64()) else { break }
+        let body = x[1..]
+        if x[0] == 0 {
+            let codec: platform.Codec = if body[0] & 1 == 0 { .H264 } else { .Hevc }
+            stream = .None
+            let line = try {
+                let s = platform.Stream.parse(codec, body[8..])?
+                let text = "${describe(s.frame)} ${s.prefix} ${s.reorder} ${s.sets.len()}"
+                stream = .Some(move s)
+                text
+            } catch { e => e.message() }
+            o.push_str("new $line\n")
+            let other = try { describe(platform.transcode_format(codec, body[8..])?) } catch { e => e.message() }
+            o.push_str("$other\n")
+        } else if x[0] == 1 && stream is .Some(s) {
+            let kinds = try { "${s.check(body[8..])?}" } catch { e => e.message() }
+            let intra = try { "${s.is_intra(body[8..])?}" } catch { e => e.message() }
+            o.push_str("$kinds\n$intra\n")
+        }
+    }
+}
+
+/// Decodes one film: what comes after its settings, up to its end.
+fn film(mut o: std.bytes.Bytes, d: [u8], what: str, n: u64) -> u64 needs { platform.Mac } fails { platform.Error } {
+    let r = std.bytes.Reader.new(d)
+    let body = r.take((r.u32_be() ?? 0).to_u64()) ?? d
+    let body = body[1..]
+    let codec: platform.Codec = if body[0] & 1 == 0 { .H264 } else { .Hevc }
+    let decoder = try { if body[1] < 4 { platform.Decoder.for_transcode(codec, body[8..], color(body))? } else { platform.Decoder.new(codec, body[8..])? } } catch {
+        e => {
+            o.push_str("new ${e.message()}\n")
+            return 0
+        }
+    }
+    if what != "time" { o.push_str("new\n") }
+    let frames = std.Vec.new_linear<platform.Frame>()
+    let count: u64 = 0
+    let wrong = try {
+        while r.u32_be() is .Some(size) {
+            let .Some(x) = r.take(size.to_u64()) else { break }
+            let new = if x[0] == 1 {
+                let at = std.bytes.Reader.new(x[1..9])
+                decoder.decode(x[9..], (at.u64_be() ?? 0).to_i64())?
+            } else { decoder.flush()? }
+            if what == "time" {
+                count += new.len()
+                release(move new)
+            } else { Vec.drain_with(move new) { move f => frames.push_linear(move f) } }
+            if x[0] != 1 { break }
+        }
+        Option<platform.Error>.None
+    } catch { e => .Some(e) }
+    (move decoder).close()
+    let late: Option<platform.Error> = .None
+    if what == "encode" && wrong is .None { late = try { encode(mut o, frames, n)?; Option<platform.Error>.None } catch { e => .Some(e) } } else { for f in frames { show(mut o, f) } }
+    release(move frames)
+    for e in [wrong, late] { if e is .Some(e) { o.push_str("${e.message()}\n") } }
+    count
+}
+
+fn run(d: [u8], what: str) needs { std.sys.Stdio, platform.Mac } fails { std.sys.IoError } {
+    let o = std.bytes.Bytes.new()
+    let from = std.perf.now_ns()
+    let count: u64 = 0
+    if what == "sound" { sound(mut o, d) } else if what == "check" { check(mut o, d) } else {
+        let starts: Vec<u64> = []
+        let r = std.bytes.Reader.new(d)
+        let at: u64 = 0
+        while r.u32_be() is .Some(size) {
+            let .Some(x) = r.take(size.to_u64()) else { break }
+            if x[0] == 0 { starts.push(at) }
+            at += 4 + size.to_u64()
+        }
+        starts.push(at)
+        for i in 0..starts.len() - 1 { count += try { film(mut o, d[starts[i]..starts[i + 1]], what, i + 1)? } catch { _ => 0 } }
+    }
+    if what == "time" { o.push_str("$count pictures in ${(std.perf.now_ns() - from) / 1000} us\n") }
+    std.sys.Stdio.write_out(o)?
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, platform.Mac } {
+        let args = std.os.args()
+        run(std.sys.Fs.read(args[1])?, args[0])?
+    }
+}

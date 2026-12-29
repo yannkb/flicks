@@ -1,4 +1,4 @@
 Workspace {
-    members: ["container", "aac", "ac3", "opus", "h264", "hevc", "vp9", "av1", "compare"]
+    members: ["container", "aac", "ac3", "opus", "h264", "hevc", "vp9", "av1", "platform", "compare"]
     toolchain: "0.0.25"
 }

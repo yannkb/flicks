@@ -1,0 +1,22 @@
+/// Decodes and encodes with the hardware of the Mac: H.264 and H.265 pictures, H.264 and AAC for streams. Ported from
+/// `crates/platform` (MIT OR Apache-2.0), whose decoder is adapted from FilmCraft (MIT OR Apache-2.0).
+Package {
+    name: "platform"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "container", source: .Path { path: "../container" }, caps: [] }
+        Dep { name: "h264", source: .Path { path: "../h264" }, caps: [] }
+        Dep { name: "hevc", source: .Path { path: "../hevc" }, caps: [] }
+    ]
+    test_deps: [Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }]
+    ffi: Ffi {
+        symbols: ["pf_*"]
+        macos: Link {
+            c_sources: ["native/video.c", "native/encode.c", "native/sound.c"]
+            include_dirs: ["native"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-Wno-multichar"]
+            frameworks: ["AudioToolbox", "CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface", "VideoToolbox"]
+        }
+    }
+}

@@ -222,6 +222,8 @@ pub struct Vui {
     primaries: u8 = 2
     transfer: u8 = 2
     matrix: u8 = 2
+    /// Each picture is one half of an interlaced one.
+    fields: bool = false
 }
 
 /// Shapes of a sample (table E-1).
@@ -276,7 +278,9 @@ fn Vui.read(mut r: container.BitReader, layers: u32) -> Vui fails { Error, conta
         }
     }
     if r.read_bit()? { for _ in 0..2 { r.read_ue()? } }
-    r.skip(3)?
+    r.skip(1)?
+    v.fields = r.read_bit()?
+    r.skip(1)?
     if r.read_bit()? { for _ in 0..4 { r.read_ue()? } }
     if r.read_bit()? {
         r.skip(64)?
