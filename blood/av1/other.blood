@@ -1,0 +1,614 @@
+/// Predicts blocks from other pictures (7.11.3).
+///
+/// Ported from `crates/av1/src/{inter,tile/predict}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Samples of a line in the predictions and masks.
+const LINE: u64 = 128
+/// The same for the samples a block is made from: up to 7 more each way, and some that only make reading easy.
+const WIN: u64 = 160
+/// What is taken off predictions that are mixed later, so that they fit into 16 bits.
+const LESS: i32 = 8192
+
+/// The room that predictions need.
+struct Room {
+    win: Vec<i16>
+    /// Lines that are done across but not down. Pictures of up to twice the size need 263 of them.
+    half: Vec<i16>
+    preds: [Vec<i16>; 2]
+    /// How much the first prediction counts, of 64.
+    mask: Vec<i16>
+    /// The 6 lines along which blocks are cut: 64 x 64 for each.
+    cuts: Vec<u8>
+}
+
+fn Room.new() -> Room { Room { win: std.Vec.filled(WIN * 136, 0i16), half: std.Vec.filled(WIN * 264, 0i16), preds: [std.Vec.filled(LINE * LINE + 16, 0i16), std.Vec.filled(LINE * LINE + 16, 0i16)], mask: std.Vec.filled(LINE * LINE + 16, 0i16), cuts: cuts() } }
+
+/// How much larger another picture is, in 16384ths.
+@derive(Copy, Eq)
+struct Scale { across: i64, down: i64 }
+
+@inline
+fn Scale.same(s: Scale) -> bool { s.across == 16384 && s.down == 16384 }
+
+/// At most twice as large, and at least a sixteenth.
+fn Scale.fits(s: Scale) -> bool { s.across <= 32768 && s.down <= 32768 && s.across >= 1024 && s.down >= 1024 }
+
+/// That of picture `ref`, from 1 to 7. This one is 0.
+fn Job.scale_of(j: Job, ref: u64) -> Scale {
+    if ref == 0 { return Scale { across: 16384, down: 16384 } }
+    let p = j.past[j.head.refs[ref - 1]]
+    let (wide, high) = (j.head.wide.to_i64(), j.head.height.to_i64())
+    Scale { across: ((p.width.to_i64() << 14) + wide / 2) / wide, down: ((p.height.to_i64() << 14) + high / 2) / high }
+}
+
+/// A part of a plane, and how it is made: `alone` as samples, or to be mixed.
+@derive(Copy)
+struct Goal { plane: u64, x: u64, y: u64, wide: u64, high: u64, alone: bool, bits: u32 }
+
+/// Where samples come from: the first one, 16ths after it, and the last ones of the picture.
+@derive(Copy)
+struct Source { step: u64, x: i64, y: i64, fx: u64, fy: u64, last_x: i64, last_y: i64 }
+
+/// The place of a filter for `n` samples and one of 16 steps between two.
+@inline
+fn filter_of(kind: u8, n: u64, part: u64) -> u64 { ((if n > 4 || kind == 3 { kind.to_u64() } else if kind == 1 { 5 } else { 4 }) * 16 + part) * 8 }
+
+/// 16 sums of 8 samples that are `by` apart, without their last `down` bits.
+@inline
+@overflow(wrap)
+fn sums(d: [i16], at: u64, by: u64, filter: u64, down: i32, bits: u32) -> simd<i16, 16> {
+    if bits == 8 {
+        // The sums lie between -14,280 and 46,920. 16,384 less fits into 16 bits.
+        let sum = std.simd.i16x16.splat((1i32 << (down - 1)).to_i16() - 16384)
+        for k in 0..8u64 { sum = sum + std.simd.i16x16.load_slice(d, at + k * by) * std.simd.i16x16.splat(SUBPEL_FILTERS[filter + k]) }
+        return (sum >> std.simd.i16x16.splat(down.to_i16())) + std.simd.i16x16.splat((16384i32 >> down).to_i16())
+    }
+    let (a, b) = wide_sums(d, at, by, filter, 1i32 << (down - 1))
+    narrow(a >> all(down), b >> all(down))
+}
+
+@inline
+@overflow(wrap)
+fn wide_sums(d: [i16], at: u64, by: u64, filter: u64, more: i32) -> (simd<i32, 8>, simd<i32, 8>) {
+    let (a, b) = (all(more), all(more))
+    for k in 0..8u64 {
+        let weight = std.simd.i32x8.widen_i16(std.simd.i16x8.splat(SUBPEL_FILTERS[filter + k]))
+        a = a + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(d, at + k * by)) * weight
+        b = b + std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(d, at + k * by + 8)) * weight
+    }
+    (a, b)
+}
+
+/// Samples between those from `at` on, which is 3 lines up and 3 to the left. The filters are places in `SUBPEL_FILTERS`.
+@overflow(wrap)
+fn between_samples(d: [i16], at: u64, step: u64, s: Source, across: u64, down: u64, g: Goal, mut half: [i16], mut out: [i16], to: u64, line: u64) {
+    let most = std.simd.i16x16.splat((1u32 << g.bits).to_i16() - 1)
+    let (less, eight, four) = (std.simd.i16x16.splat(LESS.to_i16()), std.simd.i16x16.splat(8), std.simd.i16x16.splat(4))
+    let x: u64 = 0
+    while x < g.wide {
+        let left = g.wide - x
+        let from = at + x
+        if s.fy == 0 {
+            for y in 0..g.high {
+                let i = from + (y + 3) * step
+                let to = to + y * line + x
+                if s.fx == 0 {
+                    let v = std.simd.i16x16.load_slice(d, i + 3)
+                    put(if g.alone { v } else { (v << four) - less }, mut out, to, left)
+                } else {
+                    let v = sums(d, i, 1, across, 3, g.bits)
+                    put(if g.alone { clip((v + eight) >> four, most) } else { v - less }, mut out, to, left)
+                }
+            }
+        } else if s.fx == 0 {
+            for y in 0..g.high {
+                let v = sums(d, from + y * step + 3, step, down, if g.alone { 7 } else { 3 }, g.bits)
+                put(if g.alone { clip(v, most) } else { v - less }, mut out, to + y * line + x, left)
+            }
+        } else {
+            for y in 0..g.high + 7 { std.simd.i16x16.store_slice(sums(d, from + y * step, 1, across, 3, g.bits), mut half, y * WIN + x) }
+            for y in 0..g.high {
+                let (a, b) = wide_sums(half, y * WIN + x, WIN, down, if g.alone { 1024 } else { 64 - LESS * 128 })
+                let by = all(if g.alone { 11 } else { 7 })
+                let v = narrow(a >> by, b >> by)
+                put(if g.alone { clip(v, most) } else { v }, mut out, to + y * line + x, left)
+            }
+        }
+        x = x + 16
+    }
+}
+
+/// Samples of a part from `d`, which is as large as this picture.
+@overflow(wrap)
+fn take(d: [i16], s: Source, filters: [u8; 2], g: Goal, mut win: [i16], mut half: [i16], mut out: [i16], to: u64, line: u64) {
+    let (across, down) = (filter_of(filters[1], g.wide, s.fx), filter_of(filters[0], g.high, s.fy))
+    let (x, y) = (s.x - 3, s.y - 3)
+    if x >= 0 && y >= 0 && x + g.wide.to_i64() + 6 <= s.last_x && y + g.high.to_i64() + 6 <= s.last_y {
+        between_samples(d, y.to_u64() * s.step + x.to_u64(), s.step, s, across, down, g, mut half, mut out, to, line)
+        return
+    }
+    // Outside of the picture its last samples go on.
+    let (n, last) = (g.wide + 7, s.last_x)
+    let before = std.num.clamp<i64>(0 - x, 0, n.to_i64()).to_u64()
+    let there = std.num.clamp<i64>(last + 1 - x, 0, n.to_i64()).to_u64()
+    for r in 0..g.high + 7 {
+        let from = std.num.clamp<i64>(y + r.to_i64(), 0, s.last_y).to_u64() * s.step
+        let at = r * WIN
+        if before > 0 { std.slice.fill(mut win[at..at + before], d[from]) }
+        if there > before {
+            let i = (x + before.to_i64()).to_u64()
+            std.slice.copy_from(mut win[at + before..at + there], d[from + i..from + i + there - before])
+        }
+        if there < n { std.slice.fill(mut win[at + there..at + n], d[from + last.to_u64()]) }
+    }
+    between_samples(win, 0, WIN, s, across, down, g, mut half, mut out, to, line)
+}
+
+/// The same from a picture of another size: (`x`, `y`) in 1024ths, and how much further each sample is.
+@overflow(wrap)
+fn take_scaled(d: [i16], s: Source, by: (i64, i64), filters: [u8; 2], g: Goal, mut half: [i16], mut out: [i16], to: u64, line: u64) {
+    let (across, down) = (filter_of(filters[1], g.wide, 0), filter_of(filters[0], g.high, 0))
+    let lines = (((g.high.to_i64() - 1) * by.1 + 1023) >> 10) + 8
+    for r in 0..lines.to_u64() {
+        let from = std.num.clamp<i64>((s.y >> 10) + r.to_i64() - 3, 0, s.last_y).to_u64() * s.step
+        for c in 0..g.wide {
+            let p = s.x + by.0 * c.to_i64()
+            let (filter, sum) = (across + (p >> 6 & 15).to_u64() * 8, 4i32)
+            for k in 0..8u64 { sum = sum + SUBPEL_FILTERS[filter + k].to_i32() * d[from + std.num.clamp<i64>((p >> 10) - 3 + k.to_i64(), 0, s.last_x).to_u64()].to_i32() }
+            half[r * WIN + c] = (sum >> 3).to_i16()
+        }
+    }
+    let most = (1u32 << g.bits).to_i32() - 1
+    for r in 0..g.high {
+        let p = (s.y & 1023) + by.1 * r.to_i64()
+        let (filter, first) = (down + (p >> 6 & 15).to_u64() * 8, (p >> 10).to_u64())
+        for c in 0..g.wide {
+            let sum: i32 = 0
+            for k in 0..8u64 { sum = sum + SUBPEL_FILTERS[filter + k].to_i32() * half[(first + k) * WIN + c].to_i32() }
+            out[to + r * line + c] = (if g.alone { clamp((sum + 1024) >> 11, 0, most) } else { ((sum + 64) >> 7) - LESS }).to_i16()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- bent blocks
+
+/// A divisor as how far to shift, and what to multiply by (7.11.3.7).
+@overflow(wrap)
+fn divisor(d: i64) -> (i64, i64) {
+    let n = 63 - d.to_u64().leading_zeros().to_i64()
+    let rest = d - (1i64 << n)
+    let i = if n > 8 { away(rest, n - 8) } else { rest << (8 - n) }
+    (n + 14, DIV_LUT[i.to_u64()].to_i64())
+}
+
+/// How a bent block is cut into a step across and one down: how much the filter changes with each sample and each line, for
+/// both. None if that is too much (7.11.3.6).
+@overflow(wrap)
+fn bends_of(p: [i32; 6]) -> Option<[i32; 4]> {
+    let (shift, by) = divisor(p[2].to_i64())
+    let across = away((p[4].to_i64() << 16) * by, shift)
+    let down = p[5].to_i64() - away(p[3].to_i64() * p[4].to_i64() * by, shift) - 65536
+    let v = [p[2].to_i64() - 65536, p[3].to_i64(), across, down]
+    let out: [i32; 4] = [0; 4]
+    for i in 0..4u64 { out[i] = (away(std.num.clamp<i64>(v[i], -32768, 32767), 6) << 6).to_i32() }
+    if 4 * size_of(out[0]) + 7 * size_of(out[1]) >= 65536 || 4 * size_of(out[2]) + 4 * size_of(out[3]) >= 65536 { return .None }
+    .Some(out)
+}
+
+/// How the block is bent, by the moves of those around it (7.11.3.8).
+@overflow(wrap)
+fn Tile.bend(t: Tile) -> Option<[i32; 6]> {
+    let (xx, xy, yy) = (0i64, 0i64, 0i64)
+    let (to_x, to_y) = ([0i64; 2], [0i64; 2])
+    let (mid_y, mid_x) = (t.b.r.to_i64() * 4 + t.b.high.to_i64() * 2 - 1, t.b.c.to_i64() * 4 + t.b.wide.to_i64() * 2 - 1)
+    let (down, across) = (t.b.moves[0][0].to_i64(), t.b.moves[0][1].to_i64())
+    for i in 0..t.likely.n_samples {
+        let s = t.likely.samples[i]
+        let (sy, sx) = (s[0].to_i64() - mid_y * 8, s[1].to_i64() - mid_x * 8)
+        let (dy, dx) = (s[2].to_i64() - mid_y * 8 - down, s[3].to_i64() - mid_x * 8 - across)
+        if (sx - dx).abs() >= 256 || (sy - dy).abs() >= 256 { continue }
+        xx = xx + square(sx, sx) + 8
+        xy = xy + square(sx, sy) + 4
+        yy = yy + square(sy, sy) + 8
+        to_x[0] = to_x[0] + square(sx, dx) + 8
+        to_x[1] = to_x[1] + square(sy, dx) + 4
+        to_y[0] = to_y[0] + square(sx, dy) + 4
+        to_y[1] = to_y[1] + square(sy, dy) + 8
+    }
+    let all = xx * yy - xy * xy
+    if all <= 0 { return .None }
+    let (shift, by) = divisor(all)
+    shift = shift - 16
+    if shift < 0 {
+        by = by << (0 - shift)
+        shift = 0
+    }
+    let (a, b) = (near(yy * to_x[0] - xy * to_x[1], by, shift, 65536), near(xx * to_x[1] - xy * to_x[0], by, shift, 0))
+    let (c, d) = (near(yy * to_y[0] - xy * to_y[1], by, shift, 0), near(xx * to_y[1] - xy * to_y[0], by, shift, 65536))
+    let x = across * 8192 - (mid_x * (a - 65536) + mid_y * b)
+    let y = down * 8192 - (mid_x * c + mid_y * (d - 65536))
+    let p = [std.num.clamp<i64>(x, -8388608, 8388607).to_i32(), std.num.clamp<i64>(y, -8388608, 8388607).to_i32(), a.to_i32(), b.to_i32(), c.to_i32(), d.to_i32()]
+    if bends_of(p) is .None { return .None }
+    .Some(p)
+}
+
+/// `v * by`, without its last `shift` bits, and not too far from `mid`.
+@overflow(wrap)
+fn near(v: i64, by: i64, shift: i64, mid: i64) -> i64 { std.num.clamp<i64>(away(v * by, shift), mid - 8191, mid + 8191) }
+
+@inline
+@overflow(wrap)
+fn square(a: i64, b: i64) -> i64 { ((a * b) >> 2) + a + b }
+
+/// Samples of a part of a bent block, 8x8 at once (7.11.3.5). `p` says how it is bent, and `by` is made from that.
+@overflow(wrap)
+fn take_bent(d: [i16], s: Source, p: [i32; 6], by: [i32; 4], g: Goal, mut out: [i16], to: u64, line: u64) {
+    let half = half_of(g.plane).to_i64()
+    let most = (1u32 << g.bits).to_i32() - 1
+    let y: u64 = 0
+    while y < g.high {
+        let x: u64 = 0
+        while x < g.wide {
+            let (mid_x, mid_y) = ((g.x + x + 4).to_i64() << half, (g.y + y + 4).to_i64() << half)
+            let across = (p[2].to_i64() * mid_x + p[3].to_i64() * mid_y + p[0].to_i64()) >> half
+            let down = (p[4].to_i64() * mid_x + p[5].to_i64() * mid_y + p[1].to_i64()) >> half
+            let (at_x, at_y) = ((across >> 16) - 7, (down >> 16) - 7)
+            let (part_x, part_y) = ((across & 65535).to_i32(), (down & 65535).to_i32())
+            // 15 lines, but column by column.
+            let (lines, v): ([i16; 128], [i16; 16]) = ([0; 128], [0; 16])
+            let inside = at_x >= 0 && at_x + 15 <= s.last_x
+            for r in 0..15u64 {
+                let from = std.num.clamp<i64>(at_y + r.to_i64(), 0, s.last_y).to_u64() * s.step
+                if inside { std.simd.i16x16.store_slice(std.simd.i16x16.load_slice(d, from + at_x.to_u64()), mut v, 0) } else { for i in 0..16u64 { v[i] = d[from + std.num.clamp<i64>(at_x + i.to_i64(), 0, s.last_x).to_u64()] } }
+                let part = part_x + by[1] * (r.to_i32() - 7) - 4 * by[0]
+                for c in 0..8u64 { lines[c * 16 + r] = ((bent_sum(v, c, part + by[0] * c.to_i32()) + 4) >> 3).to_i16() }
+            }
+            for r in 0..8u64 {
+                let part = part_y + by[3] * (r.to_i32() - 4) - 4 * by[2]
+                for c in 0..8u64 {
+                    let sum = bent_sum(lines, c * 16 + r, part + by[2] * c.to_i32())
+                    out[to + (y + r) * line + x + c] = (if g.alone { clamp((sum + 1024) >> 11, 0, most) } else { ((sum + 64) >> 7) - LESS }).to_i16()
+                }
+            }
+            x = x + 8
+        }
+        y = y + 8
+    }
+}
+
+@inline
+@overflow(wrap)
+fn bent_sum(d: [i16], at: u64, part: i32) -> i32 { std.simd.i32x4.reduce_add(std.simd.i16x8.madd(std.simd.i16x8.load_slice(d, at), std.simd.i16x8.load_slice(WARPED_FILTERS, (((part + 512) >> 10) + 64).to_u64() * 8))) }
+
+// ---------------------------------------------------------------- blocks
+
+/// Predicts a block from other pictures (5.11.33).
+fn Tile.predict_other(mut t: Tile, j: Job, frames: [Frame]) {
+    let size = t.b.cell.size.to_u64()
+    if t.b.mix.motion == BENT { t.b.bent = t.bend() }
+    if t.b.mix.inside is .Some(i) { for p in 0..(if t.b.colours { 3u64 } else { 1 }) { t.predict_mixed_side(j, p, [MEAN, FROM_ABOVE, FROM_LEFT, SMOOTH][i.to_u64()]) } }
+    for p in 0..(if t.b.colours { 3u64 } else { 1 }) {
+        let half = half_of(p)
+        let part = if p == 0 { size } else { colour_size(size) }
+        let g = Goal { plane: p, x: (t.b.c >> half) * 4, y: (t.b.r >> half) * 4, wide: wide_of(part) * 4, high: high_of(part) * 4, alone: true, bits: j.film.bits }
+        let (narrow, low) = (half == 1 && t.b.wide == 1, half == 1 && t.b.high == 1)
+        // The colours of small blocks come from up to 4 blocks, unless one of these is from this picture.
+        let whole = !narrow && !low
+        if !whole { for r in t.b.r - one(low)..t.b.r + 1 { for c in t.b.c - one(narrow)..t.b.c + 1 { if t.canvas.blocks[t.canvas.block(r, c)].refs[0] == 0 { whole = true } } } }
+        if whole {
+            t.predict_part(j, frames, g, t.canvas.block(t.b.r, t.b.c))
+            continue
+        }
+        if narrow { g.wide = 2 }
+        if low { g.high = 2 }
+        for r in t.b.r - one(low)..t.b.r + 1 {
+            for c in t.b.c - one(narrow)..t.b.c + 1 {
+                let k = g
+                if narrow { k.x = g.x + (c & 1) * 2 }
+                if low { k.y = g.y + (r & 1) * 2 }
+                t.predict_part(j, frames, k, t.canvas.block(r, c))
+            }
+        }
+    }
+}
+
+/// The part of a block that is from the samples next to it, which is mixed in later.
+fn Tile.predict_mixed_side(mut t: Tile, j: Job, plane: u64, way: u64) {
+    let half = half_of(plane)
+    let part = if plane == 0 { t.b.cell.size.to_u64() } else { colour_size(t.b.cell.size.to_u64()) }
+    let mask: u64 = if j.film.large { 31 } else { 15 }
+    let (r, c) = ((t.b.r & mask) >> half, (t.b.c & mask) >> half)
+    let i = Inside {
+        plane, x: (t.b.c >> half) * 4, y: (t.b.r >> half) * 4, wide: MI_WIDTH_LOG2[part].to_u64() + 2, high: MI_HEIGHT_LOG2[part].to_u64() + 2, way
+        left: t.b.left[half], up: t.b.up[half], more_up: t.is_done(plane, r, c + 1 + wide_of(part)), more_left: t.is_done(plane, r + 1 + high_of(part), c)
+        last_x: (j.head.cols * 4 >> half) - 1, last_y: (j.head.rows * 4 >> half) - 1, angle: 0, filter: .None
+    }
+    t.predict_inside(j, i)
+}
+
+/// Predicts a part of a plane, with the moves of block `k`.
+fn Tile.predict_part(mut t: Tile, j: Job, frames: [Frame], g: Goal, k: u64) {
+    let cell = t.canvas.blocks[k]
+    let both = cell.refs[1] > 0
+    let g = g
+    g.alone = !both
+    let straight = !both && t.b.mix.inside is .None
+    for i in 0..(if both { 2u64 } else { 1 }) { t.predict_from(j, frames, g, cell, i, straight && !t.b.copied) }
+    let half = half_of(g.plane)
+    let (to, step) = (t.canvas.at(g.plane, g.x, g.y), t.canvas.step >> half)
+    if straight {
+        if t.b.copied { for y in 0..g.high { std.slice.copy_from(mut t.canvas.planes[g.plane][to + y * step..to + y * step + g.wide], t.room.preds[0][y * LINE..y * LINE + g.wide]) } }
+    } else { t.mix(j, g, cell, both, to, step) }
+    if t.b.mix.motion == OVERLAPS { t.overlap(j, frames, g) }
+}
+
+/// One of its predictions: right into the picture, or into the room.
+fn Tile.predict_from(mut t: Tile, j: Job, frames: [Frame], g: Goal, cell: Cell, i: u64, straight: bool) {
+    let h = j.head
+    let half = half_of(g.plane)
+    let ref = if t.b.copied { 0 } else { cell.refs[i].to_u64() }
+    let (to, line) = if straight { (t.canvas.at(g.plane, g.x, g.y), t.canvas.step >> half) } else { (0u64, LINE) }
+    let m = cell.moves[i]
+    if ref == 0 {
+        // From this picture itself.
+        let s = source_of(t.canvas.step >> half, (h.cols * 4 >> half).to_i64() - 1, (h.rows * 4 >> half).to_i64() - 1, g, m)
+        take(t.canvas.planes[g.plane], s, cell.filters, g, mut t.room.win, mut t.room.half, mut t.room.preds[0], 0, LINE)
+        return
+    }
+    let f = j.refs[h.refs[ref - 1]] ?? 0
+    let scale = j.scale_of(ref)
+    if !scale.fits() {
+        t.unfit = true
+        return
+    }
+    let s = source_of(frames[f].step >> half, frames[f].wide_of(g.plane).to_i64() - 1, frames[f].high_of(g.plane).to_i64() - 1, g, m)
+    let bent: Option<[i32; 6]> = if g.wide < 8 || g.high < 8 || h.whole { .None } else if t.b.bent is .Some(p) { .Some(p) } else if (t.b.cell.way == GLOBAL || t.b.cell.way == GLOBAL_GLOBAL) && h.global_kind[ref] > MOVES && scale.same() { .Some(h.global[ref]) } else { .None }
+    if bent is .Some(p) {
+        if bends_of(p) is .Some(by) {
+            if straight { take_bent(frames[f].planes[g.plane], s, p, by, g, mut t.canvas.planes[g.plane], to, line) } else { take_bent(frames[f].planes[g.plane], s, p, by, g, mut t.room.preds[i], to, line) }
+            return
+        }
+    }
+    if scale.same() {
+        if straight { take(frames[f].planes[g.plane], s, cell.filters, g, mut t.room.win, mut t.room.half, mut t.canvas.planes[g.plane], to, line) } else { take(frames[f].planes[g.plane], s, cell.filters, g, mut t.room.win, mut t.room.half, mut t.room.preds[i], to, line) }
+        return
+    }
+    let (s, by) = scaled(s, scale, g, m)
+    if straight { take_scaled(frames[f].planes[g.plane], s, by, cell.filters, g, mut t.room.half, mut t.canvas.planes[g.plane], to, line) } else { take_scaled(frames[f].planes[g.plane], s, by, cell.filters, g, mut t.room.half, mut t.room.preds[i], to, line) }
+}
+
+@overflow(wrap)
+fn source_of(step: u64, last_x: i64, last_y: i64, g: Goal, m: Move) -> Source {
+    let half = half_of(g.plane).to_i64()
+    let (x, y) = ((g.x.to_i64() << 4) + (m.x.to_i64() * 2 >> half), (g.y.to_i64() << 4) + (m.y.to_i64() * 2 >> half))
+    Source { step, x: x >> 4, y: y >> 4, fx: (x & 15).to_u64(), fy: (y & 15).to_u64(), last_x, last_y }
+}
+
+/// The same place in a picture of another size, in 1024ths, and how far the next sample is (7.11.3.3).
+@overflow(wrap)
+fn scaled(s: Source, scale: Scale, g: Goal, m: Move) -> (Source, (i64, i64)) {
+    let half = half_of(g.plane).to_i64()
+    let (x, y) = ((g.x.to_i64() << 4) + (m.x.to_i64() * 2 >> half) + 8, (g.y.to_i64() << 4) + (m.y.to_i64() * 2 >> half) + 8)
+    let s = s
+    s.x = away(x * scale.across - (8 << 14), 8) + 32
+    s.y = away(y * scale.down - (8 << 14), 8) + 32
+    (s, (away(scale.across, 4), away(scale.down, 4)))
+}
+
+/// `(a * x + b * y + more) >> by` of 16 samples.
+@inline
+@overflow(wrap)
+fn weighed(a: simd<i16, 16>, x: simd<i16, 16>, b: simd<i16, 16>, y: simd<i16, 16>, more: i32, by: i32) -> simd<i16, 16> {
+    let low = wide_i32(a, false) * wide_i32(x, false) + wide_i32(b, false) * wide_i32(y, false) + all(more)
+    let high = wide_i32(a, true) * wide_i32(x, true) + wide_i32(b, true) * wide_i32(y, true) + all(more)
+    narrow(low >> all(by), high >> all(by))
+}
+
+/// Mixes two predictions, or one with what is in the picture already.
+@overflow(wrap)
+fn Tile.mix(mut t: Tile, j: Job, g: Goal, cell: Cell, both: bool, to: u64, step: u64) {
+    let kind = t.b.mix.kind
+    let most = std.simd.i16x16.splat((1u32 << g.bits).to_i16() - 1)
+    if both && kind == EVENLY {
+        let one = std.simd.i16x16.splat(1)
+        for y in 0..g.high {
+            let x: u64 = 0
+            while x < g.wide {
+                let (a, b) = (std.simd.i16x16.load_slice(t.room.preds[0], y * LINE + x), std.simd.i16x16.load_slice(t.room.preds[1], y * LINE + x))
+                // The mean, which can't be too large for 16 bits, and then what was taken off.
+                let v = std.simd.i16x16.sat_add((a >> one) + (b >> one) + (a & b & one), std.simd.i16x16.splat(LESS.to_i16() + 8))
+                put(clip(v >> std.simd.i16x16.splat(4), most), mut t.canvas.planes[g.plane], to + y * step + x, g.wide - x)
+                x = x + 16
+            }
+        }
+        return
+    }
+    if both && kind == DISTANT {
+        let (w, v) = j.weights_of(cell.refs)
+        let (first, second) = (std.simd.i16x16.splat(w), std.simd.i16x16.splat(v))
+        for y in 0..g.high {
+            let x: u64 = 0
+            while x < g.wide {
+                let (a, b) = (std.simd.i16x16.load_slice(t.room.preds[0], y * LINE + x), std.simd.i16x16.load_slice(t.room.preds[1], y * LINE + x))
+                put(clip(weighed(a, first, b, second, LESS * 16 + 128, 8), most), mut t.canvas.planes[g.plane], to + y * step + x, g.wide - x)
+                x = x + 16
+            }
+        }
+        return
+    }
+    if kind == SMOOTHLY { t.room.smooth_mask(t.b.mix.inside ?? 0, g) } else if g.plane == 0 { if kind == DIFFERENT { t.room.difference_mask(t.b.mix.turned, g) } else { t.room.cut_mask(t.b.cell.size.to_u64(), t.b.mix.shape, t.b.mix.turned, g) } }
+    let finer = g.plane > 0 && kind != SMOOTHLY
+    let all_64 = std.simd.i16x16.splat(64)
+    for y in 0..g.high {
+        let x: u64 = 0
+        while x < g.wide {
+            let m = if finer { t.room.mask_of_4(y, x) } else { std.simd.i16x16.load_slice(t.room.mask, y * LINE + x) }
+            let a = std.simd.i16x16.load_slice(t.room.preds[0], y * LINE + x)
+            let at = to + y * step + x
+            let v = if both { clip(weighed(a, m, std.simd.i16x16.load_slice(t.room.preds[1], y * LINE + x), all_64 - m, LESS * 64 + 512, 10), most) } else { weighed(std.simd.i16x16.load_slice(t.canvas.planes[g.plane], at), m, a, all_64 - m, 32, 6) }
+            put(v, mut t.canvas.planes[g.plane], at, g.wide - x)
+            x = x + 16
+        }
+    }
+}
+
+/// How much each of two pictures counts, of 16, by how far away they are (7.11.3.15).
+fn Job.weights_of(j: Job, refs: [i8; 2]) -> (i16, i16) {
+    let far = [0i32; 2]
+    for i in 0..2u64 { far[i] = clamp(size_of(j.film.apart(j.head.orders[refs[i].to_u64()], j.head.order)), 0, 31) }
+    let order = one(far[1] <= far[0])
+    let i: u64 = 0
+    if far[0] == 0 || far[1] == 0 { i = 3 }
+    while i < 3 {
+        let (a, b) = (far[1] * QUANT_DIST_WEIGHT[i * 2 + order].to_i32(), far[0] * QUANT_DIST_WEIGHT[i * 2 + 1 - order].to_i32())
+        if (order == 1 && a > b) || (order == 0 && a < b) { break }
+        i += 1
+    }
+    (QUANT_DIST_LOOKUP[i * 2 + order].to_i16(), QUANT_DIST_LOOKUP[i * 2 + 1 - order].to_i16())
+}
+
+/// The mean of 2x2 of a mask, for the colours.
+@inline
+@overflow(wrap)
+fn Room.mask_of_4(r: Room, y: u64, x: u64) -> simd<i16, 16> {
+    let one = std.simd.i16x16.splat(1)
+    let at = 2 * y * LINE + 2 * x
+    let low = std.simd.i16x16.madd(std.simd.i16x16.load_slice(r.mask, at), one) + std.simd.i16x16.madd(std.simd.i16x16.load_slice(r.mask, at + LINE), one)
+    let high = std.simd.i16x16.madd(std.simd.i16x16.load_slice(r.mask, at + 16), one) + std.simd.i16x16.madd(std.simd.i16x16.load_slice(r.mask, at + LINE + 16), one)
+    narrow((low + all(2)) >> all(2), (high + all(2)) >> all(2))
+}
+
+/// Less and less of what is next to the block, away from it (7.11.3.13).
+fn Room.smooth_mask(mut r: Room, inside: u8, g: Goal) {
+    let by = 128 / most(g.wide, g.high)
+    for y in 0..g.high { for x in 0..g.wide { r.mask[y * LINE + x] = match inside {
+        1 => II_WEIGHTS_1D[y * by]
+        2 => II_WEIGHTS_1D[x * by]
+        3 => II_WEIGHTS_1D[least(x, y) * by]
+        _ => 32
+    } } }
+}
+
+/// By how much two predictions differ (7.11.3.12).
+@overflow(wrap)
+fn Room.difference_mask(mut r: Room, turned: bool, g: Goal) {
+    let shift = g.bits.to_i32() - 4
+    for y in 0..g.high {
+        let x: u64 = 0
+        while x < g.wide {
+            let at = y * LINE + x
+            let d = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(r.preds[0], at)) - std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(r.preds[1], at))
+            let far = (std.simd.i32x8.max(d, all(0) - d) + all(1i32 << (shift - 1))) >> all(shift)
+            let v = std.simd.i32x8.min(all(38) + (far >> all(4)), all(64))
+            if turned { v = all(64) - v }
+            let v = narrow(v, v)
+            put(v, mut r.mask, at, 8)
+            x = x + 8
+        }
+    }
+}
+
+/// On each side of a line through the block (7.11.3.11).
+fn Room.cut_mask(mut r: Room, size: u64, shape: u64, turned: bool, g: Goal) {
+    let kind: u64 = if g.high > g.wide { 0 } else if g.high < g.wide { 1 } else { 2 }
+    let k = (kind * 16 + shape) * 3
+    let (x, y) = (32 - (WEDGE_CODEBOOK[k + 1].to_u64() * g.wide >> 3), 32 - (WEDGE_CODEBOOK[k + 2].to_u64() * g.high >> 3))
+    let at = WEDGE_CODEBOOK[k].to_u64() * 4096 + y * 64 + x
+    // The side that has more of the first line and column is the first one.
+    let sum: u64 = 0
+    for i in 0..g.wide { sum += r.cuts[at + i].to_u64() }
+    for i in 1..g.high { sum += r.cuts[at + i * 64].to_u64() }
+    let n = g.wide + g.high - 1
+    let turned = turned != ((sum + n / 2) / n < 32)
+    for i in 0..g.high {
+        for k in 0..g.wide {
+            let v = r.cuts[at + i * 64 + k].to_i16()
+            r.mask[i * LINE + k] = if turned { 64 - v } else { v }
+        }
+    }
+}
+
+/// The 6 lines that blocks are cut along: across, down, and 4 in between.
+fn cuts() -> Vec<u8> {
+    let out = std.Vec.filled(6 * 4096, 0u8)
+    for x in 0..64u64 {
+        for i in 0..32u64 {
+            let from = x.to_i32() - 16 + i.to_i32()
+            out[3 * 4096 + 2 * i * 64 + x] = WEDGE_MASTER_OBLIQUE_EVEN[clamp(from, 0, 63).to_u64()]
+            out[3 * 4096 + (2 * i + 1) * 64 + x] = WEDGE_MASTER_OBLIQUE_ODD[clamp(from + 1, 0, 63).to_u64()]
+        }
+        for y in 0..64u64 { out[4096 + y * 64 + x] = WEDGE_MASTER_VERTICAL[x] }
+    }
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let v = out[3 * 4096 + y * 64 + x]
+            out[2 * 4096 + x * 64 + y] = v
+            out[4 * 4096 + y * 64 + 63 - x] = 64 - v
+            out[5 * 4096 + (63 - x) * 64 + y] = 64 - v
+            out[x * 64 + y] = out[4096 + y * 64 + x]
+        }
+    }
+    out
+}
+
+/// Mixes in what the moves of the blocks above and to the left would give (7.11.3.10).
+fn Tile.overlap(mut t: Tile, j: Job, frames: [Frame], g: Goal) {
+    let h = j.head
+    let half = half_of(g.plane)
+    if t.b.up[0] && (g.plane == 0 || colour_size(t.b.cell.size.to_u64()) >= S8X8) {
+        let (n, c) = (0u64, t.b.c)
+        while n < least(4, MI_WIDTH_LOG2[t.b.cell.size.to_u64()].to_u64()) && c < least(h.cols, t.b.c + t.b.wide) {
+            let k = t.canvas.block(t.b.r - 1, c | 1)
+            let by = most(least(wide_of(t.canvas.blocks[k].size.to_u64()), 16), 2)
+            if t.canvas.blocks[k].refs[0] > 0 {
+                n += 1
+                t.overlap_with(j, frames, Goal { plane: g.plane, x: c * 4 >> half, y: g.y, wide: least(g.wide, by * 4 >> half), high: least(g.high / 2, 32 >> half), alone: true, bits: g.bits }, k, false)
+            }
+            c += by
+        }
+    }
+    if !t.b.left[0] { return }
+    let (n, r) = (0u64, t.b.r)
+    while n < least(4, MI_HEIGHT_LOG2[t.b.cell.size.to_u64()].to_u64()) && r < least(h.rows, t.b.r + t.b.high) {
+        let k = t.canvas.block(r | 1, t.b.c - 1)
+        let by = most(least(high_of(t.canvas.blocks[k].size.to_u64()), 16), 2)
+        if t.canvas.blocks[k].refs[0] > 0 {
+            n += 1
+            t.overlap_with(j, frames, Goal { plane: g.plane, x: g.x, y: r * 4 >> half, wide: least(g.wide / 2, 32 >> half), high: least(g.high, by * 4 >> half), alone: true, bits: g.bits }, k, true)
+        }
+        r += by
+    }
+}
+
+@overflow(wrap)
+fn Tile.overlap_with(mut t: Tile, j: Job, frames: [Frame], g: Goal, k: u64, left: bool) {
+    let half = half_of(g.plane)
+    let cell = t.canvas.blocks[k]
+    let ref = cell.refs[0].to_u64()
+    let f = j.refs[j.head.refs[ref - 1]] ?? 0
+    let scale = j.scale_of(ref)
+    if !scale.fits() {
+        t.unfit = true
+        return
+    }
+    let s = source_of(frames[f].step >> half, frames[f].wide_of(g.plane).to_i64() - 1, frames[f].high_of(g.plane).to_i64() - 1, g, cell.moves[0])
+    if scale.same() { take(frames[f].planes[g.plane], s, cell.filters, g, mut t.room.win, mut t.room.half, mut t.room.preds[0], 0, LINE) } else {
+        let (s, by) = scaled(s, scale, g, cell.moves[0])
+        take_scaled(frames[f].planes[g.plane], s, by, cell.filters, g, mut t.room.half, mut t.room.preds[0], 0, LINE)
+    }
+    let (to, step) = (t.canvas.at(g.plane, g.x, g.y), t.canvas.step >> half)
+    let weights: [i16; 48] = [64; 48]
+    let n = if left { g.wide } else { g.high }
+    for i in 0..n { weights[i] = OVERLAP_WEIGHTS[n - 2 + i] }
+    let all_64 = std.simd.i16x16.splat(64)
+    for y in 0..g.high {
+        let x: u64 = 0
+        while x < g.wide {
+            let m = if left { std.simd.i16x16.load_slice(weights, x) } else { std.simd.i16x16.splat(weights[y]) }
+            let at = to + y * step + x
+            put(weighed(std.simd.i16x16.load_slice(t.canvas.planes[g.plane], at), m, std.simd.i16x16.load_slice(t.room.preds[0], y * LINE + x), all_64 - m, 32, 6), mut t.canvas.planes[g.plane], at, g.wide - x)
+            x = x + 16
+        }
+    }
+}

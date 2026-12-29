@@ -20,7 +20,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 1 | `container`: bits, MP4, Matroska | 14,496 | yes | done |
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
-| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | `h264`, `hevc` and `vp9` done, without their draft modes, which nothing in Flicks uses |
+| 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | |
 | 6 | `client`: the protocol | 2,625 | no | |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
@@ -147,3 +147,25 @@ Not there: other colours than 4:2:0. Rust decodes them, but the player refuses t
 The noise ends many pictures early, so rare mixes deep in a picture are tried less often than the number of films suggests.
 
 `compare/frames.py` makes and damages the films.
+
+AV1, against the same decoder in Rust (29/12/2026):
+
+- 44 of 46 films, from the AOM test files and SVT-AV1, give the same pictures with 1, 2, 4 and 10 threads. The other two have no colours and are refused.
+- 10,000 made-up films with random settings and noise, 6,000 damaged copies of real ones and 120,000 small damaged films give the same with one thread, but for what is refused below. None ends the program. Rust crashes on 14 of the small ones.
+- Several threads give the same pictures as one (77,000 films without errors, with 4 and 5 threads). With errors, they come at another time, as in Rust.
+- 60 pictures of 1920x1080 decode in 0.81 s with one thread (Rust 1.42) and 0.48 s with 8 (Rust 0.74). With 10 bits: 1.45 s (Rust 1.97) and 0.62 s (Rust 0.84). At a very high bitrate: 2.5 s (Rust 3.2) and 1.5 s (Rust 1.7). Best of 5, while other programs ran.
+- 48 made-up films, 8 small ones and what Rust makes of them are in the tests. Of 750 random ways to break the decoder, 28 don't compile and 79 change nothing in any film tried. Of the other 643, the tests noticed 617. Films were then added for 24 of the 26 they missed. In the last 200, tried after the rest, it was 172 of 177.
+- A film of 200 KB with 20,000 pictures of 8x8 takes 54 MB (Rust 18). The review found that it took 1.3 GB, and a film of 219 bytes that never ended: both are in the tests.
+
+Not there: other colours than 4:2:0, and more than 10 bits. Rust decodes some of them, but the player refuses them. Here they fail with `only 4:2:0 video with 8 or 10 bits`, and so does what comes after, up to a head that can be decoded.
+
+Different from Rust, only for films that can't be:
+
+- A block from a picture that is more than twice as large, or less than a sixteenth, fails with `reference frame size`. Rust decodes something, or crashes.
+- A picture made from one with another number of bits fails with `reference frame format differs from the current frame`.
+
+As in Rust: data that shows the same large picture again and again gives a copy each time, so one part with thousands of them takes much memory.
+
+The noise reaches all kinds of blocks, but mixes that only a real encoder makes are tried by the 44 films alone.
+
+`compare/obus.py` makes and damages the films.

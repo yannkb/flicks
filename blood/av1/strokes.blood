@@ -1,0 +1,172 @@
+/// Smooths along the strokes of a picture, whose direction it finds for each 8x8 samples (7.15).
+///
+/// Ported from `crates/av1/src/cdef.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// In place of samples outside of the picture: so far from all others that they never count.
+const OUTSIDE: i16 = 16384
+
+/// How strongly samples that are 1 and 2 away count: along the stroke, and across. A strength of 0 is none.
+@derive(Copy)
+struct Force { along: i32, across: i32, damping: i32, way: u64 }
+
+/// Smooths band `i` of a plane into `out`. `from` are the samples before.
+fn Canvas.stroke_band(c: Canvas, j: Job, from: Vec<Vec<i16>>, plane: u64, i: u64, mut out: [i16]) {
+    let h = j.head
+    let half = half_of(plane)
+    let (step, first, more) = (c.step >> half, i * BAND / 4, (j.film.bits - 8).to_i32())
+    let r = first
+    while r < least(h.rows, first + BAND / 4) {
+        let col: u64 = 0
+        while col < h.cols {
+            let k = c.strengths[(r >> 4) * j.squares + (col >> 4)]
+            if k >= 0 && !c.is_silent(r, col) {
+                let pair = h.strengths[half][k.to_u64()]
+                if pair[0] != 0 || pair[1] != 0 {
+                    // The direction is that of the brightness.
+                    let (way, strong) = if pair[0] == 0 && plane > 0 { (0u64, 0i32) } else { find_stroke(from[0], (r * c.step + col) * 4, c.step, more) }
+                    let along = pair[0] << more
+                    if plane == 0 { along = if strong == 0 { 0 } else { (along * (4 + if strong >> 6 != 0 { std.num.min<i32>(31 - (strong >> 6).to_u32().leading_zeros().to_i32(), 12) } else { 0 }) + 8) >> 4 } }
+                    let f = Force { along, across: pair[1] << more, damping: h.damping + more - half.to_i32(), way: if pair[0] == 0 { 0 } else { way } }
+                    let (x, y) = (col * 4 >> half, r * 4 >> half)
+                    if along != 0 || pair[1] != 0 { c.stroke(from[plane], x, y, plane, more, f, mut out, (y - (first * 4 >> half)) * step + x) }
+                }
+            }
+            col += 2
+        }
+        r += 2
+    }
+}
+
+/// All 4 cells of a square are without numbers.
+@inline
+fn Canvas.is_silent(c: Canvas, r: u64, col: u64) -> bool { c.blocks[c.block(r, col)].skipped && c.blocks[c.block(r, col + 1)].skipped && c.blocks[c.block(r + 1, col)].skipped && c.blocks[c.block(r + 1, col + 1)].skipped }
+
+/// The sums of samples along lines that go down one for each two across, squared and weighed. `up` turns them around.
+@inline
+@overflow(wrap)
+fn flat_lines(m: [i16], up: bool) -> i32 {
+    let s = std.simd.i16x16.splat(0)
+    for i in 0..4u64 {
+        let at = 8 - (if up { 3 - i } else { i })
+        s = s + std.simd.i16x16.load_slice(m, i * 48 + at) + std.simd.i16x16.load_slice(m, i * 48 + 24 + at)
+    }
+    let v = std.simd.i16x16.to_array(s)
+    let all: i32 = 0
+    for i in 3..8u64 { all = all + v[i].to_i32() * v[i].to_i32() }
+    all = all * 105
+    for i in 0..3u64 { all = all + (v[i].to_i32() * v[i].to_i32() + v[10 - i].to_i32() * v[10 - i].to_i32()) * DIV_TABLE[2 * i + 2].to_i32() }
+    all
+}
+
+/// The same for lines that go down one for each one across.
+@inline
+@overflow(wrap)
+fn steep_lines(m: [i16], up: bool) -> i32 {
+    let s = std.simd.i16x16.splat(0)
+    for i in 0..8u64 { s = s + std.simd.i16x16.load_slice(m, i * 24 + 8 - (if up { 7 - i } else { i })) }
+    let v = std.simd.i16x16.to_array(s)
+    let all = v[7].to_i32() * v[7].to_i32() * 105
+    for i in 0..7u64 { all = all + (v[i].to_i32() * v[i].to_i32() + v[14 - i].to_i32() * v[14 - i].to_i32()) * DIV_TABLE[i + 1].to_i32() }
+    all
+}
+
+@inline
+@overflow(wrap)
+fn straight_lines(m: [i16]) -> i32 {
+    let s = std.simd.i16x8.splat(0)
+    for i in 0..8u64 { s = s + std.simd.i16x8.load_slice(m, i * 24 + 8) }
+    std.simd.i32x4.reduce_add(std.simd.i16x8.madd(s, s)) * 105
+}
+
+/// The direction of 8x8 samples, of 8, and how clear it is (7.15.2).
+@overflow(wrap)
+fn find_stroke(d: [i16], at: u64, step: u64, more: i32) -> (u64, i32) {
+    // Lines with zeros on both sides, and the same with columns for lines.
+    let (m, t): ([i16; 192], [i16; 192]) = ([0; 192], [0; 192])
+    for i in 0..8u64 {
+        let v = (std.simd.i16x8.load_slice(d, at + i * step) >> eight(more.to_i16())) - eight(128)
+        std.simd.i16x8.store_slice(v, mut m, i * 24 + 8)
+    }
+    for i in 0..8u64 { std.simd.i16x8.store_slice(std.simd.i16x8.from_array([m[8 + i], m[32 + i], m[56 + i], m[80 + i], m[104 + i], m[128 + i], m[152 + i], m[176 + i]]), mut t, i * 24 + 8) }
+    let cost = [steep_lines(m, false), flat_lines(t, false), straight_lines(t), flat_lines(t, true), steep_lines(m, true), flat_lines(m, true), straight_lines(m), flat_lines(m, false)]
+    let (best, way) = (0i32, 0u64)
+    for i in 0..8u64 {
+        if cost[i] > best {
+            best = cost[i]
+            way = i
+        }
+    }
+    (way, (best - cost[(way + 4) & 7]) >> 10)
+}
+
+/// How much samples pull that are `p` where the middle ones are `x`: less if they are too far from it (7.15.3).
+@inline
+@overflow(wrap)
+fn pull(p: simd<i16, 8>, x: simd<i16, 8>, force: simd<i16, 8>, shift: simd<i16, 8>) -> simd<i16, 8> {
+    let d = p - x
+    let far = std.simd.i16x8.max(d, eight(0) - d)
+    let by = std.simd.i16x8.min(std.simd.i16x8.max(force - (far >> shift), eight(0)), far)
+    let sign = d >> eight(15)
+    (by ^ sign) - sign
+}
+
+/// How far a force of `v` reaches.
+fn shift_of(v: i32, damping: i32) -> i16 { if v == 0 { 0 } else { std.num.max<i32>(damping - 31 + v.to_u32().leading_zeros().to_i32(), 0).to_i16() } }
+
+/// Smooths 8x8 samples, or 4x4 of a colour, at (`x`, `y`) of the plane `d`, and writes them to `out` from `to` on.
+@overflow(wrap)
+fn Canvas.stroke(c: Canvas, d: [i16], x: u64, y: u64, plane: u64, more: i32, f: Force, mut out: [i16], to: u64) {
+    let half = half_of(plane)
+    let (n, step, wide, high) = (8u64 >> half, c.step >> half, c.wide * 4 >> half, c.high * 4 >> half)
+    if x >= 2 && y >= 2 && x + n + 2 <= wide && y + n + 2 <= high {
+        stroke_lines(d, y * step + x, step, n, more, f, false, mut out, to, step)
+        return
+    }
+    let m: [i16; 256] = [OUTSIDE; 256]
+    for i in 0..n + 4 {
+        if y + i < 2 || y + i >= high + 2 { continue }
+        for k in 0..n + 4 { if x + k >= 2 && x + k < wide + 2 { m[i * 16 + k] = d[(y + i - 2) * step + x + k - 2] } }
+    }
+    stroke_lines(m, 34, 16, n, more, f, true, mut out, to, step)
+}
+
+@inline
+@overflow(wrap)
+fn stroke_lines(d: [i16], at: u64, step: u64, n: u64, more: i32, f: Force, open: bool, mut out: [i16], to: u64, line: u64) {
+    let odd = (f.along >> more & 1).to_u64()
+    let (along, across) = (eight(f.along.to_i16()), eight(f.across.to_i16()))
+    let (along_shift, across_shift) = (eight(shift_of(f.along, f.damping)), eight(shift_of(f.across, f.damping)))
+    // Two samples along the stroke, and two on each side of it.
+    let places: [u64; 6] = [0; 6]
+    for k in 0..2u64 {
+        for i in 0..3u64 {
+            let way = (f.way + [0u64, 6, 2][i]) & 7
+            places[k * 3 + i] = (CDEF_DIRECTIONS[way * 4 + k * 2].to_i64() * step.to_i64() + CDEF_DIRECTIONS[way * 4 + k * 2 + 1].to_i64()).to_u64()
+        }
+    }
+    for y in 0..n {
+        let i = at + y * step
+        let x = std.simd.i16x8.load_slice(d, i)
+        let (sum, low, high) = (eight(0), x, x)
+        for k in 0..2u64 {
+            for w in 0..3u64 {
+                let (force, shift) = if w == 0 { (along, along_shift) } else { (across, across_shift) }
+                let weight = eight((if w == 0 { CDEF_PRI_TAPS[odd * 2 + k] } else { CDEF_SEC_TAPS[odd * 2 + k] }).to_i16())
+                let (p, q) = (std.simd.i16x8.load_slice(d, i + places[k * 3 + w]), std.simd.i16x8.load_slice(d, i - places[k * 3 + w]))
+                sum = sum + weight * (pull(p, x, force, shift) + pull(q, x, force, shift))
+                low = std.simd.i16x8.min(low, std.simd.i16x8.min(p, q))
+                if open {
+                    let none = eight(OUTSIDE)
+                    high = larger(high, std.simd.i16x8.select(p == none, x, p))
+                    high = larger(high, std.simd.i16x8.select(q == none, x, q))
+                } else { high = larger(high, larger(p, q)) }
+            }
+        }
+        let v = within(x + ((eight(8) + sum + (sum >> eight(15))) >> eight(4)), low, high)
+        if n == 8 { std.simd.i16x8.store_slice(v, mut out, to + y * line) } else {
+            let a = std.simd.i16x8.to_array(v)
+            for k in 0..4u64 { out[to + y * line + k] = a[k] }
+        }
+    }
+}

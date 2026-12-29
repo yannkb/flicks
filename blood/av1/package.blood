@@ -1,0 +1,8 @@
+/// Decodes AV1 video (AOMedia, version 1.0.0 of the specification with errata 1): 8 and 10 bits, 4:2:0. Ported from
+/// `crates/av1` (FilmCraft, MIT OR Apache-2.0).
+Package {
+    name: "av1"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: []
+}

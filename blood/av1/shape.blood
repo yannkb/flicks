@@ -1,0 +1,340 @@
+/// From frequencies to samples (7.13). Damaged numbers wrap.
+///
+/// Ported from `crates/av1/src/{transform,tile/coeffs}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// 8 numbers at once.
+@derive(Copy)
+struct Eight { v: simd<i32, 8> }
+
+@inline
+fn all(v: i32) -> simd<i32, 8> { std.simd.i32x8.splat(v) }
+
+/// 4096 times the cosine of `i * pi / 128`.
+const COSINE: [i32; 256] = [
+    4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857, 3822, 3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461, 3406, 3349, 3290, 3229, 3166, 3102, 3035, 2967
+    2896, 2824, 2751, 2675, 2598, 2520, 2440, 2359, 2276, 2191, 2106, 2019, 1931, 1842, 1751, 1660, 1567, 1474, 1380, 1285, 1189, 1092, 995, 897, 799, 700, 601, 501, 401, 301, 201, 101
+    0, -101, -201, -301, -401, -501, -601, -700, -799, -897, -995, -1092, -1189, -1285, -1380, -1474, -1567, -1660, -1751, -1842, -1931, -2019, -2106, -2191, -2276, -2359, -2440, -2520, -2598, -2675, -2751, -2824
+    -2896, -2967, -3035, -3102, -3166, -3229, -3290, -3349, -3406, -3461, -3513, -3564, -3612, -3659, -3703, -3745, -3784, -3822, -3857, -3889, -3920, -3948, -3973, -3996, -4017, -4036, -4052, -4065, -4076, -4085, -4091, -4095
+    -4096, -4095, -4091, -4085, -4076, -4065, -4052, -4036, -4017, -3996, -3973, -3948, -3920, -3889, -3857, -3822, -3784, -3745, -3703, -3659, -3612, -3564, -3513, -3461, -3406, -3349, -3290, -3229, -3166, -3102, -3035, -2967
+    -2896, -2824, -2751, -2675, -2598, -2520, -2440, -2359, -2276, -2191, -2106, -2019, -1931, -1842, -1751, -1660, -1567, -1474, -1380, -1285, -1189, -1092, -995, -897, -799, -700, -601, -501, -401, -301, -201, -101
+    0, 101, 201, 301, 401, 501, 601, 700, 799, 897, 995, 1092, 1189, 1285, 1380, 1474, 1567, 1660, 1751, 1842, 1931, 2019, 2106, 2191, 2276, 2359, 2440, 2520, 2598, 2675, 2751, 2824
+    2896, 2967, 3035, 3102, 3166, 3229, 3290, 3349, 3406, 3461, 3513, 3564, 3612, 3659, 3703, 3745, 3784, 3822, 3857, 3889, 3920, 3948, 3973, 3996, 4017, 4036, 4052, 4065, 4076, 4085, 4091, 4095
+]
+
+/// Numbers from 0 to 63 with their bits in the other order.
+const MIRROR: [u8; 64] = [
+    0, 32, 16, 48, 8, 40, 24, 56, 4, 36, 20, 52, 12, 44, 28, 60, 2, 34, 18, 50, 10, 42, 26, 58, 6, 38, 22, 54, 14, 46, 30, 62
+    1, 33, 17, 49, 9, 41, 25, 57, 5, 37, 21, 53, 13, 45, 29, 61, 3, 35, 19, 51, 11, 43, 27, 59, 7, 39, 23, 55, 15, 47, 31, 63
+]
+
+/// Turns `a` and `b` by an angle.
+@inline
+@overflow(wrap)
+fn turn(mut t: [Eight], a: u64, b: u64, angle: u64) {
+    let (x, y, half, twelve) = (t[a].v, t[b].v, all(2048), all(12))
+    let (cos, sin) = (all(COSINE[angle]), all(COSINE[(angle + 192) & 255]))
+    t[a] = Eight { v: (x * cos - y * sin + half) >> twelve }
+    t[b] = Eight { v: (x * sin + y * cos + half) >> twelve }
+}
+
+/// The same, and swaps them.
+@inline
+@overflow(wrap)
+fn turn_over(mut t: [Eight], a: u64, b: u64, angle: u64) {
+    let (x, y, half, twelve) = (t[a].v, t[b].v, all(2048), all(12))
+    let (cos, sin) = (all(COSINE[angle]), all(COSINE[(angle + 192) & 255]))
+    t[a] = Eight { v: (x * sin + y * cos + half) >> twelve }
+    t[b] = Eight { v: (x * cos - y * sin + half) >> twelve }
+}
+
+/// `a` gets their sum and `b` how much larger `a` is, up to `most` each way.
+@inline
+@overflow(wrap)
+fn cross(mut t: [Eight], a: u64, b: u64, most: i32) {
+    let (x, y, low, high) = (t[a].v, t[b].v, all(-1 - most), all(most))
+    t[a] = Eight { v: std.simd.i32x8.min(std.simd.i32x8.max(x + y, low), high) }
+    t[b] = Eight { v: std.simd.i32x8.min(std.simd.i32x8.max(x - y, low), high) }
+}
+
+/// Pairs from both ends of `n` numbers from `from` on, or the other way around.
+@inline
+fn fold(mut t: [Eight], from: u64, n: u64, other: bool, most: i32) { for i in 0..n / 2 { if other { cross(mut t, from + n - 1 - i, from + i, most) } else { cross(mut t, from + i, from + n - 1 - i, most) } } }
+
+/// Waves (7.13.2.3): the first `n` numbers, which lie as in `MIRROR`. Each half is made of the numbers for waves of half the
+/// length, and of the others.
+@inline
+fn waves(mut t: [Eight], n: u64, most: i32) {
+    turn_over(mut t, 0, 1, 32)
+    turn(mut t, 2, 3, 48)
+    fold(mut t, 0, 4, false, most)
+    if n < 8 { return }
+    turn(mut t, 4, 7, 56)
+    turn(mut t, 5, 6, 24)
+    fold(mut t, 4, 2, false, most)
+    fold(mut t, 6, 2, true, most)
+    turn_over(mut t, 6, 5, 32)
+    fold(mut t, 0, 8, false, most)
+    if n < 16 { return }
+    for i in 0..4u64 { turn(mut t, 8 + i, 15 - i, [60u64, 28, 44, 12][i]) }
+    for i in 0..4u64 { fold(mut t, 8 + 2 * i, 2, i & 1 == 1, most) }
+    turn_over(mut t, 14, 9, 48)
+    turn_over(mut t, 13, 10, 112)
+    fold(mut t, 8, 4, false, most)
+    fold(mut t, 12, 4, true, most)
+    turn_over(mut t, 13, 10, 32)
+    turn_over(mut t, 12, 11, 32)
+    fold(mut t, 0, 16, false, most)
+    if n < 32 { return }
+    for i in 0..8u64 { turn(mut t, 16 + i, 31 - i, [62u64, 30, 46, 14, 54, 22, 38, 6][i]) }
+    for i in 0..8u64 { fold(mut t, 16 + 2 * i, 2, i & 1 == 1, most) }
+    turn_over(mut t, 30, 17, 56)
+    turn_over(mut t, 29, 18, 120)
+    turn_over(mut t, 26, 21, 24)
+    turn_over(mut t, 25, 22, 88)
+    for i in 0..4u64 { fold(mut t, 16 + 4 * i, 4, i & 1 == 1, most) }
+    for i in 0..4u64 { turn_over(mut t, 29 - i, 18 + i, if i < 2 { 48 } else { 112 }) }
+    fold(mut t, 16, 8, false, most)
+    fold(mut t, 24, 8, true, most)
+    for i in 0..4u64 { turn_over(mut t, 27 - i, 20 + i, 32) }
+    fold(mut t, 0, 32, false, most)
+    if n < 64 { return }
+    for i in 0..16u64 { turn(mut t, 32 + i, 63 - i, [63u64, 31, 47, 15, 55, 23, 39, 7, 59, 27, 43, 11, 51, 19, 35, 3][i]) }
+    for i in 0..16u64 { fold(mut t, 32 + 2 * i, 2, i & 1 == 1, most) }
+    for i in 0..4u64 {
+        let angle = [60u64, 28, 44, 12][i]
+        turn_over(mut t, 62 - i * 4, 33 + i * 4, angle)
+        turn_over(mut t, 61 - i * 4, 34 + i * 4, angle + 64)
+    }
+    for i in 0..8u64 { fold(mut t, 32 + 4 * i, 4, i & 1 == 1, most) }
+    for i in 0..8u64 { turn_over(mut t, 61 - i / 4 * 8 - (i & 3), 34 + i / 4 * 8 + (i & 3), 56 - i / 4 * 32 + (i & 3) / 2 * 64) }
+    for i in 0..4u64 { fold(mut t, 32 + 8 * i, 8, i & 1 == 1, most) }
+    for i in 0..8u64 { turn_over(mut t, 59 - i, 36 + i, if i < 4 { 48 } else { 112 }) }
+    fold(mut t, 32, 16, false, most)
+    fold(mut t, 48, 16, true, most)
+    for i in 0..8u64 { turn_over(mut t, 55 - i, 40 + i, 32) }
+    fold(mut t, 0, 64, false, most)
+}
+
+const NOTHING: Eight = Eight { v: std.simd.i32x8.splat(0) }
+
+fn waves_4(mut x: [Eight], most: i32) {
+    let t = [x[0], x[2], x[1], x[3]]
+    waves(mut t, 4, most)
+    for i in 0..4u64 { x[i] = t[i] }
+}
+
+fn waves_8(mut x: [Eight], most: i32) {
+    let t = [x[0], x[4], x[2], x[6], x[1], x[5], x[3], x[7]]
+    waves(mut t, 8, most)
+    for i in 0..8u64 { x[i] = t[i] }
+}
+
+fn waves_16(mut x: [Eight], most: i32) {
+    let t = [NOTHING; 16]
+    for i in 0..16u64 { t[i] = x[(MIRROR[i] >> 2).to_u64()] }
+    waves(mut t, 16, most)
+    for i in 0..16u64 { x[i] = t[i] }
+}
+
+fn waves_32(mut x: [Eight], most: i32) {
+    let t = [NOTHING; 32]
+    for i in 0..32u64 { t[i] = x[(MIRROR[i] >> 1).to_u64()] }
+    waves(mut t, 32, most)
+    for i in 0..32u64 { x[i] = t[i] }
+}
+
+fn waves_64(mut x: [Eight], most: i32) {
+    let t = [NOTHING; 64]
+    for i in 0..64u64 { t[i] = x[MIRROR[i].to_u64()] }
+    waves(mut t, 64, most)
+    for i in 0..64u64 { x[i] = t[i] }
+}
+
+/// Waves that start at 0 on one side (7.13.2.6 to 7.13.2.8).
+@overflow(wrap)
+fn rising_4(mut x: [Eight]) {
+    let (a, b, c, d) = (x[0].v, x[1].v * all(3344), x[2].v, x[3].v)
+    let (half, twelve) = (all(2048), all(12))
+    let p = a * all(1321) + c * all(3803) + d * all(2482)
+    let q = a * all(2482) - c * all(1321) - d * all(3803)
+    x[0] = Eight { v: (p + b + half) >> twelve }
+    x[1] = Eight { v: (q + b + half) >> twelve }
+    x[2] = Eight { v: ((a - c + d) * all(3344) + half) >> twelve }
+    x[3] = Eight { v: (p + q - b + half) >> twelve }
+}
+
+/// Pairs that are `by` apart, in each group of `2 * by` of the first `n`.
+@inline
+fn fold_apart(mut t: [Eight], n: u64, by: u64, most: i32) { for i in 0..n / 2 { cross(mut t, i / by * 2 * by + i % by, i / by * 2 * by + i % by + by, most) } }
+
+@inline
+@overflow(wrap)
+fn minus(x: Eight) -> Eight { Eight { v: all(0) - x.v } }
+
+fn rising_8(mut x: [Eight], most: i32) {
+    let t = [x[7], x[0], x[5], x[2], x[3], x[4], x[1], x[6]]
+    for i in 0..4u64 { turn_over(mut t, 2 * i, 2 * i + 1, 60 - 16 * i) }
+    fold_apart(mut t, 8, 4, most)
+    turn_over(mut t, 4, 5, 48)
+    turn_over(mut t, 7, 6, 16)
+    fold_apart(mut t, 8, 2, most)
+    turn_over(mut t, 2, 3, 32)
+    turn_over(mut t, 6, 7, 32)
+    for i in 0..4u64 {
+        x[2 * i] = t[[0u64, 6, 3, 5][i]]
+        x[2 * i + 1] = minus(t[[4u64, 2, 7, 1][i]])
+    }
+}
+
+fn rising_16(mut x: [Eight], most: i32) {
+    let t = [x[15], x[0], x[13], x[2], x[11], x[4], x[9], x[6], x[7], x[8], x[5], x[10], x[3], x[12], x[1], x[14]]
+    for i in 0..8u64 { turn_over(mut t, 2 * i, 2 * i + 1, 62 - 8 * i) }
+    fold_apart(mut t, 16, 8, most)
+    turn_over(mut t, 8, 9, 56)
+    turn_over(mut t, 13, 12, 8)
+    turn_over(mut t, 10, 11, 24)
+    turn_over(mut t, 15, 14, 40)
+    fold_apart(mut t, 16, 4, most)
+    for i in 0..2u64 {
+        turn_over(mut t, 4 + 8 * i, 5 + 8 * i, 48)
+        turn_over(mut t, 7 + 8 * i, 6 + 8 * i, 16)
+    }
+    fold_apart(mut t, 16, 2, most)
+    for i in 0..4u64 { turn_over(mut t, 2 + 4 * i, 3 + 4 * i, 32) }
+    for i in 0..8u64 {
+        x[2 * i] = t[[0u64, 12, 6, 10, 3, 15, 5, 9][i]]
+        x[2 * i + 1] = minus(t[[8u64, 4, 14, 2, 11, 7, 13, 1][i]])
+    }
+}
+
+/// `v * by`, of 4096.
+@inline
+@overflow(wrap)
+fn part_of(v: Eight, by: i32) -> Eight { Eight { v: (v.v * all(by) + all(2048)) >> all(12) } }
+
+/// Changes `1 << log` numbers of each of 8 lines or columns, by the kind of `ACROSS` and `DOWN`.
+@overflow(wrap)
+fn change(mut x: [Eight], log: u64, kind: u8, most: i32) {
+    if kind == 0 {
+        match log {
+            2 => waves_4(mut x, most)
+            3 => waves_8(mut x, most)
+            4 => waves_16(mut x, most)
+            5 => waves_32(mut x, most)
+            _ => waves_64(mut x, most)
+        }
+    } else if kind < 3 {
+        match log {
+            2 => rising_4(mut x)
+            3 => rising_8(mut x, most)
+            _ => rising_16(mut x, most)
+        }
+    } else {
+        for i in 0..1u64 << log {
+            x[i] = match log {
+                2 => part_of(x[i], 5793)
+                3 => Eight { v: x[i].v + x[i].v }
+                4 => part_of(x[i], 11586)
+                _ => Eight { v: x[i].v * all(4) }
+            }
+        }
+    }
+}
+
+/// The numbers of a block: column by column. How many came, and how many lines have some.
+@derive(Copy)
+struct Numbers { shape: u64, kind: u64, count: u64, lines: u64 }
+
+/// Changes the numbers of a block, which has some, and adds them to the samples.
+@overflow(wrap)
+fn add_block(v: [i32], b: Numbers, mut x: [Eight], mut half: [i16], mut out: [i16], to: u64, step: u64, bits: u32) {
+    let (wide_log, high_log) = (TX_WIDTH_LOG2[b.shape].to_u64(), TX_HEIGHT_LOG2[b.shape].to_u64())
+    let (wide, high) = (1u64 << wide_log, 1u64 << high_log)
+    let (across, down) = (ACROSS[b.kind], DOWN[b.kind])
+    let shift = TRANSFORM_ROW_SHIFT[b.shape].to_i32()
+    let slim = wide_log + 1 == high_log || high_log + 1 == wide_log
+    if b.count == 1 && b.kind == 0 {
+        // The lowest frequency alone is the same everywhere.
+        let one = v[0]
+        if slim { one = (one * 2896 + 2048) >> 12 }
+        one = (one * 2896 + 2048) >> 12
+        if shift > 0 { one = (one + (1i32 << (shift - 1))) >> shift }
+        one = std.num.clamp<i32>(one, -32768, 32767)
+        add_same((((one * 2896 + 2048) >> 12) + 8 >> 4).to_i16(), wide, high, mut out, to, step, bits)
+        return
+    }
+    let (n, line) = (std.num.min<u64>(wide, 32), std.num.min<u64>(high, 32))
+    // The lines, 8 at once.
+    let (round, by) = (all(if shift > 0 { 1i32 << (shift - 1) } else { 0 }), all(shift))
+    let y: u64 = 0
+    while y < b.lines {
+        for k in 0..n { x[k] = Eight { v: std.simd.i32x8.load_slice(v, k * line + y) } }
+        for k in n..wide { x[k] = NOTHING }
+        if slim { for k in 0..n { x[k] = part_of(x[k], 2896) } }
+        change(mut x, wide_log, across, (1i32 << (bits.to_i32() + 7)) - 1)
+        for k in 0..wide {
+            let m = std.simd.i32x8.to_array(std.simd.i32x8.min(std.simd.i32x8.max((x[k].v + round) >> by, all(-32768)), all(32767)))
+            let c = if across == 2 { wide - 1 - k } else { k }
+            for i in 0..std.num.min<u64>(8, high - y) { half[(y + i) * wide + c] = m[i].to_i16() }
+        }
+        y = y + 8
+    }
+    // The columns, 8 at once.
+    let most = std.simd.i16x16.splat((1u32 << bits).to_i16() - 1)
+    let from: u64 = 0
+    while from < wide {
+        for k in 0..b.lines { x[k] = Eight { v: std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(half, k * wide + from)) } }
+        for k in b.lines..high { x[k] = NOTHING }
+        change(mut x, high_log, down, 32767)
+        for k in 0..high {
+            let at = to + (if down == 2 { high - 1 - k } else { k }) * step + from
+            let more = (x[k].v + all(8)) >> all(4)
+            put(clip(std.simd.i16x16.load_slice(out, at) + narrow(more, more), most), mut out, at, std.num.min<u64>(wide, 8))
+        }
+        from = from + 8
+    }
+}
+
+/// Adds the same to all samples of a block.
+@overflow(wrap)
+fn add_same(more: i16, wide: u64, high: u64, mut out: [i16], to: u64, step: u64, bits: u32) {
+    let (more, most) = (std.simd.i16x16.splat(more), std.simd.i16x16.splat((1u32 << bits).to_i16() - 1))
+    for y in 0..high {
+        let x: u64 = 0
+        while x < wide {
+            let at = to + y * step + x
+            put(clip(std.simd.i16x16.load_slice(out, at) + more, most), mut out, at, wide - x)
+            x = x + 16
+        }
+    }
+}
+
+/// 4 numbers of a block that loses nothing (7.13.2.10).
+@overflow(wrap)
+fn exact_4(x: [i32; 4], shift: i32) -> [i32; 4] {
+    let (a, c, d, b) = (x[0] >> shift, x[1] >> shift, x[2] >> shift, x[3] >> shift)
+    a = a + c
+    d = d - b
+    let e = (a - d) >> 1
+    b = e - b
+    c = e - c
+    [a - b, b, c, d + c]
+}
+
+/// The same as `add_block` for a block of 4x4 that loses nothing.
+@overflow(wrap)
+fn add_exact(v: [i32], mut out: [i16], to: u64, step: u64, bits: u32) {
+    let half: [[i32; 4]; 4] = [[0; 4]; 4]
+    for y in 0..4u64 {
+        half[y] = exact_4([v[y], v[4 + y], v[8 + y], v[12 + y]], 2)
+        for x in 0..4u64 { half[y][x] = std.num.clamp<i32>(half[y][x], -32768, 32767) }
+    }
+    for x in 0..4u64 {
+        let c = exact_4([half[0][x], half[1][x], half[2][x], half[3][x]], 0)
+        for y in 0..4u64 {
+            let at = to + y * step + x
+            out[at] = std.num.clamp<i32>(out[at].to_i32() + c[y], 0, (1u32 << bits).to_i32() - 1).to_i16()
+        }
+    }
+}

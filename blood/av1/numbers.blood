@@ -1,0 +1,245 @@
+/// Reads the numbers of transform blocks (5.11.39), and what they count (7.12.3).
+///
+/// Ported from `crates/av1/src/tile/coeffs.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// How each kind of transform goes along the lines and along the columns: 0 waves, 1 waves that start at 0 on one side,
+/// 2 the same turned around, 3 nothing.
+const ACROSS: [u8; 16] = [0, 0, 1, 1, 0, 2, 2, 2, 1, 3, 3, 0, 3, 1, 3, 2]
+const DOWN: [u8; 16] = [0, 1, 0, 1, 2, 0, 2, 1, 2, 3, 0, 3, 1, 3, 2, 3]
+
+/// Which kinds a transform can have: 0 only one, then those of blocks from other pictures (1 to 3) or from the same (1, 2).
+fn Tile.kinds(t: Tile, j: Job, shape: u64) -> u64 {
+    let (small, large) = (TX_SIZE_SQR[shape], TX_SIZE_SQR_UP[shape])
+    if large > 3 { return 0 }
+    if t.b.cell.other { return if j.head.few_kinds || large == 3 { 3 } else if small == 2 { 2 } else { 1 } }
+    if large == 3 { 0 } else if j.head.few_kinds || small == 2 { 2 } else { 1 }
+}
+
+/// The kind of the transform of a block of the brightness.
+fn Tile.read_kind(mut t: Tile, mut s: Symbols, j: Job, shape: u64) -> u64 {
+    let set = t.kinds(j, shape)
+    if set == 0 || j.head.step_of(t.b.cell.segment.to_u64(), .None) == 0 { return 0 }
+    let small = TX_SIZE_SQR[shape].to_u64()
+    if t.b.cell.other {
+        if set == 1 { return TX_TYPE_INTER_INV_SET1[s.read(mut t.odds, INTER_TX_TYPE_SET1 + small * 17, 16)].to_u64() }
+        if set == 2 { return TX_TYPE_INTER_INV_SET2[s.read(mut t.odds, INTER_TX_TYPE_SET2, 12)].to_u64() }
+        return TX_TYPE_INTER_INV_SET3[s.read(mut t.odds, INTER_TX_TYPE_SET3 + small * 3, 2)].to_u64()
+    }
+    let way = if t.b.filtered is .Some(f) { [0u64, 1, 2, 6, 0][f] } else { t.b.cell.way.to_u64() }
+    if set == 1 { TX_TYPE_INTRA_INV_SET1[s.read(mut t.odds, INTRA_TX_TYPE_SET1 + (small * 13 + way) * 8, 7)].to_u64() } else { TX_TYPE_INTRA_INV_SET2[s.read(mut t.odds, INTRA_TX_TYPE_SET2 + (small * 13 + way) * 6, 5)].to_u64() }
+}
+
+/// That of the colours, which don't say it. (`x`, `y`) in cells of the colours.
+fn Tile.colour_kind(t: Tile, j: Job, x: u64, y: u64, shape: u64) -> u64 {
+    let set = t.kinds(j, shape)
+    if t.b.cell.other {
+        let kind = t.canvas.kinds[t.canvas.cell(most(t.b.r, y * 2), most(t.b.c, x * 2))].to_u64()
+        return if TX_TYPE_IN_SET_INTER[set * 16 + kind] == 1 { kind } else { 0 }
+    }
+    let kind = MODE_TO_TXFM[t.b.cell.colour_way.to_u64()].to_u64()
+    if TX_TYPE_IN_SET_INTRA[set * 16 + kind] == 1 { kind } else { 0 }
+}
+
+/// Which odds count for whether a block has numbers at all, by how large those above and to the left are.
+fn Tile.empty_state(t: Tile, j: Job, plane: u64, x: u64, y: u64, shape: u64) -> u64 {
+    let half = half_of(plane)
+    let (wide, high) = (TX_WIDTH_LOG2[shape].to_u64(), TX_HEIGHT_LOG2[shape].to_u64())
+    let (right, below) = (least(x + (1u64 << (wide - 2)), j.head.cols >> half), least(y + (1u64 << (high - 2)), j.head.rows >> half))
+    let from = t.from_c >> half
+    let size = if plane == 0 { t.b.cell.size.to_u64() } else { colour_size(t.b.cell.size.to_u64()) }
+    let (w, h) = (MI_WIDTH_LOG2[size].to_u64() + 2, MI_HEIGHT_LOG2[size].to_u64() + 2)
+    let (above, left): (u8, u8) = (0, 0)
+    if plane == 0 {
+        if w == wide && h == high { return 0 }
+        for i in x..right { above = std.num.max<u8>(above, t.size_above[0][i - from]) }
+        for i in y..below { left = std.num.max<u8>(left, t.size_left[0][i & 31]) }
+        let (low, large) = (std.num.min<u8>(above, left), std.num.max<u8>(above, left))
+        return if large == 0 { 1 } else if low == 0 { if large > 3 { 3 } else { 2 } } else if large <= 3 { 4 } else if low <= 3 { 5 } else { 6 }
+    }
+    for i in x..right { above |= t.size_above[plane][i - from] | t.sign_above[plane][i - from] }
+    for i in y..below { left |= t.size_left[plane][i & 31] | t.sign_left[plane][i & 31] }
+    7 + one(above != 0) + one(left != 0) + if w + h > wide + high { 3 } else { 0 }
+}
+
+/// The same for the sign of the first number: which one is more common around it.
+fn Tile.sign_state(t: Tile, j: Job, plane: u64, x: u64, y: u64, shape: u64) -> u64 {
+    let half = half_of(plane)
+    let (right, below) = (least(x + (1u64 << (TX_WIDTH_LOG2[shape].to_u64() - 2)), j.head.cols >> half), least(y + (1u64 << (TX_HEIGHT_LOG2[shape].to_u64() - 2)), j.head.rows >> half))
+    let (from, sum) = (t.from_c >> half, 0i32)
+    for i in x..right { sum += [0i32, -1, 1][t.sign_above[plane][i - from].to_u64()] }
+    for i in y..below { sum += [0i32, -1, 1][t.sign_left[plane][i & 31].to_u64()] }
+    if sum < 0 { 1 } else if sum > 0 { 2 } else { 0 }
+}
+
+/// How many numbers there are, up to the last that isn't 0.
+fn Tile.read_count(mut t: Tile, mut s: Symbols, shape: u64, flat: bool, size: u64, colour: u64) -> u64 {
+    let k = std.num.min<u8>(TX_WIDTH_LOG2[shape], 5).to_u64() + std.num.min<u8>(TX_HEIGHT_LOG2[shape], 5).to_u64() - 4
+    let at = [EOB_PT_16, EOB_PT_32, EOB_PT_64, EOB_PT_128, EOB_PT_256, EOB_PT_512, EOB_PT_1024][k]
+    let n = 5 + k
+    let part = s.read(mut t.odds, at + (if k < 5 { colour * 2 + one(flat) } else { colour }) * (n + 1), n) + 1
+    if part < 3 { return part }
+    let count = (1u64 << (part - 2)) + 1
+    let bits = part - 3
+    if s.is(mut t.odds, EOB_EXTRA + ((size * 2 + colour) * 9 + bits) * 3) { count += 1u64 << bits }
+    count + s.number(bits.to_u32()).to_u64()
+}
+
+/// Zeros after the numbers of a line and after the last line, so that those next to a number can always be read.
+const BEYOND: u64 = 4
+
+/// Which numbers count for how large one is, as places in lines of `step`: 5 for the first part, and 3 for the rest.
+@derive(Copy)
+struct Around { a: u64, b: u64, c: u64, d: u64, e: u64, x: u64, y: u64, z: u64 }
+
+fn Around.new(kind: u64, step: u64) -> Around {
+    let v: [u64; 8] = [0; 8]
+    for i in 0..5u64 { v[i] = SIG_REF_DIFF_OFFSET[(kind * 5 + i) * 2].to_u64() * step + SIG_REF_DIFF_OFFSET[(kind * 5 + i) * 2 + 1].to_u64() }
+    for i in 0..3u64 { v[5 + i] = MAG_REF_OFFSET_WITH_TX_CLASS[(kind * 3 + i) * 2].to_u64() * step + MAG_REF_OFFSET_WITH_TX_CLASS[(kind * 3 + i) * 2 + 1].to_u64() }
+    Around { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], x: v[5], y: v[6], z: v[7] }
+}
+
+/// Where number `i` is: as in the scan, line by line, or column by column.
+@inline
+@overflow(wrap)
+fn place_of(scan: u64, kind: u64, i: u64, wide: u64, high: u64) -> u64 { if kind == 0 { SCANS[scan + i].to_u64() } else if kind == 2 { i } else { (i & (high - 1)) * (1u64 << wide) + i / high } }
+
+/// Reads how large numbers are, up to 14, from the last to the first.
+@overflow(wrap)
+fn Tile.read_sizes(mut t: Tile, mut s: Symbols, shape: u64, kind: u64, count: u64, size: u64, colour: u64) {
+    let small = ADJUSTED_TX_SIZE[shape].to_u64()
+    let (wide, high) = (TX_WIDTH_LOG2[small].to_u64(), 1u64 << TX_HEIGHT_LOG2[small].to_u64())
+    let step = (1u64 << wide) + BEYOND
+    std.slice.fill(mut t.sizes[0..(high + BEYOND) * step], 0u8)
+    let (n, scan) = (Around.new(kind, step), SCAN_AT[shape].to_u64())
+    let base = COEFF_BASE + (size * 2 + colour) * 42 * 5
+    let more = COEFF_BR + (least(size, 3) * 2 + colour) * 21 * 5
+    let i = count
+    while i > 0 {
+        i = i - 1
+        let place = place_of(scan, kind, i, wide, high)
+        let (y, x) = (place >> wide, place & ((1u64 << wide) - 1))
+        let at = y * step + x
+        let v: u64 = 0
+        if i + 1 == count {
+            let all = high << wide
+            let state: u64 = if i == 0 { 0 } else if i <= all / 8 { 1 } else if i <= all / 4 { 2 } else { 3 }
+            v = s.read(mut t.odds, COEFF_BASE_EOB + ((size * 2 + colour) * 4 + state) * 4, 3) + 1
+        } else {
+            let sum = few(t.sizes[at + n.a], 3) + few(t.sizes[at + n.b], 3) + few(t.sizes[at + n.c], 3) + few(t.sizes[at + n.d], 3) + few(t.sizes[at + n.e], 3)
+            let state = least((sum + 1) >> 1, 4)
+            if kind == 0 { state = if place == 0 { 0 } else { state + COEFF_BASE_CTX_OFFSET[(shape * 5 + least(y, 4)) * 5 + least(x, 4)].to_u64() } } else { state = state + 26 + 5 * least(if kind == 2 { y } else { x }, 2) }
+            v = s.read_4(mut t.odds, base + state * 5)
+        }
+        if v > 2 {
+            let sum = few(t.sizes[at + n.x], 15) + few(t.sizes[at + n.y], 15) + few(t.sizes[at + n.z], 15)
+            let near = if kind == 0 { y < 2 && x < 2 } else if kind == 1 { x == 0 } else { y == 0 }
+            let state = least((sum + 1) >> 1, 6) + if place == 0 { 0 } else if near { 7 } else { 14 }
+            for _ in 0..4u64 {
+                let k = s.read_4(mut t.odds, more + state * 5)
+                v = v + k
+                if k < 3 { break }
+            }
+        }
+        t.sizes[at] = v.to_u8()
+    }
+}
+
+@inline
+fn few(v: u8, most: u8) -> u64 { std.num.min<u8>(v, most).to_u64() }
+
+/// The rest of a number that is larger than 14: its length comes first.
+@overflow(wrap)
+fn read_rest(mut s: Symbols) -> u32 {
+    let n: u32 = 1
+    while s.number(1) == 0 {
+        n = n + 1
+        if n > 32 { break }
+    }
+    // After 32 zeros there is no 1.
+    let v: u64 = 1
+    for _ in 1..(if n > 32 { 33 } else { n }) { v = v << 1 | s.number(1).to_u64() }
+    ((v & 0xFFFF_FFFF) + 14).to_u32()
+}
+
+/// Reads the numbers of a transform block at the sample (`x`, `y`), and adds them to what was predicted.
+fn Tile.read_numbers(mut t: Tile, mut s: Symbols, j: Job, plane: u64, x: u64, y: u64, shape: u64) {
+    let (across, down) = (x / 4, y / 4)
+    let (wide, high) = (TX_WIDTH_LOG2[shape].to_u64(), TX_HEIGHT_LOG2[shape].to_u64())
+    let (w, h) = (1u64 << (wide - 2), 1u64 << (high - 2))
+    let (size, colour) = ((TX_SIZE_SQR[shape].to_u64() + TX_SIZE_SQR_UP[shape].to_u64() + 1) / 2, half_of(plane))
+    let (sum, sign): (u32, u8) = (0, 0)
+    let state = t.empty_state(j, plane, across, down, shape)
+    if s.is(mut t.odds, TXB_SKIP + (size * 13 + state) * 3) { if plane == 0 { t.set_kinds(j, across, down, w, h, 0) } } else {
+        let kind: u64 = 0
+        if plane == 0 {
+            kind = t.read_kind(mut s, j, shape)
+            t.set_kinds(j, across, down, w, h, kind.to_u8())
+        }
+        if t.b.exact || TX_SIZE_SQR_UP[shape] > 3 { kind = 0 } else if plane > 0 { kind = t.colour_kind(j, across, down, shape) }
+        // Along which side the numbers lie: 0 both, 1 lines, 2 columns.
+        let side: u64 = if kind < 10 { 0 } else if kind & 1 == 0 { 2 } else { 1 }
+        let count = t.read_count(mut s, shape, side != 0, size, colour)
+        t.read_sizes(mut s, shape, side, count, size, colour)
+        let r = t.read_signs(mut s, j, plane, across, down, shape, kind, side, count)
+        sum = r.0
+        sign = r.1
+        let (to, step) = (t.canvas.at(plane, x, y), t.canvas.step >> colour)
+        if t.b.exact { add_exact(t.numbers, mut t.canvas.planes[plane], to, step, j.film.bits) } else { add_block(t.numbers, Numbers { shape, kind, count, lines: r.2 }, mut t.eights, mut t.half, mut t.canvas.planes[plane], to, step, j.film.bits) }
+    }
+    let from = across - (t.from_c >> colour)
+    for i in from..from + w {
+        t.size_above[plane][i] = sum.to_u8()
+        t.sign_above[plane][i] = sign
+    }
+    for i in down..down + h {
+        t.size_left[plane][i & 31] = sum.to_u8()
+        t.sign_left[plane][i & 31] = sign
+    }
+}
+
+fn Tile.set_kinds(mut t: Tile, j: Job, x: u64, y: u64, w: u64, h: u64, kind: u8) {
+    let to = least(x + w, j.head.cols)
+    for i in y..least(y + h, j.head.rows) {
+        let at = t.canvas.cell(i, x)
+        std.slice.fill(mut t.canvas.kinds[at..at + to - x], kind)
+    }
+}
+
+/// Reads the signs, and puts what the numbers count in `numbers`, column by column. Gives their sum up to 63, the sign of
+/// the first, and how many lines have some.
+@overflow(wrap)
+fn Tile.read_signs(mut t: Tile, mut s: Symbols, j: Job, plane: u64, x: u64, y: u64, shape: u64, kind: u64, side: u64, count: u64) -> (u32, u8, u64) {
+    let small = ADJUSTED_TX_SIZE[shape].to_u64()
+    let (wide, high) = (TX_WIDTH_LOG2[small].to_u64(), 1u64 << TX_HEIGHT_LOG2[small].to_u64())
+    std.slice.fill(mut t.numbers[0..high << wide], 0i32)
+    let segment = t.b.cell.segment.to_u64()
+    let step = j.head.step_of(segment, .Some(t.step))
+    let at = if j.film.bits == 8 { 0u64 } else { 256 }
+    let steps = [DC_QLOOKUP[at + clamp(step + j.head.more[plane][0], 0, 255).to_u64()].to_u64(), AC_QLOOKUP[at + clamp(step + j.head.more[plane][1], 0, 255).to_u64()].to_u64()]
+    let weighs = j.head.weighs && kind < 9 && j.head.weights[plane] < 15 && !t.b.exact
+    let weights = if weighs { (j.head.weights[plane] * 2 + half_of(plane)) * 3344 + QM_OFFSET[shape].to_u64() } else { 0 }
+    let area = TX_WIDTH_LOG2[shape].to_u64() + TX_HEIGHT_LOG2[shape].to_u64()
+    let shift: u64 = if area > 10 { 2 } else if area > 8 { 1 } else { 0 }
+    let limit = 1u64 << (7 + j.film.bits).to_u64()
+    let line = (1u64 << wide) + BEYOND
+    let scan = SCAN_AT[shape].to_u64()
+    let (sum, first, lines) = (0u64, 0u8, 0u64)
+    for i in 0..count {
+        let place = place_of(scan, side, i, wide, high)
+        let (r, c) = (place >> wide, place & ((1u64 << wide) - 1))
+        let v = t.sizes[r * line + c].to_u64()
+        if v == 0 { continue }
+        let state = if i == 0 { t.sign_state(j, plane, x, y, shape) } else { 0 }
+        let below = if i == 0 { s.is(mut t.odds, DC_SIGN + (half_of(plane) * 3 + state) * 3) } else { s.number(1) == 1 }
+        if v > 14 { v = read_rest(mut s).to_u64() & 0xFFFFF }
+        if i == 0 { first = if below { 1 } else { 2 } }
+        sum = sum + v
+        let by = steps[if place == 0 { 0 } else { 1 }]
+        if weighs { by = (by * QUANTIZER_MATRIX[weights + place].to_u64() + 16) >> 5 }
+        let n = (v * by & 0xFFFFFF) >> shift
+        t.numbers[c * high + r] = if below { 0 - least(n, limit).to_i32() } else { least(n, limit - 1).to_i32() }
+        lines = most(lines, r + 1)
+    }
+    (least(sum, 63).to_u32(), first, lines)
+}

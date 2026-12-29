@@ -1,0 +1,386 @@
+/// Decodes a film: finds its pictures in the data (5.3), keeps those that others need (7.20), and shows them (7.18).
+///
+/// Ported from `crates/av1/src/{decoder,lib}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// The samples of a plane: bytes if they have 8 bits.
+pub enum Plane { Small { samples: Vec<u8> }, Large { samples: Vec<u16> } }
+
+/// A picture. Lines have no gaps, and the colours have half as many samples each way, rounded up.
+pub struct Picture {
+    width: u64
+    height: u64
+    /// How many bits a sample has.
+    bits: u32
+    y: Plane
+    u: Plane
+    v: Plane
+    /// The time that came with it.
+    pts: i64
+    /// How samples make colours, by the numbers of ITU-T H.273.
+    primaries: u8
+    curve: u8
+    matrix: u8
+    full_range: bool
+}
+
+/// A place whose picture is shown, with its grain.
+@derive(Copy)
+struct Shown { at: u64, grain: Grain, pts: i64 }
+
+/// A picture to show, and which part of the data and layer it is from. `made` and `wrong` are none until it is decoded:
+/// after that, it doesn't need its place any more.
+struct Output {
+    shown: Shown
+    part: u64
+    layer: u32
+    made: Option<Picture> = .None
+    wrong: Option<Error> = .None
+}
+
+fn Output.waits(o: Output) -> bool { o.made is .None && o.wrong is .None }
+
+pub struct Decoder {
+    threads: u64
+    film: Vec<Film> = []
+    past: [Past; 8] = [Past {}; 8]
+    /// The 8 places for pictures that others need.
+    places: [Option<u64>; 8] = [.None; 8]
+    frames: Vec<Frame> = []
+    /// The picture whose tiles are still coming, or none, and whether its head came.
+    pending: Vec<Job> = []
+    begun: bool = false
+    /// Those that wait for being decoded.
+    jobs: Vec<Job> = []
+    works: Vec<Work> = []
+    spare: Vec<Vec<Vec<i16>>> = []
+    /// Pictures of this data, and all that were not given away yet.
+    new: Vec<Output> = []
+    out: Vec<Output> = []
+    /// How many of them at the start don't wait.
+    new_made: u64 = 0
+    out_made: u64 = 0
+}
+
+/// Decodes on up to `threads` threads. With more than one, pictures come out later.
+pub fn Decoder.new(threads: u64) -> Decoder { Decoder { threads: std.num.clamp<u64>(threads, 1, 64) } }
+
+/// Decodes what a container has for one time, which can be several pictures, and gives those that are ready.
+pub fn Decoder.decode(mut d: Decoder, data: [u8], pts: i64) -> Vec<Picture> needs { std.tasks.Tasks } fails { Error } {
+    let wrong: Option<Error> = try {
+        d.read(data, pts)?
+        .None
+    } catch { e => .Some(e.clone()) }
+    d.choose()
+    d.make()
+    let (ready, rest, failed): (Vec<Picture>, Vec<Output>, Option<Error>) = ([], [], .None)
+    let stopped = false
+    std.Vec.drain_with(std.mem.replace(mut d.out, [])) { move o =>
+        if stopped || o.waits() {
+            stopped = true
+            rest.push(move o)
+        } else if o.wrong is .Some(e) {
+            stopped = true
+            failed = .Some(e.clone())
+        } else if move o.made is .Some(p) { ready.push(move p) }
+    }
+    d.out = move rest
+    d.out_made = 0
+    if failed is .Some(e) { fail e.clone() }
+    if wrong is .Some(e) { fail e.clone() }
+    ready
+}
+
+/// The pictures that are left at the end. If one is wrong, its error comes in place of all.
+pub fn Decoder.flush(mut d: Decoder) -> Vec<Picture> needs { std.tasks.Tasks } fails { Error } {
+    d.run()
+    let (ready, wrong): (Vec<Picture>, Option<Error>) = ([], .None)
+    std.Vec.drain_with(std.mem.replace(mut d.out, [])) { move o => if o.wrong is .Some(e) { if wrong is .None { wrong = .Some(e.clone()) } } else if move o.made is .Some(p) { ready.push(move p) } }
+    d.out_made = 0
+    if wrong is .Some(e) { fail e.clone() }
+    ready
+}
+
+/// With several layers, only the highest one of each time is shown (7.18.1).
+fn Decoder.choose(mut d: Decoder) {
+    let layers = d.film.len() > 0 && d.film[0].layers != 0
+    let first = d.out.len()
+    d.new_made = 0
+    std.Vec.drain_with(std.mem.replace(mut d.new, [])) { move o =>
+        let n = d.out.len()
+        if !layers || n == first || d.out[n - 1].part != o.part { d.out.push(move o) } else if o.layer >= d.out[n - 1].layer { d.out[n - 1] = move o }
+    }
+}
+
+// ---------------------------------------------------------------- pictures to show
+
+/// Makes what is shown of all pictures that are decoded, so that others can have their places.
+fn Decoder.make(mut d: Decoder) needs { std.tasks.Tasks } {
+    let (all, where): (Vec<Shown>, Vec<(bool, u64)>) = ([], [])
+    for i in d.new_made..d.new.len() {
+        let o = d.new[i].shown
+        if !d.new[i].waits() || !d.frames[o.at].done { continue }
+        if d.frames[o.at].error is .Some(e) { d.new[i].wrong = .Some(e.clone()) } else {
+            all.push(o)
+            where.push((true, i))
+        }
+    }
+    for i in d.out_made..d.out.len() {
+        let o = d.out[i].shown
+        if !d.out[i].waits() || !d.frames[o.at].done { continue }
+        if d.frames[o.at].error is .Some(e) { d.out[i].wrong = .Some(e.clone()) } else {
+            all.push(o)
+            where.push((false, i))
+        }
+    }
+    let k: u64 = 0
+    std.Vec.drain_with(pictures_of(all, d.frames, d.threads)) { move p =>
+        let (new, i) = where[k]
+        if new { d.new[i].made = .Some(move p) } else { d.out[i].made = .Some(move p) }
+        k += 1
+    }
+    while d.new_made < d.new.len() && !d.new[d.new_made].waits() { d.new_made += 1 }
+    while d.out_made < d.out.len() && !d.out[d.out_made].waits() { d.out_made += 1 }
+}
+
+fn pictures_of(ready: [Shown], frames: [Frame], threads: u64) -> Vec<Picture> needs { std.tasks.Tasks } {
+    if threads == 1 { return [frames[s.at].picture(s) for s in ready] }
+    let all: Vec<Option<Picture>> = [.None for _ in ready]
+    std.tasks.par_for_chunks_mut(mut all, 1) { i, mut out => out[0] = .Some(frames[ready[i].at].picture(ready[i])) }
+    let out: Vec<Picture> = []
+    std.Vec.drain_with(move all) { move p => if move p is .Some(x) { out.push(move x) } }
+    out
+}
+
+fn Frame.picture(f: Frame, s: Shown) -> Picture {
+    let (look, bits) = (f.look, f.bits)
+    if !s.grain.on { return Picture { width: f.wide, height: f.high, bits, y: f.plane(0), u: f.plane(1), v: f.plane(2), pts: s.pts, primaries: look.primaries, curve: look.curve, matrix: look.matrix, full_range: look.full_range } }
+    let shot = Shot { wide: f.wide, high: f.high, bits, planes: [f.packed(0), f.packed(1), f.packed(2)] }
+    shot.add(s.grain, look.matrix)
+    let (wide, high) = (f.wide_of(1), f.high_of(1))
+    Picture {
+        width: f.wide, height: f.high, bits
+        y: plane_of(shot.planes[0], f.wide, f.wide, f.high, bits), u: plane_of(shot.planes[1], wide, wide, high, bits), v: plane_of(shot.planes[2], wide, wide, high, bits)
+        pts: s.pts, primaries: look.primaries, curve: look.curve, matrix: look.matrix, full_range: look.full_range
+    }
+}
+
+fn Frame.plane(f: Frame, plane: u64) -> Plane { plane_of(f.planes[plane], f.step >> half_of(plane), f.wide_of(plane), f.high_of(plane), f.bits) }
+
+/// The samples of a plane without gaps.
+fn Frame.packed(f: Frame, plane: u64) -> Vec<i16> {
+    let (wide, high, step) = (f.wide_of(plane), f.high_of(plane), f.step >> half_of(plane))
+    let out = std.Vec.filled(wide * high, 0i16)
+    for y in 0..high { std.slice.copy_from(mut out[y * wide..y * wide + wide], f.planes[plane][y * step..y * step + wide]) }
+    out
+}
+
+fn plane_of(d: [i16], step: u64, wide: u64, high: u64, bits: u32) -> Plane {
+    if bits > 8 {
+        let out = std.Vec.filled(wide * high, 0u16)
+        for y in 0..high { as_words(d, y * step, mut out, y * wide, wide) }
+        return .Large { samples: move out }
+    }
+    let out = std.Vec.filled(wide * high, 0u8)
+    for y in 0..high { as_bytes(d, y * step, mut out, y * wide, wide) }
+    .Small { samples: move out }
+}
+
+fn as_words(d: [i16], from: u64, mut out: [u16], to: u64, n: u64) {
+    let (i, bytes): (u64, [u8; 32]) = (0, [0; 32])
+    while i + 16 <= n {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(d, from + i), mut bytes, 0)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load(bytes, 0), mut out, to + i)
+        i += 16
+    }
+    for k in i..n { out[to + k] = d[from + k].to_u16() }
+}
+
+/// Every other byte.
+const EVEN: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 255, 255, 255, 255, 255, 255, 255, 255]
+const EVEN_AFTER: [u8; 16] = [255, 255, 255, 255, 255, 255, 255, 255, 0, 2, 4, 6, 8, 10, 12, 14]
+
+fn as_bytes(d: [i16], from: u64, mut out: [u8], to: u64, n: u64) {
+    let (i, bytes): (u64, [u8; 32]) = (0, [0; 32])
+    let (first, second) = (std.simd.u8x16.from_array(EVEN), std.simd.u8x16.from_array(EVEN_AFTER))
+    while i + 16 <= n {
+        std.simd.i16x16.store(std.simd.i16x16.load_slice(d, from + i), mut bytes, 0)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 0), first) | std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 16), second), mut out, to + i)
+        i += 16
+    }
+    for k in i..n { out[to + k] = d[from + k].to_u8() }
+}
+
+// ---------------------------------------------------------------- data
+
+/// Reads the parts of the data (5.3).
+fn Decoder.read(mut d: Decoder, data: [u8], pts: i64) needs { std.tasks.Tasks } fails { Error } {
+    let (at, part) = (0u64, 0u64)
+    while at < data.len() {
+        let first = data[at]
+        if first & 0x80 != 0 { fail invalid("obu_forbidden_bit") }
+        let kind = first >> 3 & 15
+        let layer = (0u32, 0u32)
+        at += 1
+        if first & 4 != 0 {
+            if at >= data.len() { fail Error.Truncated }
+            layer = ((data[at] >> 5).to_u32(), (data[at] >> 3 & 3).to_u32())
+            at += 1
+        }
+        let size = data.len() - at
+        if first & 2 != 0 {
+            let (n, used) = read_size(data, at)?
+            at += used
+            if at > data.len() || n > data.len() - at { fail Error.Truncated }
+            size = n
+        }
+        let (from, to) = (at, at + size)
+        at = to
+        let layers = if d.film.len() > 0 { d.film[0].layers } else { 0 }
+        if kind != 1 && kind != 2 && first & 4 != 0 && layers != 0 && (layers >> layer.0 & 1 == 0 || layers >> (layer.1 + 8) & 1 == 0) { continue }
+        if kind == 1 {
+            // Pictures that come after a head that isn't decoded don't belong to the one before.
+            match try Film.read(data[from..to]) {
+                .Ok(f) => d.film = [f.clone()]
+                .Err(e) => {
+                    if e is .Unsupported { what } { if what == OTHER_COLOURS { d.film = [] } }
+                    fail e.clone()
+                }
+            }
+        } else if kind == 2 {
+            d.begun = false
+            part += 1
+        } else if kind == 3 || kind == 6 || kind == 7 {
+            // The same head can come again.
+            if d.begun && kind != 6 { continue }
+            let r = Bits { data: data[from..to] }
+            if !d.read_head(mut r, layer, pts, part)? && kind == 6 { d.read_tiles(data[from + r.next_byte()..to], part, layer.1)? }
+        } else if kind == 4 { d.read_tiles(data[from..to], part, layer.1)? }
+    }
+}
+
+/// Reads the head of a picture. Says whether that was all.
+fn Decoder.read_head(mut d: Decoder, mut r: Bits, layer: (u32, u32), pts: i64, part: u64) -> bool needs { std.tasks.Tasks } fails { Error } {
+    if d.film.is_empty() { fail invalid("frame before sequence header") }
+    d.begun = true
+    let f = d.film[0]
+    let h = Head.read(mut r, f, mut d.past, layer)?
+    if h.again is .Some(i) {
+        d.begun = false
+        let .Some(at) = d.places[i] else { fail invalid("show_existing_frame of an empty slot") }
+        d.new.push(Output { shown: Shown { at, grain: h.grain, pts }, part, layer: layer.1 })
+        // However many are shown again, few wait for one that isn't decoded.
+        if d.new.len() - d.new_made + d.out.len() - d.out_made > 2 * d.threads + 4 { d.run() }
+        if h.kind == KEY {
+            d.past = [d.past[i]; 8]
+            d.places = [.Some(at); 8]
+        }
+        return true
+    }
+    if h.width > 16384 || h.height > 8704 || h.width.to_u64() * h.height.to_u64() > 35651584 { fail invalid("frame size") }
+    if !h.alone { for i in h.refs { if d.places[i] is .None { fail invalid("missing reference frame") } } }
+    let units: [[u64; 2]; 3] = [[0; 2]; 3]
+    for p in 0..3u64 { if h.restore[p] != LEAVE { units[p] = [units_of(h.unit[p], (h.height.to_u64() + half_of(p)) >> half_of(p)), units_of(h.unit[p], (h.width.to_u64() + half_of(p)) >> half_of(p))] } }
+    d.pending = [Job { film: f.clone(), squares: (h.cols + 15) / 16, units, past: d.past, refs: d.places, pts, head: move h }]
+    false
+}
+
+/// Reads tiles (5.11.1). After the last one, the picture can be decoded.
+fn Decoder.read_tiles(mut d: Decoder, data: [u8], part: u64, layer: u32) needs { std.tasks.Tasks } fails { Error } {
+    if d.pending.is_empty() { fail invalid("tile group without a frame header") }
+    let j = try { d.pending.pop()? } catch { _ => return }
+    let count = (j.head.columns.len() - 1) * (j.head.lines.len() - 1)
+    let r = Bits { data }
+    let (first, last) = (0u64, count - 1)
+    if count > 1 && r.flag()? {
+        first = r.number(j.head.log)?.to_u64()
+        last = r.number(j.head.log)?.to_u64()
+    }
+    if last >= count || first > last { fail invalid("tile group range") }
+    let at = r.next_byte()
+    for number in first..last + 1 {
+        let size = data.len() - at
+        if number < last {
+            if size < j.head.size_bytes { fail Error.Truncated }
+            size = 1
+            for i in 0..j.head.size_bytes { size += data[at + i].to_u64() << 8 * i }
+            at += j.head.size_bytes
+            if size > data.len() - at { fail Error.Truncated }
+        }
+        for p in j.parts { if p.number == number { fail invalid("tile is covered by multiple tile groups") } }
+        j.parts.push(Part { number, data: data[at..at + size].to_vec() })
+        at += size
+    }
+    if last + 1 < count {
+        d.pending.push(move j)
+        return
+    }
+    if j.parts.len() < count { fail invalid("frame is missing tile coverage") }
+    d.begun = false
+    d.submit(move j, part, layer)
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// A place for a picture that nothing needs any more, and that isn't in `refs` either.
+fn Decoder.place(mut d: Decoder, refs: [Option<u64>; 8]) -> u64 {
+    let used = std.Vec.filled(d.frames.len(), false)
+    for p in d.places { if p is .Some(at) { used[at] = true } }
+    // The places can have changed since the head of the picture came.
+    for p in refs { if p is .Some(at) { used[at] = true } }
+    for i in d.new_made..d.new.len() { if d.new[i].waits() { used[d.new[i].shown.at] = true } }
+    for i in d.out_made..d.out.len() { if d.out[i].waits() { used[d.out[i].shown.at] = true } }
+    for j in d.jobs {
+        used[j.at] = true
+        for p in j.refs { if p is .Some(at) { used[at] = true } }
+    }
+    if (used.find_index { u => !u }) is .Some(i) {
+        let Frame { planes, .. } = std.mem.replace(mut d.frames[i], Frame {})
+        if planes.len() > 0 { d.spare.push(move planes) }
+        return i
+    }
+    d.frames.push(Frame {})
+    d.frames.len() - 1
+}
+
+/// All of a picture came: later ones can be from it (7.20).
+fn Decoder.submit(mut d: Decoder, move j: Job, part: u64, layer: u32) needs { std.tasks.Tasks } {
+    let at = d.place(j.refs)
+    let h = j.head
+    j.at = at
+    let p = Past { valid: true, id: h.id, width: h.width, height: h.height, wide: h.wide, cols: h.cols, rows: h.rows, kind: h.kind, order: h.order, orders: h.orders, global: h.global, deltas: h.smooth.deltas, own: h.segments.own, grain: h.grain }
+    for i in 0..8u64 {
+        if h.keep >> i.to_u32() & 1 == 1 {
+            d.past[i] = p
+            d.places[i] = .Some(at)
+        }
+    }
+    if h.shown { d.new.push(Output { shown: Shown { at, grain: h.grain, pts: j.pts }, part, layer }) }
+    d.jobs.push(move j)
+    if d.jobs.len() >= (if d.threads == 1 { 1 } else { d.threads + 2 }) { d.run() }
+}
+
+/// Decodes the pictures that wait, each time all whose references are done.
+fn Decoder.run(mut d: Decoder) needs { std.tasks.Tasks } {
+    while d.jobs.len() > 0 {
+        let (rest, n): (Vec<Job>, u64) = ([], 0)
+        std.Vec.drain_with(std.mem.replace(mut d.jobs, [])) { move j =>
+            let ready = n < d.threads
+            if !j.head.alone { for i in j.head.refs { if j.refs[i] is .Some(at) { if !d.frames[at].done { ready = false } } } }
+            if ready {
+                if d.works.len() == n { d.works.push(Work.new()) }
+                while d.works[n].spare.len() < 3 && d.spare.len() > 0 { try { d.works[n].spare.push(d.spare.pop()?) } catch { _ => () } }
+                d.works[n].frame.step = j.at
+                d.works[n].job.push(move j)
+                n += 1
+            } else { rest.push(move j) }
+        }
+        let at = [d.works[i].job[0].at for i in 0..n]
+        if n == 1 { d.works[0].decode(d.frames, d.threads > 1) } else { decode_all(mut d.works[0..n], d.frames) }
+        for i in 0..n { d.frames[at[i]] = std.mem.replace(mut d.works[i].frame, Frame {}) }
+        d.jobs = move rest
+    }
+    d.make()
+}
+
+fn decode_all(mut works: [Work], frames: [Frame]) needs { std.tasks.Tasks } { std.tasks.par_for_chunks_mut(mut works, 1) { _, mut w => w[0].decode(frames, false) } }

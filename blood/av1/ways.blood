@@ -1,0 +1,322 @@
+/// Reads how a block is predicted from other pictures (5.11.18 to 5.11.33).
+///
+/// Ported from `crates/av1/src/inter_info.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Whose move a block has: that of the most likely one, of a later one, of the whole picture, or its own. Then the same for
+/// two pictures.
+const NEAREST: u8 = 14
+const NEAR: u8 = 15
+const GLOBAL: u8 = 16
+const NEW: u8 = 17
+const NEAREST_NEAREST: u8 = 18
+const NEAREST_NEW: u8 = 20
+const GLOBAL_GLOBAL: u8 = 24
+const NEW_NEW: u8 = 25
+
+/// Which each of the two pictures has, from `NEAREST_NEAREST` on.
+const PAIRS: [[u8; 8]; 2] = [[14, 15, 14, 17, 15, 17, 16, 17], [14, 15, 17, 14, 17, 15, 16, 17]]
+
+/// How two predictions are mixed: along a shape, by how much they differ, evenly, smoothly from the side, by their distance.
+const SHAPED: u8 = 0
+const DIFFERENT: u8 = 1
+const EVENLY: u8 = 2
+const SMOOTHLY: u8 = 3
+const DISTANT: u8 = 4
+
+/// What moves in a block: all of it alike, with the blocks around it mixed in, or bent.
+const ALIKE: u8 = 0
+const OVERLAPS: u8 = 1
+const BENT: u8 = 2
+
+@derive(Copy)
+struct Mix {
+    motion: u8 = ALIKE
+    kind: u8 = EVENLY
+    /// Also from the samples next to it: the mean, from above, from the left or smoothly.
+    inside: Option<u8> = .None
+    shape: u64 = 0
+    /// The masks are swapped.
+    turned: bool = false
+}
+
+/// A block of a picture that is from others (5.11.18).
+fn Tile.read_other(mut t: Tile, mut s: Symbols, j: Job) {
+    let h = j.head
+    if t.b.up[0] { t.b.refs_above = t.canvas.blocks[t.b.above].refs }
+    if t.b.left[0] { t.b.refs_before = t.canvas.blocks[t.b.before].refs }
+    t.read_old_segment(mut s, j, true)
+    let whole = t.owns(j, OWN_SKIP) || t.owns(j, OWN_REF) || t.owns(j, OWN_STILL)
+    if !whole && h.skips && t.b.wide > 1 && t.b.high > 1 {
+        let state = one(t.canvas.blocks[t.b.above].silent) + one(t.canvas.blocks[t.b.before].silent)
+        t.b.cell.silent = s.is(mut t.odds, SKIP_MODE + state * 3)
+    }
+    if t.b.cell.silent { t.b.cell.skipped = true } else { t.read_skipped(mut s, j) }
+    if !h.segments.first { t.read_old_segment(mut s, j, false) }
+    t.b.exact = h.exact_of[t.b.cell.segment.to_u64()]
+    t.read_changes(mut s, j)
+    if t.read_is_other(mut s, j) {
+        t.b.cell.other = true
+        t.read_from_others(mut s, j)
+        return
+    }
+    t.b.cell.way = s.read(mut t.odds, Y_MODE + SIZE_GROUP[t.b.cell.size.to_u64()].to_u64() * 14, 13).to_u8()
+    t.read_inside(mut s, j)
+}
+
+/// The segment, which can be the one of the picture before.
+fn Tile.read_old_segment(mut t: Tile, mut s: Symbols, j: Job, first: bool) {
+    let g = j.head.segments
+    if !g.on { return }
+    let (r, c) = (t.b.r, t.b.c)
+    let old: u8 = 7
+    let to = least(c + t.b.wide, j.head.cols)
+    for y in r..least(r + t.b.high, j.head.rows) { for v in j.segments[y * j.head.cols + c..y * j.head.cols + to] { old = std.num.min<u8>(old, v) } }
+    if !g.given {
+        t.b.cell.segment = old
+        return
+    }
+    if first && !g.first {
+        t.b.cell.segment = 0
+        return
+    }
+    let guessed = false
+    if !first && t.b.cell.skipped { t.read_segment(mut s, j) } else if g.guessed {
+        guessed = s.is(mut t.odds, SEGMENT_ID_PREDICTED + (t.guessed_above[c - t.from_c] + t.guessed_left[r & 31]).to_u64() * 3)
+        if guessed { t.b.cell.segment = old } else { t.read_segment(mut s, j) }
+    } else {
+        t.read_segment(mut s, j)
+        return
+    }
+    let v: u8 = if guessed { 1 } else { 0 }
+    for i in 0..t.b.wide { t.guessed_above[c - t.from_c + i] = v }
+    for i in 0..t.b.high { t.guessed_left[r + i & 31] = v }
+}
+
+fn Tile.read_is_other(mut t: Tile, mut s: Symbols, j: Job) -> bool {
+    if t.b.cell.silent { return true }
+    if t.owns(j, OWN_REF) { return j.head.segments.own.value[t.b.cell.segment.to_u64()][OWN_REF] != 0 }
+    if t.owns(j, OWN_STILL) { return true }
+    let (above, left) = (t.b.refs_above[0] <= 0, t.b.refs_before[0] <= 0)
+    let state: u64 = if t.b.up[0] && t.b.left[0] { if above && left { 3 } else { one(above || left) } } else if t.b.up[0] { 2 * one(above) } else if t.b.left[0] { 2 * one(left) } else { 0 }
+    s.is(mut t.odds, IS_INTER + state * 3)
+}
+
+fn more_of(a: u64, b: u64) -> u64 { if a < b { 0 } else if a == b { 1 } else { 2 } }
+
+/// Pictures from 5 on can come later.
+fn is_later(ref: i8) -> bool { ref >= 5 }
+
+/// The pictures of a block: 1 to 4 before it, and 5 to 7 after it.
+fn Tile.read_refs(mut t: Tile, mut s: Symbols, j: Job) -> [i8; 2] {
+    if t.b.cell.silent { return j.head.skip_refs }
+    if t.owns(j, OWN_REF) { return [j.head.segments.own.value[t.b.cell.segment.to_u64()][OWN_REF].to_i8(), -1] }
+    if t.owns(j, OWN_SKIP) || t.owns(j, OWN_STILL) { return [1, -1] }
+    // How often each is used above and to the left.
+    let n: [u64; 8] = [0; 8]
+    for v in [t.b.refs_above[0], t.b.refs_above[1], t.b.refs_before[0], t.b.refs_before[1]] { if v > 0 { n[v.to_u64()] += 1 } }
+    let side = more_of(n[1] + n[2] + n[3] + n[4], n[5] + n[6] + n[7])
+    let (first, low, high) = (more_of(n[1] + n[2], n[3] + n[4]), more_of(n[1], n[2]), more_of(n[3], n[4]))
+    let (last, back) = (more_of(n[5] + n[6], n[7]), more_of(n[5], n[6]))
+    let state = t.both_state()
+    let both = j.head.pairs && t.b.wide > 1 && t.b.high > 1 && s.is(mut t.odds, COMP_MODE + state * 3)
+    if !both {
+        let at = SINGLE_REF
+        if s.is(mut t.odds, at + side * 18) {
+            if s.is(mut t.odds, at + (last * 6 + 1) * 3) { return [7, -1] }
+            return [if s.is(mut t.odds, at + (back * 6 + 5) * 3) { 6 } else { 5 }, -1]
+        }
+        if s.is(mut t.odds, at + (first * 6 + 2) * 3) { return [if s.is(mut t.odds, at + (high * 6 + 4) * 3) { 4 } else { 3 }, -1] }
+        return [if s.is(mut t.odds, at + (low * 6 + 3) * 3) { 2 } else { 1 }, -1]
+    }
+    let state = t.sides_state()
+    if !s.is(mut t.odds, COMP_REF_TYPE + state * 3) {
+        // Both from the same side.
+        if s.is(mut t.odds, UNI_COMP_REF + side * 9) { return [5, 7] }
+        if !s.is(mut t.odds, UNI_COMP_REF + (more_of(n[2], n[3] + n[4]) * 3 + 1) * 3) { return [1, 2] }
+        return [1, if s.is(mut t.odds, UNI_COMP_REF + (high * 3 + 2) * 3) { 4 } else { 3 }]
+    }
+    let a: i8 = if s.is(mut t.odds, COMP_REF + first * 9) { if s.is(mut t.odds, COMP_REF + (high * 3 + 2) * 3) { 4 } else { 3 } } else if s.is(mut t.odds, COMP_REF + (low * 3 + 1) * 3) { 2 } else { 1 }
+    let b: i8 = if s.is(mut t.odds, COMP_BWD_REF + last * 6) { 7 } else if s.is(mut t.odds, COMP_BWD_REF + (back * 2 + 1) * 3) { 6 } else { 5 }
+    [a, b]
+}
+
+/// Which odds count for whether it is from two pictures.
+fn Tile.both_state(t: Tile) -> u64 {
+    let (a, l) = (t.b.refs_above, t.b.refs_before)
+    let (single_a, single_l) = (a[1] <= 0, l[1] <= 0)
+    if t.b.up[0] && t.b.left[0] {
+        if single_a && single_l { return one(is_later(a[0]) != is_later(l[0])) }
+        if single_a { return 2 + one(is_later(a[0]) || a[0] <= 0) }
+        if single_l { return 2 + one(is_later(l[0]) || l[0] <= 0) }
+        return 4
+    }
+    if t.b.up[0] { if single_a { one(is_later(a[0])) } else { 3 } } else if t.b.left[0] { if single_l { one(is_later(l[0])) } else { 3 } } else { 1 }
+}
+
+/// Which count for whether those are from both sides.
+fn Tile.sides_state(t: Tile) -> u64 {
+    let (a, l) = (t.b.refs_above, t.b.refs_before)
+    let (up, left) = (t.b.up[0], t.b.left[0])
+    let (both_a, both_l) = (a[0] > 0 && a[1] > 0, l[0] > 0 && l[1] > 0)
+    let (same_a, same_l) = (both_a && is_later(a[0]) == is_later(a[1]), both_l && is_later(l[0]) == is_later(l[1]))
+    if up && left && a[0] > 0 && l[0] > 0 {
+        let same = one(is_later(a[0]) == is_later(l[0]))
+        if !both_a && !both_l { return 1 + 2 * same }
+        if !both_a { return if same_l { 3 + same } else { 1 } }
+        if !both_l { return if same_a { 3 + same } else { 1 } }
+        if !same_a && !same_l { return 0 }
+        if !same_a || !same_l { return 2 }
+        return 3 + one((a[0] == 5) == (l[0] == 5))
+    }
+    if up && left { return if both_a { 1 + 2 * one(same_a) } else if both_l { 1 + 2 * one(same_l) } else { 2 } }
+    if both_a { 4 * one(same_a) } else if both_l { 4 * one(same_l) } else { 2 }
+}
+
+/// The rest of a block that is from other pictures (5.11.23).
+fn Tile.read_from_others(mut t: Tile, mut s: Symbols, j: Job) {
+    let h = j.head
+    t.b.cell.refs = t.read_refs(mut s, j)
+    let both = t.b.cell.refs[1] > 0
+    t.find_likely(j, both)
+    let way = NEAREST
+    if t.b.cell.silent { way = NEAREST_NEAREST } else if t.owns(j, OWN_SKIP) || t.owns(j, OWN_STILL) { way = GLOBAL } else if both {
+        let state = COMPOUND_MODE_CTX_MAP[(t.likely.first_state >> 1) * 5 + least(t.likely.new_state, 4)].to_u64()
+        way = NEAREST_NEAREST + s.read(mut t.odds, COMPOUND_MODE + state * 9, 8).to_u8()
+    } else if !s.is(mut t.odds, NEW_MV + t.likely.new_state * 3) { way = NEW } else if !s.is(mut t.odds, ZERO_MV + t.likely.global_state * 3) { way = GLOBAL } else if s.is(mut t.odds, REF_MV + t.likely.first_state * 3) { way = NEAR }
+    t.b.cell.way = way
+    // The likely move that counts.
+    let i: u64 = 0
+    let near = way == NEAR || way == 19 || way == 22 || way == 23
+    if near || way == NEW || way == NEW_NEW {
+        let from = one(near)
+        i = from
+        for k in from..from + 2 {
+            if t.likely.n <= k + 1 { continue }
+            i = k
+            if !s.is(mut t.odds, DRL_MODE + t.likely.next_state(k) * 3) { break }
+            i = k + 1
+        }
+    }
+    t.likely.taken = i
+    t.read_moves(mut s, j, both)
+    t.read_mix(mut s, j, both)
+    if h.filter != BLOCKS_CHOOSE {
+        t.b.cell.filters = [h.filter; 2]
+        return
+    }
+    if t.b.cell.silent || t.b.mix.motion == BENT { return }
+    if t.b.wide > 1 && t.b.high > 1 {
+        let (a, b) = (t.b.cell.refs[0].to_u64(), if both { t.b.cell.refs[1].to_u64() } else { 0 })
+        if way == GLOBAL && h.global_kind[a] != MOVES || (way == GLOBAL_GLOBAL && h.global_kind[a] != MOVES && h.global_kind[b] != MOVES) { return }
+    }
+    for i in 0..(if j.film.two_filters { 2u64 } else { 1 }) {
+        let state = t.filter_state(i)
+        t.b.cell.filters[i] = s.read(mut t.odds, INTERP_FILTER + state * 4, 3).to_u8()
+    }
+    if !j.film.two_filters { t.b.cell.filters[1] = t.b.cell.filters[0] }
+}
+
+fn Tile.filter_state(t: Tile, i: u64) -> u64 {
+    let ref = t.b.cell.refs[0]
+    let (a, l) = (t.b.refs_above, t.b.refs_before)
+    let above = if t.b.up[0] && (a[0] == ref || a[1] == ref) { t.canvas.blocks[t.b.above].filters[i].to_u64() } else { 3 }
+    let left = if t.b.left[0] && (l[0] == ref || l[1] == ref) { t.canvas.blocks[t.b.before].filters[i].to_u64() } else { 3 }
+    (i * 2 + one(t.b.cell.refs[1] > 0)) * 4 + if left == above || above == 3 { left } else if left == 3 { above } else { 3 }
+}
+
+/// The moves of the block, from the likely ones (5.11.26).
+fn Tile.read_moves(mut t: Tile, mut s: Symbols, j: Job, both: bool) {
+    for i in 0..(if both { 2u64 } else { 1 }) {
+        let way = if t.b.copied { NEW } else if t.b.cell.way >= NEAREST_NEAREST { PAIRS[i][(t.b.cell.way - NEAREST_NEAREST).to_u64()] } else { t.b.cell.way }
+        let m = if way == GLOBAL { t.likely.global[i] } else { t.likely.moves[if way == NEAREST || (way == NEW && t.likely.n <= 1) { 0 } else { t.likely.taken }][i] }
+        if t.b.copied {
+            // A block that is here already: that of the square above, or to the left.
+            if m == [0, 0] { m = t.likely.moves[1][0] }
+            let n: u64 = if j.film.large { 32 } else { 16 }
+            if m == [0, 0] { m = if t.b.r < t.from_r + n { [0, 0 - (n.to_i32() * 4 + 256) * 8] } else { [0 - n.to_i32() * 32, 0] } }
+        }
+        if way == NEW {
+            let kind = s.read(mut t.odds, MV_JOINT + one(t.b.copied) * 5, 4)
+            if kind >= 2 { m[0] += t.read_way(mut s, j.head, 0) }
+            if kind & 1 == 1 { m[1] += t.read_way(mut s, j.head, 1) }
+        }
+        t.b.moves[i] = m
+    }
+}
+
+/// How far it is from the likely move, down (0) or across (1).
+fn Tile.read_way(mut t: Tile, mut s: Symbols, h: Head, i: u64) -> i32 {
+    let k = one(t.b.copied) * 2 + i
+    let below = s.is(mut t.odds, MV_SIGN + k * 3)
+    let group = s.read(mut t.odds, MV_CLASS + k * 12, 11)
+    let (v, from): (u64, u64) = (0, 0)
+    if group == 0 { v = one(s.is(mut t.odds, MV_CLASS0_BIT + k * 3)) } else {
+        from = 2u64 << (group + 2)
+        for b in 0..group { v |= one(s.is(mut t.odds, MV_BIT + (k * 10 + b) * 3)) << b }
+    }
+    let part = if h.whole { 3 } else { s.read(mut t.odds, if group == 0 { MV_CLASS0_FR + (k * 2 + v) * 5 } else { MV_FR + k * 5 }, 4) }
+    let last = !h.fine || s.is(mut t.odds, (if group == 0 { MV_CLASS0_HP } else { MV_HP }) + k * 3)
+    let all = (from + (v << 3 | part << 1 | one(last)) + 1).to_i32()
+    if below { 0 - all } else { all }
+}
+
+/// How predictions are mixed (5.11.27 to 5.11.33).
+fn Tile.read_mix(mut t: Tile, mut s: Symbols, j: Job, both: bool) {
+    t.b.cell.even = 1
+    if t.b.cell.silent { return }
+    let h = j.head
+    let size = t.b.cell.size.to_u64()
+    if j.film.mixes_inside && !both && size >= S8X8 && size <= S32X32 {
+        let group = SIZE_GROUP[size].to_u64() - 1
+        if s.is(mut t.odds, INTER_INTRA + group * 3) {
+            t.b.mix.inside = .Some(s.read(mut t.odds, INTER_INTRA_MODE + group * 5, 4).to_u8())
+            t.b.cell.refs[1] = 0
+            t.b.mix.kind = SMOOTHLY
+            if s.is(mut t.odds, WEDGE_INTER_INTRA + size * 3) {
+                t.b.mix.kind = SHAPED
+                t.b.mix.shape = s.read(mut t.odds, WEDGE_INDEX + size * 17, 16)
+            }
+            return
+        }
+    }
+    if !both {
+        t.b.mix.motion = t.read_motion(mut s, j)
+        return
+    }
+    if j.film.has_masks {
+        let state = t.masks_state(t.b.up[0], t.b.refs_above, t.b.above) + t.masks_state(t.b.left[0], t.b.refs_before, t.b.before)
+        t.b.cell.grouped = one(s.is(mut t.odds, COMP_GROUP_IDX + least(state, 5) * 3)).to_u8()
+    }
+    if t.b.cell.grouped == 0 {
+        if !j.film.by_distance { return }
+        let (a, b) = (size_of(j.film.apart(h.orders[t.b.cell.refs[0].to_u64()], h.order)), size_of(j.film.apart(h.orders[t.b.cell.refs[1].to_u64()], h.order)))
+        let state = (if a == b { 3u64 } else { 0 }) + t.even_state(t.b.up[0], t.b.refs_above, t.b.above) + t.even_state(t.b.left[0], t.b.refs_before, t.b.before)
+        if !s.is(mut t.odds, COMPOUND_IDX + state * 3) {
+            t.b.cell.even = 0
+            t.b.mix.kind = DISTANT
+        }
+        return
+    }
+    t.b.mix.kind = if WEDGE_BITS[size] == 0 || s.is(mut t.odds, COMPOUND_TYPE + size * 3) { DIFFERENT } else { SHAPED }
+    if t.b.mix.kind == SHAPED { t.b.mix.shape = s.read(mut t.odds, WEDGE_INDEX + size * 17, 16) }
+    t.b.mix.turned = s.number(1) == 1
+}
+
+/// What a block next to it adds to the odds that count for masks, and for an even mix.
+fn Tile.masks_state(t: Tile, there: bool, refs: [i8; 2], k: u64) -> u64 { if !there { 0 } else if refs[1] > 0 { t.canvas.blocks[k].grouped.to_u64() } else if refs[0] == 7 { 3 } else { 0 } }
+
+fn Tile.even_state(t: Tile, there: bool, refs: [i8; 2], k: u64) -> u64 { if !there { 0 } else if refs[1] > 0 { t.canvas.blocks[k].even.to_u64() } else { one(refs[0] == 7) } }
+
+/// Whether it overlaps with its neighbours, or is bent.
+fn Tile.read_motion(mut t: Tile, mut s: Symbols, j: Job) -> u8 {
+    let h = j.head
+    let size = t.b.cell.size.to_u64()
+    let ref = t.b.cell.refs[0].to_u64()
+    if !h.motions || t.b.wide == 1 || t.b.high == 1 { return ALIKE }
+    if !h.whole && t.b.cell.way == GLOBAL && h.global_kind[ref] > MOVES { return ALIKE }
+    if !t.has_others(h) { return ALIKE }
+    t.find_samples(h)
+    if h.whole || t.likely.n_samples == 0 || !h.bends || !j.scale_of(ref).same() { return if s.is(mut t.odds, USE_OBMC + size * 3) { OVERLAPS } else { ALIKE } }
+    s.read(mut t.odds, MOTION_MODE + size * 4, 3).to_u8()
+}

@@ -1,0 +1,149 @@
+/// Adds film grain to pictures that are shown (7.18.3).
+///
+/// Ported from `crates/av1/src/grain.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Noise is made once, as 73 lines of 82 samples, and then taken from there by blocks of 34 x 34.
+const NOISE_WIDE: u64 = 82
+const NOISE_HIGH: u64 = 73
+const PIECE: u64 = 34
+
+struct Chance { state: u32 }
+
+/// The next `n` bits by chance (7.18.3.2).
+@inline
+fn Chance.next(mut c: Chance, n: u32) -> u64 {
+    let r = c.state
+    c.state = r >> 1 | ((r ^ r >> 1 ^ r >> 3 ^ r >> 12) & 1) << 15
+    (c.state >> (16 - n) & ((1u32 << n) - 1)).to_u64()
+}
+
+@inline
+fn rounded(v: i32, n: u32) -> i32 { if n == 0 { v } else { (v + (1i32 << (n - 1).to_i32())) >> n.to_i32() } }
+
+/// Samples of the three planes without gaps, to which grain is added.
+struct Shot { wide: u64, high: u64, bits: u32, planes: [Vec<i16>; 3] }
+
+/// Two parts that lie over each other.
+@inline
+fn blend(old: i32, new: i32, by: (i32, i32), most: i32) -> i32 { clamp((old * by.0 + new * by.1 + 16) >> 5, -1 - most, most) }
+
+/// The noise of a plane before it is cut (7.18.3.3). That of a colour also depends on that of the brightness.
+fn Grain.noise(g: Grain, plane: u64, bits: u32, luma: [i32]) -> Vec<i32> {
+    let most = (128i32 << (bits - 8).to_i32()) - 1
+    let (wide, high) = if plane == 0 { (NOISE_WIDE, NOISE_HIGH) } else { (44u64, 38u64) }
+    let c = Chance { state: g.seed ^ [0u32, 0xB524, 0x49D8][plane] }
+    let out = std.Vec.filled(NOISE_WIDE * NOISE_HIGH, 0i32)
+    if g.counts[plane] > 0 || (plane > 0 && g.from_luma) { for y in 0..high { for x in 0..wide { out[y * NOISE_WIDE + x] = rounded(GAUSSIAN_SEQUENCE[c.next(11)].to_i32(), 12 - bits + g.less) } } }
+    let (lag, parts) = (g.lag, g.parts[plane])
+    for y in 3..high {
+        for x in 3..wide - 3 {
+            let (sum, i) = (0i32, 0u64)
+            for r in 0..lag + 1 {
+                for k in 0..(if r == lag { lag } else { 2 * lag + 1 }) {
+                    sum += out[(y + r - lag) * NOISE_WIDE + x + k - lag] * parts[i]
+                    i += 1
+                }
+            }
+            if plane > 0 && g.counts[0] > 0 {
+                let at = (2 * y - 3) * NOISE_WIDE + 2 * x - 3
+                sum += rounded(luma[at] + luma[at + 1] + luma[at + NOISE_WIDE] + luma[at + NOISE_WIDE + 1], 2) * parts[i]
+            }
+            out[y * NOISE_WIDE + x] = clamp(out[y * NOISE_WIDE + x] + rounded(sum, g.part_shift), -1 - most, most)
+        }
+    }
+    out
+}
+
+/// How much grain each value gets (7.18.3.4).
+fn Grain.curve(g: Grain, plane: u64, bits: u32) -> Vec<i32> {
+    let p = if g.from_luma { 0 } else { plane }
+    let n = g.counts[p]
+    // One more, so that there is always a next one.
+    let v = std.Vec.filled(257, 0i32)
+    if n > 0 {
+        for i in 0..g.places[p][0].to_u64() { v[i] = g.heights[p][0].to_i32() }
+        for i in 0..n - 1 {
+            let (from, wide) = (g.places[p][i].to_u64(), g.places[p][i + 1].to_i32() - g.places[p][i].to_i32())
+            if wide <= 0 { continue }
+            let by = (g.heights[p][i + 1].to_i32() - g.heights[p][i].to_i32()) * ((65536 + (wide >> 1)) / wide)
+            for x in 0..wide { v[from + x.to_u64()] = g.heights[p][i].to_i32() + ((x * by + 32768) >> 16) }
+        }
+        for i in g.places[p][n - 1].to_u64()..257 { v[i] = g.heights[p][n - 1].to_i32() }
+    }
+    let shift = bits - 8
+    let out = std.Vec.filled(1u64 << bits.to_u64(), 0i32)
+    for i in 0..out.len() {
+        let k = i >> shift.to_u64()
+        out[i] = if shift == 0 { v[k] } else { v[k] + rounded((v[k + 1] - v[k]) * (i & ((1u64 << shift.to_u64()) - 1)).to_i32(), shift) }
+    }
+    out
+}
+
+/// The noise for the 32 lines `number` of the picture and 2 more, for each plane (7.18.3.5).
+fn Grain.stripe(g: Grain, noise: [Vec<i32>; 3], number: u64, wide: u64, most: i32) -> [Vec<i32>; 3] {
+    let step = wide + 64
+    let out: [Vec<i32>; 3] = [std.Vec.filled(PIECE * step, 0i32), std.Vec.filled(PIECE * step, 0i32), std.Vec.filled(PIECE * step, 0i32)]
+    let c = Chance { state: g.seed ^ ((number * 37 + 178 & 255) << 8).to_u32() ^ (number * 173 + 105 & 255).to_u32() }
+    let x: u64 = 0
+    while x < wide {
+        let r = c.next(8)
+        for p in 0..3u64 {
+            let half = half_of(p)
+            let from = if p == 0 { (9 + 2 * (r & 15)) * NOISE_WIDE + 9 + 2 * (r >> 4) } else { (6 + (r & 15)) * NOISE_WIDE + 6 + (r >> 4) }
+            for y in 0..PIECE >> half {
+                for k in 0..PIECE >> half {
+                    let (v, to) = (noise[p][from + y * NOISE_WIDE + k], y * step + (x >> half) + k)
+                    if g.overlaps && x > 0 && k < 2 >> half { v = blend(out[p][to], v, if p > 0 { (23, 22) } else if k == 0 { (27, 17) } else { (17, 27) }, most) }
+                    out[p][to] = v
+                }
+            }
+        }
+        x += 32
+    }
+    out
+}
+
+/// Adds the grain, 32 lines after the other. `matrix` is how the samples make colours.
+fn Shot.add(mut s: Shot, g: Grain, matrix: u8) {
+    let more = (s.bits - 8).to_i32()
+    let most = (128i32 << more) - 1
+    let luma = g.noise(0, s.bits, [])
+    let (blue, red) = (g.noise(1, s.bits, luma), g.noise(2, s.bits, luma))
+    let noise = [move luma, move blue, move red]
+    let curves = [g.curve(0, s.bits), g.curve(1, s.bits), g.curve(2, s.bits)]
+    let full = (256i32 << more) - 1
+    let (low, high) = if g.narrow { (16i32 << more, [235i32 << more, if matrix == 0 { 235i32 << more } else { 240i32 << more }]) } else { (0i32, [full, full]) }
+    let before: [Vec<i32>; 3] = [[], [], []]
+    let by = std.Vec.filled(s.wide + 1, 0i32)
+    for number in 0..(s.high + 31) / 32 {
+        let now = g.stripe(noise, number, s.wide, most)
+        // The brightness comes last, as the colours need it without grain.
+        for p in [1u64, 2, 0] {
+            if g.counts[p] == 0 && !(p > 0 && g.from_luma) { continue }
+            let half = half_of(p)
+            let (wide, step, n) = ((s.wide + half) >> half, s.wide + 64, 32u64 >> half)
+            for y in 0..least(n, ((s.high + half) >> half) - number * n) {
+                let line = (number * n + y) * wide
+                if g.overlaps && number > 0 && y < 2 >> half { for x in 0..wide { now[p][y * step + x] = blend(before[p][(y + n) * step + x], now[p][y * step + x], if p > 0 { (23, 22) } else if y == 0 { (27, 17) } else { (17, 27) }, most) } }
+                // Which value counts for how much grain there is.
+                if p == 0 { for x in 0..wide { by[x] = s.planes[0][line + x].to_i32() } } else {
+                    let at = 2 * (number * n + y) * s.wide
+                    for x in 0..s.wide / 2 { by[x] = (s.planes[0][at + 2 * x].to_i32() + s.planes[0][at + 2 * x + 1].to_i32() + 1) >> 1 }
+                    if s.wide & 1 == 1 { by[wide - 1] = s.planes[0][at + s.wide - 1].to_i32() }
+                    let m = g.mix[p - 1]
+                    if !g.from_luma { for x in 0..wide { by[x] = clamp((by[x] * (m[1] - 128) + s.planes[p][line + x].to_i32() * (m[0] - 128) >> 6) + ((m[2] - 256) << more), 0, full) } }
+                }
+                add_line(mut s.planes[p][line..line + wide], curves[p], by, now[p][y * step..y * step + wide], g.shift, low, high[half])
+            }
+        }
+        before = move now
+    }
+}
+
+/// Adds grain to a line, by the values in `by`.
+@overflow(wrap)
+fn add_line(mut d: [i16], curve: [i32], by: [i32], noise: [i32], shift: u32, low: i32, high: i32) {
+    let (half, down, n) = (1i32 << (shift - 1).to_i32(), shift.to_i32(), noise.len())
+    for x in 0..n { d[x] = clamp(d[x].to_i32() + ((curve[by[x].to_u64()] * noise[x] + half) >> down), low, high).to_i16() }
+}

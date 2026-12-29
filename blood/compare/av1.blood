@@ -1,0 +1,58 @@
+/// The other half is `crates/av1/examples/av1.rs`.
+namespace compare.av1
+
+fn hash(p: av1.Plane) -> u32 {
+    let s: u32 = 7
+    match p {
+        .Small { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+        .Large { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+    }
+    s
+}
+
+fn put(mut o: std.bytes.Bytes, pictures: Vec<av1.Picture>) {
+    for p in pictures {
+        o.push_str("${p.width} ${p.height} ${p.bits} ${p.pts} ${p.primaries} ${p.curve} ${p.matrix} ${if p.full_range { 1u32 } else { 0 }} ${hash(p.y)} ${hash(p.u)} ${hash(p.v)}\n")
+    }
+}
+
+fn run(d: [u8], threads: u64, timed: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let o = std.bytes.Bytes.new()
+    let r = std.bytes.Reader.new(d)
+    let decoder = av1.Decoder.new(threads)
+    let (n, count) = (0i64, 0u64)
+    let from = std.perf.now_ns()
+    while r.u32_be() is .Some(size) {
+        let .Some(x) = r.take(size.to_u64()) else { break }
+        let body = x[1..]
+        let pictures: Vec<av1.Picture> = []
+        if x[0] == 0 {
+            decoder = av1.Decoder.new(threads)
+            n = 0
+            o.push_str("new\n")
+        } else if x[0] == 1 {
+            n += 1
+            match try decoder.decode(body, n * 1000) {
+                .Ok(p) => pictures = move p
+                .Err(e) => o.push_str("${e.message()}\n")
+            }
+        } else {
+            match try decoder.flush() {
+                .Ok(p) => pictures = move p
+                .Err(e) => o.push_str("${e.message()}\n")
+            }
+        }
+        count += pictures.len()
+        if !timed { put(mut o, pictures) }
+    }
+    if timed { std.sys.Stdio.eprintln("$count pictures in ${(std.perf.now_ns() - from) / 1000} us") } else { std.sys.Stdio.write_out(o)? }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let d = std.sys.Fs.read(args[1])?
+        let threads = std.text.parse_u64(args[2]) ?? 1
+        for _ in 0..(if args[0] == "time" { 5u64 } else { 1u64 }) { run(d, threads, args[0] == "time")? }
+    }
+}

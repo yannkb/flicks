@@ -1,0 +1,238 @@
+/// Widens pictures that were decoded narrower (7.16), and brings back what got lost by units of samples (7.17).
+///
+/// Ported from `crates/av1/src/restoration.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Widens the lines of a plane of `h.wide` samples to `h.width`.
+@overflow(wrap)
+fn widen_lines(h: Head, bits: u32, plane: u64, d: [i16], step: u64, mut out: [i16], line: u64) {
+    let half = half_of(plane)
+    let (from, to, high) = (((h.wide.to_u64() + half) >> half).to_i64(), ((h.width.to_u64() + half) >> half).to_i64(), (h.height.to_u64() + half) >> half)
+    let by = ((from << 14) + to / 2) / to
+    let wrong = to * by - (from << 14)
+    let first = ((0 - ((to - from) << 13) + to / 2) / to + 128 - wrong / 2) & 16383
+    let last = (h.cols * 4 >> half) - 1
+    let most = (1u32 << bits).to_i32() - 1
+    // A line with its first and last samples repeated.
+    let m = std.Vec.filled(last + 40, 0i16)
+    for y in 0..high {
+        for i in 0..16u64 { m[i] = d[y * step] }
+        std.slice.copy_from(mut m[16..17 + last], d[y * step..y * step + last + 1])
+        for i in 17 + last..last + 40 { m[i] = d[y * step + last] }
+        for x in 0..to.to_u64() {
+            let at = first + x.to_i64() * by - 16384
+            let i = std.num.clamp<i64>((at >> 14) + 13, 0, last.to_i64() + 32).to_u64()
+            let sum = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(std.simd.i16x8.load_slice(m, i), std.simd.i16x8.load_slice(UPSCALE_FILTER, ((at & 16383) >> 8).to_u64() * 8)))
+            out[y * line + x] = clamp((sum + 64) >> 7, 0, most).to_i16()
+        }
+    }
+}
+
+/// How many units a plane has across or down.
+fn units_of(unit: u64, size: u64) -> u64 { most((size + unit / 2) / unit, 1) }
+
+/// Lines of samples with 8 more on both sides, and room to work with.
+struct Bench {
+    wide: u64
+    step: u64
+    /// From 3 lines above to 3 below.
+    lines: Vec<i16>
+    half: Vec<i16>
+    /// Sums of samples and their squares, then how much a sample and the mean around it count.
+    sums: Vec<i32>
+    squares: Vec<i32>
+    own: Vec<i32>
+    mean: Vec<i32>
+    /// Two versions with less noise.
+    smooth: [Vec<i32>; 2]
+    /// How much a sample counts by how much those around it differ.
+    counts: [i32; 256]
+}
+
+fn Bench.new(wide: u64) -> Bench {
+    let step = wide + 32
+    let n = step * 72
+    let counts: [i32; 256] = [1; 256]
+    for i in 1..255i32 { counts[i.to_u64()] = ((i << 8) + i / 2) / (i + 1) }
+    counts[255] = 256
+    Bench { wide, step, lines: std.Vec.filled(n, 0i16), half: std.Vec.filled(n, 0i16), sums: std.Vec.filled(n, 0i32), squares: std.Vec.filled(n, 0i32), own: std.Vec.filled(n, 0i32), mean: std.Vec.filled(n, 0i32), smooth: [std.Vec.filled(n, 0i32), std.Vec.filled(n, 0i32)], counts }
+}
+
+/// Restores band `i` of a plane into `out`. `old` are the samples before strokes were smoothed, `new` those after.
+fn restore_band(j: Job, units: [Unit], plane: u64, old: [i16], new: [i16], step: u64, i: u64, mut out: [i16]) {
+    let h = j.head
+    let half = half_of(plane)
+    let (wide, high) = ((h.width.to_u64() + half) >> half, (h.height.to_u64() + half) >> half)
+    let (from, unit, across) = (i * BAND >> half, h.unit[plane], j.units[plane][1])
+    if from >= high { return }
+    let b = Bench.new(wide)
+    // Stripes of 64 lines start 8 lines above the bands. Others of their lines come from before the strokes, and at most 2.
+    let (y, next) = (from, from + (56u64 >> half))
+    while y < least(high, from + (BAND >> half)) {
+        let to = least(high, next)
+        let stripe = (y + (8u64 >> half)) / (BAND >> half)
+        let first = (stripe * BAND >> half).to_i64() - (8i64 >> half.to_i64())
+        let last = first + (BAND >> half).to_i64() - 1
+        for k in 0..to - y + 6 {
+            let at = std.num.clamp<i64>(y.to_i64() + k.to_i64() - 3, 0, high.to_i64() - 1)
+            let line = k * b.step
+            if at < first { copy_line(mut b.lines, line, old, std.num.max<i64>(first - 2, at).to_u64() * step, wide) } else if at > last { copy_line(mut b.lines, line, old, std.num.min<i64>(last + 2, at).to_u64() * step, wide) } else { copy_line(mut b.lines, line, new, at.to_u64() * step, wide) }
+        }
+        let row = least(j.units[plane][0] - 1, (y + (8u64 >> half)) / unit)
+        for k in 0..across {
+            let u = units[row * across + k]
+            let (x, end) = (k * unit, if k + 1 == across { wide } else { (k + 1) * unit })
+            if u.kind == WIENER { b.filter(u, x, end, to - y, j.film.bits, mut out, (y - from) * step, step) } else if u.kind == GUIDED { b.guide(u, x, end, to - y, j.film.bits, mut out, (y - from) * step, step) }
+        }
+        y = to
+        next = from + (BAND >> half)
+        if to == high { break }
+    }
+}
+
+fn copy_line(mut out: [i16], to: u64, d: [i16], from: u64, wide: u64) {
+    std.slice.copy_from(mut out[to + 8..to + 8 + wide], d[from..from + wide])
+    for i in 0..4u64 {
+        out[to + 4 + i] = d[from]
+        out[to + 8 + wide + i] = d[from + wide - 1]
+    }
+}
+
+/// Sums of 7 samples that are `by` apart, the outer ones with the same weights.
+@inline
+@overflow(wrap)
+fn sums_of_7(d: [i16], at: u64, by: u64, f: [i32; 4]) -> simd<i32, 8> {
+    let s = wide_of_8(d, at + 3 * by) * all(f[3])
+    for i in 0..3u64 { s = s + (wide_of_8(d, at + i * by) + wide_of_8(d, at + (6 - i) * by)) * all(f[i]) }
+    s
+}
+
+@inline
+fn wide_of_8(d: [i16], at: u64) -> simd<i32, 8> { std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(d, at)) }
+
+@inline
+fn bounded(v: simd<i32, 8>, low: i32, high: i32) -> simd<i32, 8> { std.simd.i32x8.min(std.simd.i32x8.max(v, all(low)), all(high)) }
+
+/// Filters `high` lines of a unit from column `x` to `end`, with the same 7 weights in both orders (7.17.4).
+@overflow(wrap)
+fn Bench.filter(mut b: Bench, u: Unit, x: u64, end: u64, high: u64, bits: u32, mut out: [i16], to: u64, step: u64) {
+    let f: [[i32; 4]; 2] = [[0; 4]; 2]
+    for i in 0..2u64 {
+        f[i][3] = 128
+        for k in 0..3u64 {
+            f[i][k] = u.wiener[i][k].to_i32()
+            f[i][3] = f[i][3] - 2 * f[i][k]
+        }
+    }
+    let low = 0 - (1i32 << (bits + 3).to_i32())
+    let most = (1u32 << bits).to_i16() - 1
+    let c = x
+    while c < end {
+        for r in 0..high + 6 {
+            let at = r * b.step + c + 5
+            let (v, w) = (sums_of_7(b.lines, at, 1, f[1]), sums_of_7(b.lines, at + 8, 1, f[1]))
+            std.simd.i16x16.store_slice(narrow(bounded((v + all(4)) >> all(3), low, -1 - 4 * low + low), bounded((w + all(4)) >> all(3), low, -1 - 4 * low + low)), mut b.half, r * b.step + c)
+        }
+        for r in 0..high {
+            let at = r * b.step + c
+            let (v, w) = (sums_of_7(b.half, at, b.step, f[0]), sums_of_7(b.half, at + 8, b.step, f[0]))
+            let v = narrow(bounded((v + all(1024)) >> all(11), 0, most.to_i32()), bounded((w + all(1024)) >> all(11), 0, most.to_i32()))
+            put(v, mut out, to + r * step + c, end - c)
+        }
+        c = c + 16
+    }
+}
+
+/// Mixes samples with means of those around them, that count more where these differ less (7.17.3).
+@overflow(wrap)
+fn Bench.guide(mut b: Bench, u: Unit, x: u64, end: u64, high: u64, bits: u32, mut out: [i16], to: u64, step: u64) {
+    let set = u.set.to_u64() * 4
+    for k in 0..2u64 { if SGR_PARAMS[set + 2 * k] != 0 { b.calm(k, SGR_PARAMS[set + 2 * k].to_u64(), SGR_PARAMS[set + 2 * k + 1].to_i64(), x, end, high, bits) } }
+    let weights = [u.weights[0], 128 - u.weights[0] - u.weights[1]]
+    let most = (1u32 << bits).to_i32() - 1
+    for r in 0..high {
+        let c = x
+        while c < end {
+            let own = wide_of_8(b.lines, (r + 3) * b.step + 8 + c) << all(4)
+            let v = own * all(u.weights[1]) + all(1024)
+            for k in 0..2u64 { v = v + all(weights[k]) * (if SGR_PARAMS[set + 2 * k] != 0 { std.simd.i32x8.load_slice(b.smooth[k], r * b.step + c) } else { own }) }
+            let v = bounded(v >> all(11), 0, most)
+            put(narrow(v, v), mut out, to + r * step + c, least(end - c, 8))
+            c = c + 8
+        }
+    }
+}
+
+/// One version with less noise, by squares of 5x5 samples on every other line (`k` = 0) or of 3x3 (7.17.3).
+@overflow(wrap)
+fn Bench.calm(mut b: Bench, k: u64, reach: u64, noise: i64, x: u64, end: u64, high: u64, bits: u32) {
+    let step = b.step
+    let n = ((2 * reach + 1) * (2 * reach + 1)).to_i64()
+    let by = ((1i64 << 20) + n * n * noise / 2) / (n * n * noise)
+    let share = ((4096 + n / 2) / n).to_i32()
+    let shift = (bits - 8).to_i32()
+    let (once, twice) = (if shift == 0 { 0 } else { 1i32 << (shift - 1) }, if shift == 0 { 0 } else { 1i32 << (2 * shift - 1) })
+    // Columns count from one before the unit on.
+    for r in 0..high + 6 {
+        let c = x
+        while c < end + 2 {
+            let (sum, square) = (all(0), all(0))
+            for i in 0..2 * reach + 1 {
+                let v = wide_of_8(b.lines, r * step + 7 + c + i - reach)
+                sum = sum + v
+                square = square + v * v
+            }
+            std.simd.i32x8.store_slice(sum, mut b.sums, r * step + c)
+            std.simd.i32x8.store_slice(square, mut b.squares, r * step + c)
+            c = c + 8
+        }
+    }
+    // Lines too. Of 5x5 squares only those around odd lines are needed.
+    let r: u64 = 0
+    while r < high + 2 {
+        let c = x
+        while c < end + 2 {
+            let (sum, square) = (all(0), all(0))
+            for i in 0..2 * reach + 1 {
+                sum = sum + std.simd.i32x8.load_slice(b.sums, (r + 2 + i - reach) * step + c)
+                square = square + std.simd.i32x8.load_slice(b.squares, (r + 2 + i - reach) * step + c)
+            }
+            let mean = (sum + all(once)) >> all(shift)
+            let p = std.simd.i32x8.to_array(std.simd.i32x8.max(((square + all(twice)) >> all(2 * shift)) * all(n.to_i32()) - mean * mean, all(0)))
+            let own: [i32; 8] = [0; 8]
+            for i in 0..8u64 { own[i] = b.counts[least((p[i].to_u64() * by.to_u64() + 524288) >> 20, 255)] }
+            let own = std.simd.i32x8.from_array(own)
+            std.simd.i32x8.store_slice(own, mut b.own, r * step + c)
+            std.simd.i32x8.store_slice(((all(256) - own) * sum * all(share) + all(2048)) >> all(12), mut b.mean, r * step + c)
+            c = c + 8
+        }
+        r = r + if k == 0 { 2 } else { 1 }
+    }
+    for r in 0..high {
+        let c = x
+        while c < end {
+            let at = r * step + c
+            let wide_of_own = wide_of_8(b.lines, (r + 3) * step + 8 + c)
+            let (a, m, last) = if k == 1 { (weigh_9(b.own, at, step), weigh_9(b.mean, at, step), 9i32) } else if r & 1 == 0 { (weigh_3(b.own, at) + weigh_3(b.own, at + 2 * step), weigh_3(b.mean, at) + weigh_3(b.mean, at + 2 * step), 9i32) } else { (weigh_3(b.own, at + step), weigh_3(b.mean, at + step), 8i32) }
+            std.simd.i32x8.store_slice((a * wide_of_own + m + all(1i32 << (last - 1))) >> all(last), mut b.smooth[k], at)
+            c = c + 8
+        }
+    }
+}
+
+/// 3 numbers in a line, the middle one 6 times and the others 5 times.
+@inline
+@overflow(wrap)
+fn weigh_3(d: [i32], at: u64) -> simd<i32, 8> { std.simd.i32x8.load_slice(d, at + 1) * all(6) + (std.simd.i32x8.load_slice(d, at) + std.simd.i32x8.load_slice(d, at + 2)) * all(5) }
+
+/// 3 x 3 numbers, those in the corners 3 times and the others 4 times.
+@inline
+@overflow(wrap)
+fn weigh_9(d: [i32], at: u64, step: u64) -> simd<i32, 8> {
+    let (corners, others) = (all(0), std.simd.i32x8.load_slice(d, at + step + 1))
+    for i in 0..2u64 {
+        corners = corners + std.simd.i32x8.load_slice(d, at + 2 * i * step) + std.simd.i32x8.load_slice(d, at + 2 * i * step + 2)
+        others = others + std.simd.i32x8.load_slice(d, at + 2 * i * step + 1) + std.simd.i32x8.load_slice(d, at + step + 2 * i)
+    }
+    corners * all(3) + others * all(4)
+}

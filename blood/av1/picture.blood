@@ -1,0 +1,305 @@
+/// Makes one picture: its tiles first, then what goes over all of it (7.4 and 7.9), and what later pictures need of it (7.19).
+///
+/// Ported from `crates/av1/src/{decoder,state,postfilter}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Moves of this size and more aren't kept for later pictures.
+const FAR: i32 = 4096
+/// In place of a kind of a unit that a tile doesn't have.
+const NOT_HERE: u8 = 255
+
+/// A worker, with room that it uses again.
+struct Work {
+    job: Vec<Job> = []
+    tiles: Vec<Tile> = []
+    canvas: Canvas
+    /// Planes that nothing needs any more.
+    spare: Vec<Vec<Vec<i16>>> = []
+    /// What it made.
+    frame: Frame = Frame {}
+}
+
+fn Work.new() -> Work { Work { canvas: Canvas.new() } }
+
+/// Three planes for so many samples, with anything in them.
+fn Work.planes(mut w: Work, wide: u64, high: u64) -> Vec<Vec<i16>> {
+    let out = try { w.spare.pop()? } catch { _ => [] }
+    while out.len() < 3 { out.push([]) }
+    for p in 0..3u64 { if out[p].len() != room_of(wide, high, p) { out[p] = std.Vec.filled(room_of(wide, high, p), 0i16) } }
+    out
+}
+
+/// Decodes its picture. `all`: with all threads.
+fn Work.decode(mut w: Work, frames: [Frame], all: bool) needs { std.tasks.Tasks } {
+    let j = try { w.job.pop()? } catch { _ => return }
+    let h = j.head
+    let wrong: Option<Error> = try {
+        j.prepare(frames)?
+        .None
+    } catch { e => .Some(e.clone()) }
+    w.frame = Frame { done: true, error: wrong, wide: h.width.to_u64(), high: h.height.to_u64(), bits: j.film.bits, cols: h.cols, rows: h.rows, look: Look { primaries: j.film.primaries, curve: j.film.curve, matrix: j.film.matrix, full_range: j.film.full_range } }
+    if w.frame.error is .Some(_) { return }
+    w.canvas.planes = w.planes(h.cols * 4, h.rows * 4)
+    w.canvas.start(0, 0, h.cols, h.rows)
+    w.canvas.prepare(j, LEAVE)
+    let odds = w.read_tiles(j, frames, all)
+    for t in w.tiles { if t.unfit { w.frame.error = .Some(invalid("reference frame size")) } }
+    if w.frame.error is .Some(_) { return }
+    w.frame.odds = if h.keeps_odds { move odds } else { j.odds.clone() }
+    w.finish(j, all)
+    w.keep(move j)
+}
+
+/// Sets up what tiles need from the pictures before.
+fn Job.prepare(mut j: Job, frames: [Frame]) fails { Error } {
+    let used = [false; 8]
+    if !j.head.alone { for i in j.head.refs { used[i] = true } }
+    for i in 0..8u64 {
+        if !used[i] { continue }
+        let .Some(at) = j.refs[i] else { fail invalid("missing reference frame") }
+        if frames[at].error is .Some(e) { fail e.clone() }
+        if frames[at].bits != j.film.bits { fail invalid("reference frame format differs from the current frame") }
+    }
+    let (rows, cols) = (j.head.rows, j.head.cols)
+    let before: Option<u64> = if j.head.first == NOBODY { .None } else { j.refs[j.head.refs[j.head.first]] }
+    if j.head.segments.on { j.segments = std.Vec.filled(rows * cols, 0u8) }
+    if before is .Some(at) {
+        if j.head.segments.on && frames[at].cols == cols && frames[at].rows == rows && frames[at].segments.len() == rows * cols { std.slice.copy_from(mut j.segments[..], frames[at].segments) }
+        j.odds = frames[at].odds.clone()
+        forget_counts(mut j.odds)
+    } else { j.odds = start_odds(j.head.step) }
+    if j.head.old_moves { j.find_old_moves(frames) }
+}
+
+fn Canvas.prepare(mut c: Canvas, j: Job, kind: u8) {
+    reset(mut c.strengths, j.squares * ((j.head.rows + 15) / 16), -1i8)
+    for p in 0..3u64 { c.units[p] = std.Vec.filled(j.units[p][0] * j.units[p][1], Unit { kind }) }
+}
+
+/// Decodes the tiles, and gives the odds after the one whose odds are kept.
+fn Work.read_tiles(mut w: Work, j: Job, frames: [Frame], all: bool) -> Vec<u16> needs { std.tasks.Tasks } {
+    let n = j.parts.len()
+    let h = j.head
+    let odds: Vec<u16> = []
+    // One picture with very many tiles doesn't make them stay.
+    if w.tiles.len() > most(n, 64) { w.tiles.truncate(most(n, 64)) }
+    let together = all && n > 1 && !h.copies
+    while w.tiles.len() < (if together { n } else { 1 }) { w.tiles.push(Tile.new()) }
+    for t in mut w.tiles { t.unfit = false }
+    if !together {
+        w.tiles[0].canvas = std.mem.replace(mut w.canvas, Canvas.new())
+        for part in j.parts {
+            w.tiles[0].decode(j, frames, part)
+            if part.number == h.best { odds = w.tiles[0].odds.clone() }
+        }
+        w.canvas = std.mem.replace(mut w.tiles[0].canvas, Canvas.new())
+        return odds
+    }
+    std.tasks.par_for_chunks_mut(mut w.tiles[0..n], 1) { i, mut t =>
+        let (row, col) = (j.parts[i].number / (h.columns.len() - 1), j.parts[i].number % (h.columns.len() - 1))
+        t[0].canvas.start(h.columns[col], h.lines[row], h.columns[col + 1] - h.columns[col], h.lines[row + 1] - h.lines[row])
+        t[0].canvas.prepare(j, NOT_HERE)
+        t[0].decode(j, frames, j.parts[i])
+    }
+    for i in 0..n {
+        w.canvas.add(w.tiles[i].canvas)
+        if j.parts[i].number == h.best { odds = w.tiles[i].odds.clone() }
+    }
+    odds
+}
+
+/// Adds a tile to the picture.
+fn Canvas.add(mut c: Canvas, t: Canvas) {
+    for p in 0..3u64 {
+        let half = half_of(p)
+        let wide = t.wide * 4 >> half
+        for y in 0..t.high * 4 >> half {
+            let (from, to) = (y * (t.step >> half), ((t.y * 4 >> half) + y) * (c.step >> half) + (t.x * 4 >> half))
+            std.slice.copy_from(mut c.planes[p][to..to + wide], t.planes[p][from..from + wide])
+        }
+        for i in 0..t.units[p].len() { if t.units[p][i].kind != NOT_HERE { c.units[p][i] = t.units[p][i] } }
+    }
+    let more = c.blocks.len().to_u32() - 1
+    for i in 1..t.blocks.len() { c.blocks.push(t.blocks[i]) }
+    for y in 0..t.high {
+        let (from, to) = (y * t.wide, (t.y + y) * c.wide + t.x)
+        for x in 0..t.wide { c.map[to + x] = if t.map[from + x] == 0 { 0 } else { t.map[from + x] + more } }
+        std.slice.copy_from(mut c.edges[0][to..to + t.wide], t.edges[0][from..from + t.wide])
+    }
+    for y in 0..t.high / 2 {
+        let (from, to) = (y * (t.wide / 2), (t.y / 2 + y) * (c.wide / 2) + t.x / 2)
+        std.slice.copy_from(mut c.edges[1][to..to + t.wide / 2], t.edges[1][from..from + t.wide / 2])
+    }
+    for i in 0..t.strengths.len() { if t.strengths[i] != -1 { c.strengths[i] = t.strengths[i] } }
+}
+
+/// What a step does with a band of a plane.
+@derive(Copy)
+struct Band { plane: u64, size: u64 }
+
+fn band_of(step: u64, plane: u64) -> Band { Band { plane, size: (step >> half_of(plane)) * (BAND >> half_of(plane)) } }
+
+/// Smooths edges and strokes, widens, and restores. The samples go to the frame.
+fn Work.finish(mut w: Work, j: Job, all: bool) needs { std.tasks.Tasks } {
+    let h = j.head
+    let (step, bits) = (w.canvas.step, j.film.bits)
+    if h.smooth.levels[0] != 0 || h.smooth.levels[1] != 0 {
+        w.canvas.set_levels(h)
+        let planes = std.mem.replace(mut w.canvas.planes, [])
+        let c = w.canvas
+        for p in 0..3u64 {
+            if p > 0 && h.smooth.levels[p + 1] == 0 { continue }
+            let half = half_of(p)
+            let size = band_of(step, p).size
+            if all { std.tasks.par_for_chunks_mut(mut planes[p][..], size) { i, mut d => c.smooth_band(h, bits, p, i, mut d) } } else { for i in 0..(h.rows * 4 + BAND - 1) / BAND { c.smooth_band(h, bits, p, i, mut planes[p][i * size..]) } }
+            let row = BAND / 4
+            while row * 4 < h.height.to_u64() {
+                c.smooth_row(h, bits, p, row, (row * 4 >> half) * (step >> half), mut planes[p])
+                row += BAND / 4
+            }
+        }
+        w.canvas.planes = move planes
+    }
+    let old = std.mem.replace(mut w.canvas.planes, [])
+    // Some pictures have no strokes to smooth.
+    let strokes = !h.exact && !h.copies && j.film.has_directions && h.strengths != [[[0; 2]; 8]; 2]
+    let new: Vec<Vec<i16>> = []
+    if strokes {
+        new = w.planes(h.cols * 4, h.rows * 4)
+        let c = w.canvas
+        for p in 0..3u64 {
+            let size = band_of(step, p).size
+            if all {
+                std.tasks.par_for_chunks_mut(mut new[p][..], size) { i, mut d =>
+                    std.slice.copy_from(mut d, old[p][i * size..i * size + d.len()])
+                    c.stroke_band(j, old, p, i, mut d)
+                }
+            } else {
+                std.slice.copy_from(mut new[p][..], old[p])
+                for i in 0..(h.rows * 4 + BAND - 1) / BAND { c.stroke_band(j, old, p, i, mut new[p][i * size..]) }
+            }
+        }
+    }
+    if h.widen > 8 {
+        old = w.widen(j, move old)
+        if strokes { new = w.widen(j, move new) }
+        step = step_of(h.width.to_u64())
+    }
+    if h.restore != [LEAVE; 3] {
+        let out = w.planes(h.width.to_u64(), if h.widen > 8 { h.height.to_u64() } else { h.rows * 4 })
+        for p in 0..3u64 {
+            let from = if strokes { new[p][..] } else { old[p][..] }
+            let size = band_of(step, p).size
+            let (line, units) = (step >> half_of(p), w.canvas.units[p][..])
+            if all {
+                std.tasks.par_for_chunks_mut(mut out[p][..], size) { i, mut d =>
+                    std.slice.copy_from(mut d, from[i * size..i * size + d.len()])
+                    if h.restore[p] != LEAVE { restore_band(j, units, p, old[p], from, line, i, mut d) }
+                }
+            } else {
+                std.slice.copy_from(mut out[p][..], from)
+                if h.restore[p] != LEAVE { for i in 0..(h.height.to_u64() + BAND - 1) / BAND { restore_band(j, units, p, old[p], from, line, i, mut out[p][i * size..]) } }
+            }
+        }
+        w.spare.push(std.mem.replace(mut old, move out))
+        if strokes { w.spare.push(move new) }
+    } else if strokes { w.spare.push(std.mem.replace(mut old, move new)) }
+    w.frame.step = step
+    w.frame.planes = move old
+}
+
+fn Work.widen(mut w: Work, j: Job, move d: Vec<Vec<i16>>) -> Vec<Vec<i16>> {
+    let (from, to) = (w.canvas.step, step_of(j.head.width.to_u64()))
+    let out = w.planes(j.head.width.to_u64(), j.head.height.to_u64())
+    for p in 0..3u64 { widen_lines(j.head, j.film.bits, p, d[p], from >> half_of(p), mut out[p], to >> half_of(p)) }
+    w.spare.push(move d)
+    out
+}
+
+/// Keeps the segments and moves of the blocks (7.19).
+fn Work.keep(mut w: Work, move j: Job) {
+    let h = j.head
+    let n = h.rows * h.cols
+    if h.segments.on && h.segments.given {
+        let out = std.Vec.filled(n, 0u8)
+        for i in 0..n { out[i] = w.canvas.blocks[w.canvas.map[i].to_u64()].segment }
+        w.frame.segments = move out
+    } else if h.segments.on { w.frame.segments = j.segments.clone() }
+    let earlier = [false; 8]
+    for i in 1..8u64 { earlier[i] = !h.alone && j.film.apart(h.orders[i], h.order) < 0 }
+    w.frame.moves = std.Vec.filled(n / 4, Move {})
+    w.frame.refs = std.Vec.filled(n / 4, -1i8)
+    if h.alone { return }
+    for r in 0..h.rows / 2 {
+        for c in 0..h.cols / 2 {
+            let k = w.canvas.map[(2 * r + 1) * h.cols + 2 * c + 1].to_u64()
+            for i in 0..2u64 {
+                let ref = w.canvas.blocks[k].refs[i]
+                let m = w.canvas.blocks[k].moves[i]
+                if ref > 0 && earlier[ref.to_u64()] && size_of(m.y.to_i32()) < FAR && size_of(m.x.to_i32()) < FAR {
+                    w.frame.moves[r * (h.cols / 2) + c] = m
+                    w.frame.refs[r * (h.cols / 2) + c] = ref
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- moves of other pictures (7.9)
+
+/// Finds where blocks go when they move on as they did in other pictures.
+fn Job.find_old_moves(mut j: Job, frames: [Frame]) {
+    let h = j.head.orders
+    let now = j.head.order
+    j.likely = std.Vec.filled(7 * (j.head.rows / 2) * (j.head.cols / 2), Move { y: NO_MOVE, x: NO_MOVE })
+    // The orders are those of the last picture, 4 of the ones in between, and the furthest one.
+    let last = j.head.refs[0]
+    if j.past[last].orders[7] != h[4] { j.follow(frames, 1, -1) }
+    let left: i32 = 1
+    for ref in [5u64, 6, 7] { if j.film.apart(h[ref], now) > 0 && (ref < 7 || left >= 0) && j.follow(frames, ref, 1) { left -= 1 } }
+    if left >= 0 { let _ = j.follow(frames, 2, -1) }
+}
+
+/// A move that took `whole` pictures, for `part` of them.
+@overflow(wrap)
+fn share_of(m: Move, part: i32, whole: i32) -> Move {
+    let by = clamp(part, -31, 31).to_i64() * DIV_MULT[std.num.min<i32>(whole, 31).to_u64()].to_i64()
+    let (y, x) = (away(m.y.to_i64() * by, 14), away(m.x.to_i64() * by, 14))
+    Move { y: std.num.clamp<i64>(y, -16383, 16383).to_i16(), x: std.num.clamp<i64>(x, -16383, 16383).to_i16() }
+}
+
+/// Where a place goes, if that isn't too far.
+fn moved_place(at: i32, by: i32, sign: i32, n: i32, far: i32) -> Option<i32> {
+    let base = at >> 3 << 3
+    let v = at + sign * (if by >= 0 { by >> 6 } else { 0 - ((0 - by) >> 6) })
+    if v < 0 || v >= n || v < base - far || v >= base + 8 + far { .None } else { .Some(v) }
+}
+
+/// Follows the moves of picture `ref`. Says whether it could.
+fn Job.follow(mut j: Job, frames: [Frame], ref: u64, sign: i32) -> bool {
+    let i = j.head.refs[ref - 1]
+    let p = j.past[i]
+    if p.rows != j.head.rows || p.cols != j.head.cols || p.kind == ALONE || p.kind == KEY { return false }
+    let at = j.refs[i] ?? 0
+    let (rows, cols) = (j.head.rows / 2, j.head.cols / 2)
+    let (away_from, after) = (j.film.apart(j.head.orders[ref], j.head.order), [0i32; 8])
+    for k in 1..8u64 { after[k] = j.film.apart(j.head.order, j.head.orders[k]) }
+    if size_of(away_from) > 31 { return true }
+    let took = [0i32; 8]
+    for k in 1..8u64 { took[k] = j.film.apart(j.head.orders[ref], p.orders[k]) }
+    for r in 0..rows {
+        for c in 0..cols {
+            let from = frames[at].refs[r * cols + c]
+            if from <= 0 { continue }
+            let time = took[from.to_u64()]
+            if time <= 0 || time > 31 { continue }
+            let m = frames[at].moves[r * cols + c]
+            let by = share_of(m, away_from * sign, time)
+            let (y, x) = (moved_place(r.to_i32(), by.y.to_i32(), sign, rows.to_i32(), 0), moved_place(c.to_i32(), by.x.to_i32(), sign, cols.to_i32(), 8))
+            let .Some(y) = y else { continue }
+            let .Some(x) = x else { continue }
+            for k in 1..8u64 { j.likely[((k - 1) * rows + y.to_u64()) * cols + x.to_u64()] = share_of(m, after[k], time) }
+        }
+    }
+    true
+}

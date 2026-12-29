@@ -1,0 +1,624 @@
+/// Reads the blocks of a tile (5.11), and has their samples made.
+///
+/// Ported from `crates/av1/src/{tile,tile/tx_size,tile/predict,tile/loop_restoration}.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Sizes of blocks.
+const S8X8: u64 = 3
+const S32X32: u64 = 9
+const S64X64: u64 = 12
+const S128X128: u64 = 15
+
+/// How a block is predicted from the same picture: the mean, from above, from the left, with an angle up to 8, smoothly,
+/// from the nearest side, or from the brightness.
+const MEAN: u64 = 0
+const FROM_ABOVE: u64 = 1
+const FROM_LEFT: u64 = 2
+const SMOOTH: u64 = 9
+const SMOOTH_DOWN: u64 = 10
+const SMOOTH_ACROSS: u64 = 11
+const FROM_LUMA: u64 = 13
+
+/// Cells of a block: 4x4 samples each.
+@inline
+fn wide_of(size: u64) -> u64 { 1u64 << MI_WIDTH_LOG2[size].to_u64() }
+
+@inline
+fn high_of(size: u64) -> u64 { 1u64 << MI_HEIGHT_LOG2[size].to_u64() }
+
+/// The size of its colours.
+@inline
+fn colour_size(size: u64) -> u64 { SUBSAMPLED_SIZE[size * 4 + 3].to_u64() }
+
+/// Transforms by the powers of two of their width and height after 4. 0 where there is none.
+const SHAPES: [u8; 25] = [0, 5, 13, 0, 0, 6, 1, 7, 15, 0, 14, 8, 2, 9, 17, 0, 16, 10, 3, 11, 0, 0, 18, 12, 4]
+
+/// Bytes of a tile.
+struct Part { number: u64, data: Vec<u8> }
+
+/// What all tiles of a picture need.
+struct Job {
+    film: Film
+    head: Head
+    /// What is known of the pictures in the 8 places, and where those are.
+    past: [Past; 8]
+    refs: [Option<u64>; 8]
+    /// Where the picture goes, and the time that came with its head.
+    at: u64 = 0
+    pts: i64 = 0
+    /// The odds that its tiles start with.
+    odds: Vec<u16> = []
+    /// The segments of the picture before, and moves that are likely by those of others: for each of the 7 pictures, one for
+    /// 8x8 samples.
+    segments: Vec<u8> = []
+    likely: Vec<Move> = []
+    /// Squares of 64x64 in a line, and units that are restored, down and across.
+    squares: u64 = 0
+    units: [[u64; 2]; 3] = [[0; 2]; 3]
+    parts: Vec<Part> = []
+}
+
+/// The block that is being read.
+@derive(Copy)
+struct Block {
+    r: u64 = 0
+    c: u64 = 0
+    /// Its size in cells.
+    wide: u64 = 0
+    high: u64 = 0
+    colours: bool = false
+    /// Whether there are blocks above and to the left, and the same for its colours.
+    up: [bool; 2] = [false; 2]
+    left: [bool; 2] = [false; 2]
+    cell: Cell = Cell {}
+    /// The blocks above and to the left.
+    above: u64 = 0
+    before: u64 = 0
+    refs_above: [i8; 2] = [0, -1]
+    refs_before: [i8; 2] = [0, -1]
+    exact: bool = false
+    copied: bool = false
+    angles: [i32; 2] = [0; 2]
+    /// Predicted by one of 5 filters, 4x2 samples after the other.
+    filtered: Option<u64> = .None
+    by_luma: [i32; 2] = [0; 2]
+    third_colours: [i16; 8] = [0; 8]
+    shape: u64 = 0
+    /// How far its brightness goes.
+    luma_end: (u64, u64)
+    /// Its moves, and the ones they were told from.
+    moves: [[i32; 2]; 2] = [[0; 2]; 2]
+    mix: Mix = Mix {}
+    bent: Option<[i32; 6]> = .None
+}
+
+struct Tile {
+    canvas: Canvas
+    odds: Vec<u16> = []
+    key_ways: Vec<u16> = []
+    /// Its first cells, and those after its last ones.
+    from_r: u64 = 0
+    to_r: u64 = 0
+    from_c: u64 = 0
+    to_c: u64 = 0
+    step: i32 = 0
+    levels: [i32; 4] = [0; 4]
+    /// Nothing of the square was read yet.
+    fresh: bool = false
+    last_weights: [[i32; 2]; 3] = [[0; 2]; 3]
+    last_wiener: [[[i32; 3]; 2]; 3] = [[[0; 3]; 2]; 3]
+    /// Which cells of the square are there, from one line above and one column to the left on.
+    done: [[u64; 36]; 3] = [[0; 36]; 3]
+    /// How large the numbers above and to the left were, and the sign of the first one: 1 below zero, 2 above.
+    size_above: [Vec<u8>; 3]
+    size_left: [[u8; 32]; 3] = [[0; 32]; 3]
+    sign_above: [Vec<u8>; 3]
+    sign_left: [[u8; 32]; 3] = [[0; 32]; 3]
+    guessed_above: Vec<u8> = []
+    guessed_left: [u8; 32] = [0; 32]
+    b: Block
+    likely: Likely = Likely {}
+    /// Which of its own colours each sample has, for the brightness and the colours, in lines of 64.
+    places: [Vec<u8>; 2]
+    numbers: Vec<i32>
+    sizes: Vec<u8>
+    eights: Vec<Eight>
+    half: Vec<i16>
+    room: Room
+    /// It takes blocks from a picture that is too large or too small for it.
+    unfit: bool = false
+}
+
+fn Tile.new() -> Tile {
+    Tile { canvas: Canvas.new(), size_above: [[], [], []], sign_above: [[], [], []], b: Block { luma_end: (0, 0) }, places: [std.Vec.filled(4096, 0u8), std.Vec.filled(4096, 0u8)], numbers: std.Vec.filled(1040, 0i32), sizes: std.Vec.filled(1440, 0u8), eights: std.Vec.filled(64, NOTHING), half: std.Vec.filled(2064, 0i16), room: Room.new() }
+}
+
+@inline
+fn one(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+@inline
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+@inline
+fn most(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Decodes a tile. The canvas is ready, and covers it.
+fn Tile.decode(mut t: Tile, j: Job, frames: [Frame], part: Part) {
+    let h = j.head
+    let across = h.columns.len() - 1
+    let (row, col) = (part.number / across, part.number % across)
+    t.from_r = h.lines[row]
+    t.to_r = h.lines[row + 1]
+    t.from_c = h.columns[col]
+    t.to_c = h.columns[col + 1]
+    t.step = h.step
+    t.levels = [0; 4]
+    t.last_weights = [[-32, 31]; 3]
+    t.last_wiener = [[[3, -7, 15]; 2]; 3]
+    if t.odds.len() != N_ODDS { t.odds = std.Vec.filled(N_ODDS, 0u16) }
+    std.slice.copy_from(mut t.odds[..], j.odds)
+    if t.key_ways.len() != START_KEY_WAY.len() { t.key_ways = std.Vec.filled(START_KEY_WAY.len(), 0u16) }
+    std.slice.copy_from(mut t.key_ways[..], START_KEY_WAY)
+    for p in 0..3u64 {
+        reset(mut t.size_above[p], t.to_c - t.from_c + 32, 0u8)
+        reset(mut t.sign_above[p], t.to_c - t.from_c + 32, 0u8)
+    }
+    reset(mut t.guessed_above, t.to_c - t.from_c + 32, 0u8)
+    let s = Symbols.new(part.data, h.learns)
+    let (size, n) = if j.film.large { (S128X128, 32u64) } else { (S64X64, 16u64) }
+    let r = t.from_r
+    while r < t.to_r {
+        t.size_left = [[0; 32]; 3]
+        t.sign_left = [[0; 32]; 3]
+        t.guessed_left = [0; 32]
+        let c = t.from_c
+        while c < t.to_c {
+            t.fresh = h.steps_change
+            t.start_square(j, r, c, n)
+            for p in 0..3u64 { if !h.copies && h.restore[p] != LEAVE { t.read_units(mut s, j, p, r, c, n) } }
+            t.read_square(mut s, j, frames, r, c, size)
+            c += n
+        }
+        r += n
+    }
+}
+
+/// Nothing of a square of `n` cells is there but the line above and the column to the left.
+fn Tile.start_square(mut t: Tile, j: Job, r: u64, c: u64, n: u64) {
+    for y in 0..n / 16 { for x in 0..n / 16 { t.canvas.set_strength(j, r + y * 16, c + x * 16, -1) } }
+    for p in 0..3u64 {
+        let half = half_of(p)
+        let (wide, high) = ((t.to_c - c) >> half, (t.to_r - r) >> half)
+        let size = n >> half
+        t.done[p][0] = (1u64 << (least(size + 1, wide) + 1)) - 1
+        for y in 0..size { t.done[p][y + 1] = if y < high { 1 } else { 0 } }
+        t.done[p][size + 1] = 0
+    }
+}
+
+fn Canvas.set_strength(mut c: Canvas, j: Job, r: u64, col: u64, v: i8) {
+    let at = (r >> 4) * j.squares + (col >> 4)
+    if col >> 4 < j.squares && at < c.strengths.len() { c.strengths[at] = v }
+}
+
+/// Whether the samples of a cell of the square are there. `y` and `x` count from the line above and the column to the left.
+@inline
+fn Tile.is_done(t: Tile, plane: u64, y: u64, x: u64) -> bool { y < 35 && x < 35 && t.done[plane][y] >> x & 1 == 1 }
+
+@inline
+fn Tile.inside(t: Tile, r: i64, c: i64) -> bool { c >= t.from_c.to_i64() && c < t.to_c.to_i64() && r >= t.from_r.to_i64() && r < t.to_r.to_i64() }
+
+/// Reads a square, and how it is cut (5.11.4).
+fn Tile.read_square(mut t: Tile, mut s: Symbols, j: Job, frames: [Frame], r: u64, c: u64, size: u64) {
+    if r >= j.head.rows || c >= j.head.cols { return }
+    let n = wide_of(size)
+    let (half, log) = (n / 2, MI_WIDTH_LOG2[size].to_u64())
+    let (below, right) = (r + half < j.head.rows, c + half < j.head.cols)
+    let cut: u64 = 3
+    if size < S8X8 { cut = 0 } else if below || right {
+        let state: u64 = 0
+        if r > t.from_r && MI_WIDTH_LOG2[t.canvas.blocks[t.canvas.block(r - 1, c)].size.to_u64()].to_u64() < log { state += 1 }
+        if c > t.from_c && MI_HEIGHT_LOG2[t.canvas.blocks[t.canvas.block(r, c - 1)].size.to_u64()].to_u64() < log { state += 2 }
+        let count: u64 = if log == 1 { 4 } else if log == 5 { 8 } else { 10 }
+        let at = [PARTITION_W8, PARTITION_W8, PARTITION_W16, PARTITION_W32, PARTITION_W64, PARTITION_W128][log] + state * (count + 1)
+        if below && right { cut = s.read(mut t.odds, at, count) } else {
+            // How likely all ways are that cut it on this side.
+            let sum: u32 = 0
+            for k in (if right { [2u64, 3, 4, 6, 7, 9] } else { [1u64, 3, 4, 5, 6, 8] }) { if k < count { sum += t.odds[at + k].to_u32() - if k > 0 { t.odds[at + k - 1].to_u32() } else { 0 } } }
+            if !s.bit_of(32768 - sum) { cut = if right { 1 } else { 2 } }
+        }
+    }
+    let part = PARTITION_SUBSIZE[cut * 22 + size].to_u64()
+    if cut == 0 { t.read_block(mut s, j, frames, r, c, part) } else if cut == 1 {
+        t.read_block(mut s, j, frames, r, c, part)
+        if below { t.read_block(mut s, j, frames, r + half, c, part) }
+    } else if cut == 2 {
+        t.read_block(mut s, j, frames, r, c, part)
+        if right { t.read_block(mut s, j, frames, r, c + half, part) }
+    } else if cut == 3 { for i in 0..4u64 { t.read_square(mut s, j, frames, r + (i >> 1) * half, c + (i & 1) * half, part) } } else if cut < 8 {
+        // Two squares on one side, and one block on the other.
+        let square = PARTITION_SUBSIZE[3 * 22 + size].to_u64()
+        let down = cut < 6
+        if cut & 1 == 0 {
+            t.read_block(mut s, j, frames, r, c, square)
+            if down { t.read_block(mut s, j, frames, r, c + half, square) } else { t.read_block(mut s, j, frames, r + half, c, square) }
+            if down { t.read_block(mut s, j, frames, r + half, c, part) } else { t.read_block(mut s, j, frames, r, c + half, part) }
+        } else {
+            t.read_block(mut s, j, frames, r, c, part)
+            if down { t.read_block(mut s, j, frames, r + half, c, square) } else { t.read_block(mut s, j, frames, r, c + half, square) }
+            t.read_block(mut s, j, frames, r + half, c + half, square)
+        }
+    } else {
+        for i in 0..4u64 {
+            let (y, x) = if cut == 8 { (r + i * half / 2, c) } else { (r, c + i * half / 2) }
+            if y < j.head.rows && x < j.head.cols { t.read_block(mut s, j, frames, y, x, part) }
+        }
+    }
+}
+
+fn Tile.read_block(mut t: Tile, mut s: Symbols, j: Job, frames: [Frame], r: u64, c: u64, size: u64) {
+    let b = Block { r, c, wide: wide_of(size), high: high_of(size), luma_end: (0, 0) }
+    // Of blocks of 4 samples, only the second has colours, for both.
+    let (narrow, low) = (b.wide == 1, b.high == 1)
+    b.colours = !(low && r & 1 == 0) && !(narrow && c & 1 == 0)
+    b.up[0] = r > t.from_r
+    b.left[0] = c > t.from_c
+    if b.colours { b.up[1] = if low { r > t.from_r + 1 } else { b.up[0] } }
+    if b.colours { b.left[1] = if narrow { c > t.from_c + 1 } else { b.left[0] } }
+    if b.up[0] { b.above = t.canvas.block(r - 1, c) }
+    if b.left[0] { b.before = t.canvas.block(r, c - 1) }
+    b.cell.there = true
+    b.cell.size = size.to_u8()
+    t.b = b
+    if j.head.alone { t.read_key(mut s, j) } else { t.read_other(mut s, j) }
+    t.read_places(mut s, j)
+    t.read_shapes(mut s, j)
+    if t.b.cell.skipped { t.forget_sizes() }
+    let k = t.b.cell
+    for i in 0..4u64 { k.levels[i] = t.levels[i].to_i8() }
+    for i in 0..2u64 { k.moves[i] = move_of(t.b.moves[i][0], t.b.moves[i][1]) }
+    if k.refs[0] != 0 || !t.b.colours { k.colour_way = 0 }
+    let number = t.canvas.blocks.len().to_u32()
+    t.canvas.blocks.push(k)
+    let wide = least(t.b.wide, j.head.cols - c)
+    for y in r..least(r + t.b.high, j.head.rows) {
+        let at = t.canvas.cell(y, c)
+        std.slice.fill(mut t.canvas.map[at..at + wide], number)
+    }
+    if k.other { t.predict_other(j, frames) }
+    t.read_samples(mut s, j)
+}
+
+/// The low 16 bits of a move.
+@inline
+@overflow(wrap)
+fn move_of(y: i32, x: i32) -> Move { Move { y: (((y + 32768) & 0xFFFF) - 32768).to_i16(), x: (((x + 32768) & 0xFFFF) - 32768).to_i16() } }
+
+/// A block without numbers.
+fn Tile.forget_sizes(mut t: Tile) {
+    for p in 0..(if t.b.colours { 3u64 } else { 1 }) {
+        let half = half_of(p)
+        let (x, y) = ((t.b.c - t.from_c) >> half, t.b.r >> half)
+        for i in x..(t.b.c - t.from_c + t.b.wide) >> half {
+            t.size_above[p][i] = 0
+            t.sign_above[p][i] = 0
+        }
+        for i in y..(t.b.r + t.b.high) >> half {
+            t.size_left[p][i & 31] = 0
+            t.sign_left[p][i & 31] = 0
+        }
+    }
+}
+
+// ---------------------------------------------------------------- what comes first in all blocks
+
+/// A block of a picture that is without others (5.11.7).
+fn Tile.read_key(mut t: Tile, mut s: Symbols, j: Job) {
+    if j.head.segments.first { t.read_segment(mut s, j) }
+    t.read_skipped(mut s, j)
+    if !j.head.segments.first { t.read_segment(mut s, j) }
+    t.b.exact = j.head.exact_of[t.b.cell.segment.to_u64()]
+    t.read_changes(mut s, j)
+    if j.head.copies && s.is(mut t.odds, INTRABC) {
+        t.b.copied = true
+        t.b.cell.other = true
+        t.b.cell.filters = [3; 2]
+        t.find_likely(j, false)
+        t.read_moves(mut s, j, false)
+        return
+    }
+    let above = if t.b.up[0] { t.canvas.blocks[t.b.above].way.to_u64() } else { MEAN }
+    let left = if t.b.left[0] { t.canvas.blocks[t.b.before].way.to_u64() } else { MEAN }
+    t.b.cell.way = s.read(mut t.key_ways, (INTRA_MODE_CONTEXT[above].to_u64() * 5 + INTRA_MODE_CONTEXT[left].to_u64()) * 14, 13).to_u8()
+    t.read_inside(mut s, j)
+}
+
+/// The rest of a block that is predicted from the samples next to it (5.11.22).
+fn Tile.read_inside(mut t: Tile, mut s: Symbols, j: Job) {
+    let size = t.b.cell.size.to_u64()
+    let way = t.b.cell.way.to_u64()
+    t.b.angles[0] = t.read_angle(mut s, way)
+    if t.b.colours {
+        let by_luma = if t.b.exact { colour_size(size) == 0 } else { most(t.b.wide, t.b.high) <= 8 }
+        let colour_way = if by_luma { s.read(mut t.odds, UV_MODE_CFL_ALLOWED + way * 15, 14) } else { s.read(mut t.odds, UV_MODE_CFL_NOT_ALLOWED + way * 14, 13) }
+        t.b.cell.colour_way = colour_way.to_u8()
+        if colour_way == FROM_LUMA {
+            let signs = s.read(mut t.odds, CFL_SIGN, 8) + 1
+            let sign = [signs / 3, signs % 3]
+            for i in 0..2u64 {
+                if sign[i] == 0 { continue }
+                let v = s.read(mut t.odds, CFL_ALPHA + ((sign[i] - 1) * 3 + sign[1 - i]) * 17, 16).to_i32() + 1
+                t.b.by_luma[i] = if sign[i] == 1 { 0 - v } else { v }
+            }
+        }
+        t.b.angles[1] = t.read_angle(mut s, colour_way)
+    }
+    if size >= S8X8 && t.b.wide <= 16 && t.b.high <= 16 && j.head.screen { t.read_colours(mut s, j) }
+    if j.film.filter_inside && way == MEAN && t.b.cell.n_colours[0] == 0 && most(t.b.wide, t.b.high) <= 8 {
+        if s.is(mut t.odds, FILTER_INTRA + size * 3) { t.b.filtered = .Some(s.read(mut t.odds, FILTER_INTRA_MODE, 5)) }
+    }
+}
+
+fn Tile.read_angle(mut t: Tile, mut s: Symbols, way: u64) -> i32 { if t.b.cell.size.to_u64() >= S8X8 && way >= 1 && way <= 8 { s.read(mut t.odds, ANGLE_DELTA + (way - 1) * 8, 7).to_i32() - 3 } else { 0 } }
+
+/// The segment, told from those of the blocks next to it.
+fn Tile.read_segment(mut t: Tile, mut s: Symbols, j: Job) {
+    if !j.head.segments.on { return }
+    let (r, c) = (t.b.r, t.b.c)
+    let up = if t.b.up[0] { t.canvas.blocks[t.b.above].segment.to_i32() } else { -1 }
+    let left = if t.b.left[0] { t.canvas.blocks[t.b.before].segment.to_i32() } else { -1 }
+    let both = if t.b.up[0] && t.b.left[0] { t.canvas.blocks[t.canvas.block(r - 1, c - 1)].segment.to_i32() } else { -1 }
+    let guess = if up == -1 { if left == -1 { 0 } else { left } } else if left == -1 || both == up { up } else { left }
+    if t.b.cell.skipped {
+        t.b.cell.segment = guess.to_u8()
+        return
+    }
+    let state: u64 = if both < 0 { 0 } else if both == up && both == left { 2 } else if both == up || both == left || up == left { 1 } else { 0 }
+    let v = s.read(mut t.odds, SEGMENT_ID + state * 9, 8).to_i32()
+    t.b.cell.segment = clamp(from_guess(v, guess, j.head.segments.last + 1), 0, 7).to_u8()
+}
+
+/// Undoes that segments close to `guess` come first, of `n`.
+fn from_guess(v: i32, guess: i32, n: i32) -> i32 {
+    if guess == 0 { return v }
+    if guess >= n - 1 { return n - v - 1 }
+    if v <= 2 * (if 2 * guess < n { guess } else { n - guess - 1 }) { return if v & 1 == 1 { guess + ((v + 1) >> 1) } else { guess - (v >> 1) } }
+    if 2 * guess < n { v } else { n - v - 1 }
+}
+
+@inline
+fn Tile.owns(t: Tile, j: Job, what: u64) -> bool { j.head.segments.on && j.head.segments.own.has[t.b.cell.segment.to_u64()][what] }
+
+fn Tile.read_skipped(mut t: Tile, mut s: Symbols, j: Job) {
+    if j.head.segments.first && t.owns(j, OWN_SKIP) { t.b.cell.skipped = true } else {
+        let state = one(t.b.up[0] && t.canvas.blocks[t.b.above].skipped) + one(t.b.left[0] && t.canvas.blocks[t.b.before].skipped)
+        t.b.cell.skipped = s.is(mut t.odds, SKIP + state * 3)
+    }
+}
+
+/// How strong directions are, and changes of the step and of how much is smoothed (5.11.56, 5.11.38 and 5.11.39).
+fn Tile.read_changes(mut t: Tile, mut s: Symbols, j: Job) {
+    let h = j.head
+    if !t.b.cell.skipped && !h.exact && j.film.has_directions && !h.copies {
+        let (r, c) = (t.b.r / 16 * 16, t.b.c / 16 * 16)
+        if t.canvas.strengths[(r >> 4) * j.squares + (c >> 4)] == -1 {
+            let v = s.number(h.strength_bits).to_i8()
+            for y in 0..(t.b.high + 15) / 16 { for x in 0..(t.b.wide + 15) / 16 { t.canvas.set_strength(j, r + y * 16, c + x * 16, v) } }
+        }
+    }
+    let fresh = t.fresh
+    t.fresh = false
+    if !fresh || (t.b.cell.skipped && t.b.cell.size.to_u64() == (if j.film.large { S128X128 } else { S64X64 })) { return }
+    let v = t.read_change(mut s, DELTA_Q)
+    if v != 0 { t.step = clamp(t.step + (v << h.step_shift), 1, 255) }
+    if !h.levels_change { return }
+    for i in 0..(if h.levels_each { 4u64 } else { 1 }) {
+        let v = t.read_change(mut s, if h.levels_each { DELTA_LF_MULTI + i * 5 } else { DELTA_LF })
+        if v != 0 { t.levels[i] = clamp(t.levels[i] + (v << h.level_shift), -63, 63) }
+    }
+}
+
+fn Tile.read_change(mut t: Tile, mut s: Symbols, at: u64) -> i32 {
+    let v = s.read(mut t.odds, at, 4).to_i32()
+    if v == 3 {
+        let n = s.number(3) + 1
+        v = s.number(n).to_i32() + (1u32 << n).to_i32() + 1
+    }
+    if v != 0 && s.number(1) == 1 { 0 - v } else { v }
+}
+
+// ---------------------------------------------------------------- the sizes of transforms (5.11.15 to 5.11.17)
+
+fn Tile.read_shapes(mut t: Tile, mut s: Symbols, j: Job) {
+    let size = t.b.cell.size.to_u64()
+    let largest = MAX_TX_SIZE_RECT[size].to_u64()
+    let chosen = j.head.shape == 2 && size > 0 && !t.b.exact
+    if chosen && t.b.cell.other && !t.b.cell.skipped {
+        let (wide, high) = (1u64 << (TX_WIDTH_LOG2[largest].to_u64() - 2), 1u64 << (TX_HEIGHT_LOG2[largest].to_u64() - 2))
+        for y in 0..t.b.high / high { for x in 0..t.b.wide / wide { t.read_shape(mut s, j, t.b.r + y * high, t.b.c + x * wide, largest, 0) } }
+        return
+    }
+    t.b.shape = if t.b.exact { 0 } else { largest }
+    if chosen && !t.b.cell.other {
+        let (wide, high) = (4u64 << (TX_WIDTH_LOG2[largest].to_u64() - 2), 4u64 << (TX_HEIGHT_LOG2[largest].to_u64() - 2))
+        let above = if !t.b.up[0] { 0 } else if t.canvas.blocks[t.b.above].other { wide_of(t.canvas.blocks[t.b.above].size.to_u64()) * 4 } else { t.wide_above(t.b.r, t.b.c) }
+        let left = if !t.b.left[0] { 0 } else if t.canvas.blocks[t.b.before].other { high_of(t.canvas.blocks[t.b.before].size.to_u64()) * 4 } else { t.high_before(t.b.r, t.b.c) }
+        let state = one(above >= wide) + one(left >= high)
+        let deep = MAX_TX_DEPTH_TABLE[size]
+        let cuts = if deep >= 4 { s.read(mut t.odds, TX_64X64 + state * 4, 3) } else if deep == 3 { s.read(mut t.odds, TX_32X32 + state * 4, 3) } else if deep == 2 { s.read(mut t.odds, TX_16X16 + state * 4, 3) } else { s.read(mut t.odds, TX_8X8 + state * 3, 2) }
+        for _ in 0..cuts { t.b.shape = SPLIT_TX_SIZE[t.b.shape].to_u64() }
+    }
+    t.canvas.fill_shape(j, t.b.r, t.b.c, t.b.wide, t.b.high, t.b.shape.to_u8())
+}
+
+fn Canvas.fill_shape(mut c: Canvas, j: Job, r: u64, col: u64, wide: u64, high: u64, shape: u8) {
+    let wide = least(wide, j.head.cols - col)
+    for y in r..least(r + high, j.head.rows) {
+        let at = c.cell(y, col)
+        std.slice.fill(mut c.shapes[at..at + wide], shape)
+    }
+}
+
+/// How wide the transform above a cell is.
+fn Tile.wide_above(t: Tile, r: u64, c: u64) -> u64 {
+    if r == t.b.r {
+        if !t.b.up[0] { return 64 }
+        let k = t.canvas.block(r - 1, c)
+        if t.canvas.blocks[k].skipped && t.canvas.blocks[k].other { return wide_of(t.canvas.blocks[k].size.to_u64()) * 4 }
+    }
+    1u64 << TX_WIDTH_LOG2[t.canvas.shapes[t.canvas.cell(r - 1, c)].to_u64()].to_u64()
+}
+
+/// How high the one to the left is.
+fn Tile.high_before(t: Tile, r: u64, c: u64) -> u64 {
+    if c == t.b.c {
+        if !t.b.left[0] { return 64 }
+        let k = t.canvas.block(r, c - 1)
+        if t.canvas.blocks[k].skipped && t.canvas.blocks[k].other { return high_of(t.canvas.blocks[k].size.to_u64()) * 4 }
+    }
+    1u64 << TX_HEIGHT_LOG2[t.canvas.shapes[t.canvas.cell(r, c - 1)].to_u64()].to_u64()
+}
+
+/// The transform of a part of a block from another picture, which can be cut twice.
+fn Tile.read_shape(mut t: Tile, mut s: Symbols, j: Job, r: u64, c: u64, shape: u64, depth: u64) {
+    if r >= j.head.rows || c >= j.head.cols { return }
+    let (wide, high) = (1u64 << TX_WIDTH_LOG2[shape].to_u64(), 1u64 << TX_HEIGHT_LOG2[shape].to_u64())
+    if shape != 0 && depth < 2 {
+        let largest = least(4, most(MI_WIDTH_LOG2[t.b.cell.size.to_u64()].to_u64(), MI_HEIGHT_LOG2[t.b.cell.size.to_u64()].to_u64()))
+        let state = one(TX_SIZE_SQR_UP[shape].to_u64() != largest) * 3 + (4 - largest) * 6 + one(t.wide_above(r, c) < wide) + one(t.high_before(r, c) < high)
+        if s.is(mut t.odds, TXFM_SPLIT + state * 3) {
+            let part = SPLIT_TX_SIZE[shape].to_u64()
+            let (w, h) = (1u64 << TX_WIDTH_LOG2[part].to_u64(), 1u64 << TX_HEIGHT_LOG2[part].to_u64())
+            for y in 0..high / h { for x in 0..wide / w { t.read_shape(mut s, j, r + y * h / 4, c + x * w / 4, part, depth + 1) } }
+            return
+        }
+    }
+    t.canvas.fill_shape(j, r, c, wide / 4, high / 4, shape.to_u8())
+    t.b.shape = shape
+}
+
+// ---------------------------------------------------------------- samples (5.11.34 to 5.11.36)
+
+/// Predicts what is from the same picture, and adds the numbers. Large blocks go by squares of 64x64.
+fn Tile.read_samples(mut t: Tile, mut s: Symbols, j: Job) {
+    let size = t.b.cell.size.to_u64()
+    let (across, down) = (most(t.b.wide / 16, 1), most(t.b.high / 16, 1))
+    let square = if across > 1 || down > 1 { S64X64 } else { size }
+    for y in 0..down {
+        for x in 0..across {
+            for p in 0..(if t.b.colours { 3u64 } else { 1 }) {
+                let half = half_of(p)
+                let part = if p == 0 { square } else { colour_size(square) }
+                let (wide, high) = (wide_of(part), high_of(part))
+                if p == 0 && t.b.cell.other && !t.b.exact {
+                    t.read_tree(mut s, j, (t.b.c + x * 16) * 4, (t.b.r + y * 16) * 4, MI_WIDTH_LOG2[part].to_u64(), MI_HEIGHT_LOG2[part].to_u64())
+                    continue
+                }
+                let shape = if t.b.exact { 0 } else if p == 0 { t.b.shape } else { colour_shape(size) }
+                let (w, h) = (1u64 << (TX_WIDTH_LOG2[shape].to_u64() - 2), 1u64 << (TX_HEIGHT_LOG2[shape].to_u64() - 2))
+                let v: u64 = 0
+                while v < high {
+                    let u: u64 = 0
+                    while u < wide {
+                        t.read_part(mut s, j, p, (t.b.c >> half) * 4, (t.b.r >> half) * 4, shape, u + (x * 16 >> half), v + (y * 16 >> half))
+                        u += w
+                    }
+                    v += h
+                }
+            }
+        }
+    }
+}
+
+/// The transform of the colours of a block: the largest, but none of 64.
+fn colour_shape(size: u64) -> u64 {
+    let shape = MAX_TX_SIZE_RECT[colour_size(size)].to_u64()
+    if TX_WIDTH_LOG2[shape] < 6 && TX_HEIGHT_LOG2[shape] < 6 { return shape }
+    if TX_WIDTH_LOG2[shape] == 4 { 9 } else if TX_HEIGHT_LOG2[shape] == 4 { 10 } else { 3 }
+}
+
+/// Finds the transforms of a square, whose width and height are powers of two after 4.
+fn Tile.read_tree(mut t: Tile, mut s: Symbols, j: Job, x: u64, y: u64, wide: u64, high: u64) {
+    if x >= j.head.cols * 4 || y >= j.head.rows * 4 { return }
+    let shape = t.canvas.shapes[t.canvas.cell(y / 4, x / 4)].to_u64()
+    if wide + 2 <= TX_WIDTH_LOG2[shape].to_u64() && high + 2 <= TX_HEIGHT_LOG2[shape].to_u64() {
+        t.read_part(mut s, j, 0, x, y, SHAPES[wide * 5 + high].to_u64(), 0, 0)
+        return
+    }
+    let (w, h) = (if wide >= high { wide - 1 } else { wide }, if high >= wide { high - 1 } else { high })
+    let v: u64 = 0
+    while v < 1u64 << (high - h) {
+        for u in 0..1u64 << (wide - w) { t.read_tree(mut s, j, x + (u * 4 << w), y + (v * 4 << h), w, h) }
+        v += 1
+    }
+}
+
+/// A transform block, `u` and `v` cells after the sample (`x`, `y`).
+fn Tile.read_part(mut t: Tile, mut s: Symbols, j: Job, plane: u64, x: u64, y: u64, shape: u64, u: u64, v: u64) {
+    let (x, y, half) = (x + u * 4, y + v * 4, half_of(plane))
+    let (across, down) = (j.head.cols * 4 >> half, j.head.rows * 4 >> half)
+    if x >= across || y >= down { return }
+    let mask: u64 = if j.film.large { 31 } else { 15 }
+    // Its place in the square.
+    let (r, c) = (((y << half) / 4 & mask) >> half, ((x << half) / 4 & mask) >> half)
+    let (wide, high) = (TX_WIDTH_LOG2[shape].to_u64(), TX_HEIGHT_LOG2[shape].to_u64())
+    let (w, h) = (1u64 << (wide - 2), 1u64 << (high - 2))
+    if !t.b.cell.other {
+        if t.b.cell.n_colours[half] > 0 { t.predict_colours(plane, x, y, u, v, wide, high) } else {
+            let way = if plane == 0 { t.b.cell.way.to_u64() } else { t.b.cell.colour_way.to_u64() }
+            let i = Inside {
+                plane, x, y, wide, high, way: if way == FROM_LUMA { MEAN } else { way }, left: t.b.left[half] || u > 0, up: t.b.up[half] || v > 0
+                more_up: t.is_done(plane, r, c + 1 + w), more_left: t.is_done(plane, r + 1 + h, c), last_x: across - 1, last_y: down - 1
+                angle: t.b.angles[half], filter: if plane == 0 { t.b.filtered } else { .None }
+            }
+            t.predict_inside(j, i)
+            if way == FROM_LUMA { t.predict_by_luma(j, plane, x, y, wide, high) }
+        }
+        if plane == 0 { t.b.luma_end = (x + w * 4, y + h * 4) }
+    }
+    if !t.b.cell.skipped { t.read_numbers(mut s, j, plane, x, y, shape) }
+    let (to_x, to_y) = (least(x / 4 + w, across / 4), least(y / 4 + h, down / 4))
+    let line = t.canvas.wide >> half
+    for i in y / 4..to_y {
+        let at = (i - (t.canvas.y >> half)) * line + x / 4 - (t.canvas.x >> half)
+        std.slice.fill(mut t.canvas.edges[half][at..at + to_x - x / 4], shape.to_u8())
+    }
+    let bits = ((1u64 << w) - 1) << (c + 1)
+    for i in r + 1..r + 1 + h { t.done[plane][i] |= bits }
+}
+
+// ---------------------------------------------------------------- how samples are restored (5.11.57 and 5.11.58)
+
+/// Reads the units that start in a square.
+fn Tile.read_units(mut t: Tile, mut s: Symbols, j: Job, plane: u64, r: u64, c: u64, n: u64) {
+    let h = j.head
+    let half = half_of(plane)
+    let (size, samples) = (h.unit[plane], 4u64 >> half)
+    let (by, of) = if h.widen > 8 { (samples * h.widen, size * 8) } else { (samples, size) }
+    for y in (r * samples + size - 1) / size..least(j.units[plane][0], ((r + n) * samples + size - 1) / size) {
+        for x in (c * by + of - 1) / of..least(j.units[plane][1], ((c + n) * by + of - 1) / of) { t.canvas.units[plane][y * j.units[plane][1] + x] = t.read_unit(mut s, h.restore[plane], plane) }
+    }
+}
+
+fn Tile.read_unit(mut t: Tile, mut s: Symbols, how: u8, plane: u64) -> Unit {
+    let u = Unit { kind: if how == WIENER { s.read(mut t.odds, USE_WIENER, 2).to_u8() } else if how == GUIDED { s.read(mut t.odds, USE_SGRPROJ, 2).to_u8() * 2 } else { s.read(mut t.odds, RESTORATION_TYPE, 3).to_u8() } }
+    if u.kind == WIENER {
+        for i in 0..2u64 {
+            for k in half_of(plane)..3u64 {
+                let v = s.near([-5i32, -23, -17][k], [10i32, 8, 46][k], k.to_u32() + 1, t.last_wiener[plane][i][k])
+                u.wiener[i][k] = v.to_i8()
+                t.last_wiener[plane][i][k] = v
+            }
+        }
+    } else if u.kind == GUIDED {
+        let set = s.number(4)
+        u.set = set.to_u8()
+        for i in 0..2u64 {
+            let (low, high) = ([-96i32, -32][i], [31i32, 95][i])
+            let v = if SGR_PARAMS[set.to_u64() * 4 + i * 2] != 0 { s.near(low, high, 4, t.last_weights[plane][i]) } else if i == 1 { clamp(128 - t.last_weights[plane][0], low, high) } else { 0 }
+            u.weights[i] = v
+            t.last_weights[plane][i] = v
+        }
+    }
+    u
+}

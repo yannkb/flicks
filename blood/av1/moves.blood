@@ -1,0 +1,427 @@
+/// Which moves are likely for a block, by those around it and in other pictures (7.10).
+///
+/// Ported from `crates/av1/src/mvpred.rs` (FilmCraft, MIT OR Apache-2.0).
+namespace av1
+
+/// Moves that are likely, best first, and what is known from finding them.
+@derive(Copy)
+struct Likely {
+    /// A pair for each, the second one only for blocks from two pictures.
+    moves: [[[i32; 2]; 2]; 9] = [[[0; 2]; 2]; 9]
+    weights: [u32; 9] = [0; 9]
+    n: u64 = 0
+    /// The one that counts for this block.
+    taken: u64 = 0
+    /// How many blocks told their moves themselves.
+    told: u64 = 0
+    global: [[i32; 2]; 2] = [[0; 2]; 2]
+    found: bool = false
+    /// Which odds count for whether a move is told, the global one, and the first of these.
+    new_state: u64 = 0
+    global_state: u64 = 0
+    first_state: u64 = 0
+    /// Middles of blocks around it, line first, and where they come from. `seen` counts those that weren't taken too.
+    samples: [[i32; 4]; 8] = [[0; 4]; 8]
+    n_samples: u64 = 0
+    seen: u64 = 0
+}
+
+/// Weights from here on are of blocks right next to it.
+const CLOSE: u32 = 640
+
+@inline
+fn size_of(v: i32) -> i32 { if v < 0 { 0 - v } else { v } }
+
+@inline
+@overflow(wrap)
+fn move_from(m: Move) -> [i32; 2] { [m.y.to_i32(), m.x.to_i32()] }
+
+/// Rounds a move to how fine moves are.
+@overflow(wrap)
+fn Head.coarse(h: Head, m: [i32; 2]) -> [i32; 2] {
+    if h.fine { return m }
+    let out = m
+    for i in 0..2u64 {
+        let v = m[i]
+        if h.whole {
+            let by = (size_of(v) + 3) >> 3 << 3
+            out[i] = if v > 0 { by } else { 0 - by }
+        } else if v & 1 != 0 { out[i] = if v > 0 { v - 1 } else { v + 1 } }
+    }
+    out
+}
+
+/// `v` without its last `n` bits, rounded, and away from 0 for halves.
+@inline
+@overflow(wrap)
+fn away(v: i64, n: i64) -> i64 {
+    if n == 0 { return v }
+    let half = 1i64 << (n - 1)
+    if v >= 0 { (v + half) >> n } else { 0 - ((0 - v + half) >> n) }
+}
+
+/// The move of the middle of the block when all of picture `ref` moves (7.10.2.1).
+@overflow(wrap)
+fn Tile.global_move(t: Tile, h: Head, ref: i8) -> [i32; 2] {
+    if ref <= 0 { return [0, 0] }
+    let i = ref.to_u64()
+    let g = h.global[i]
+    let kind = h.global_kind[i]
+    let m = [0i32; 2]
+    if kind == MOVES { m = [g[0] >> 13, g[1] >> 13] } else if kind != STAYS {
+        let (x, y) = (t.b.c.to_i64() * 4 + t.b.wide.to_i64() * 2 - 1, t.b.r.to_i64() * 4 + t.b.high.to_i64() * 2 - 1)
+        let across = (g[2].to_i64() - 65536) * x + g[3].to_i64() * y + g[0].to_i64()
+        let down = g[4].to_i64() * x + (g[5].to_i64() - 65536) * y + g[1].to_i64()
+        m = if h.fine { [away(down, 13).to_i32(), away(across, 13).to_i32()] } else { [away(down, 14).to_i32() * 2, away(across, 14).to_i32() * 2] }
+    }
+    h.coarse(m)
+}
+
+/// Finds them (7.10.2). `both`: the block is from two pictures.
+fn Tile.find_likely(mut t: Tile, j: Job, both: bool) {
+    let h = j.head
+    let refs = t.b.cell.refs
+    let (wide, high) = (t.b.wide.to_i64(), t.b.high.to_i64())
+    t.likely = Likely {}
+    t.likely.global[0] = t.global_move(h, refs[0])
+    if both { t.likely.global[1] = t.global_move(h, refs[1]) }
+    t.look_above(h, -1, both)
+    let above = t.likely.found
+    t.likely.found = false
+    t.look_left(h, -1, both)
+    let left = t.likely.found
+    t.likely.found = false
+    if wide <= 16 && high <= 16 { t.look_at(h, -1, wide, both) }
+    above = above || t.likely.found
+    let close = one(above) + one(left)
+    let (n_close, told) = (t.likely.n, t.likely.told)
+    for i in 0..n_close { t.likely.weights[i] += CLOSE }
+    if h.old_moves { t.look_back(j, both) }
+    t.likely.found = false
+    t.look_at(h, -1, -1, both)
+    t.look_above(h, -3, both)
+    above = above || t.likely.found
+    t.likely.found = false
+    t.look_left(h, -3, both)
+    left = left || t.likely.found
+    t.likely.found = false
+    if high > 1 { t.look_above(h, -5, both) }
+    above = above || t.likely.found
+    t.likely.found = false
+    if wide > 1 { t.look_left(h, -5, both) }
+    left = left || t.likely.found
+    let all = one(above) + one(left)
+    t.likely.order(0, n_close)
+    t.likely.order(n_close, t.likely.n)
+    if t.likely.n < 2 { t.look_further(h, both) }
+    // Not further out of the picture than this.
+    let (x, y) = (t.b.c.to_i32() * 32, t.b.r.to_i32() * 32)
+    let (w, h4) = (t.b.wide.to_i32() * 32, t.b.high.to_i32() * 32)
+    let (right, below) = ((h.cols.to_i32() * 32) - w - x, (h.rows.to_i32() * 32) - h4 - y)
+    for i in 0..t.likely.n {
+        for k in 0..(if both { 2u64 } else { 1 }) {
+            let m = t.likely.moves[i][k]
+            t.likely.moves[i][k] = [clamp(m[0], 0 - y - 128 - h4, below + 128 + h4), clamp(m[1], 0 - x - 128 - w, right + 128 + w)]
+        }
+    }
+    let new = least(told, 1)
+    t.likely.new_state = if close == 0 { least(all, 1) } else if close == 1 { 3 - new } else { 5 - new }
+    t.likely.first_state = if close == 0 { all } else if close == 1 { 2 + all } else { 5 }
+}
+
+/// Which odds count for whether it is the move `i` or a later one.
+fn Likely.next_state(l: Likely, i: u64) -> u64 { if i + 1 >= l.n { 0 } else if l.weights[i] < CLOSE { 2 } else if l.weights[i + 1] < CLOSE { 1 } else { 0 } }
+
+/// Larger weights first, from `from` to `to`.
+fn Likely.order(mut l: Likely, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let last = from
+        for i in from + 1..end {
+            if l.weights[i - 1] >= l.weights[i] { continue }
+            let (w, m) = (l.weights[i - 1], l.moves[i - 1])
+            l.weights[i - 1] = l.weights[i]
+            l.moves[i - 1] = l.moves[i]
+            l.weights[i] = w
+            l.moves[i] = m
+            last = i
+        }
+        end = last
+    }
+}
+
+/// The cells of a line above.
+fn Tile.look_above(mut t: Tile, h: Head, by: i64, both: bool) {
+    let (r, c) = (t.b.r.to_i64(), t.b.c.to_i64())
+    let wide = t.b.wide.to_i64()
+    let end = std.num.min<i64>(std.num.min<i64>(wide, h.cols.to_i64() - c), 16)
+    let far = by < -1
+    if far {
+        r += by + (r & 1)
+        c += 1 - (c & 1)
+    } else { r += by }
+    let i: i64 = 0
+    while i < end {
+        if !t.inside(r, c + i) { break }
+        let k = t.canvas.block(r.to_u64(), (c + i).to_u64())
+        let n = std.num.min<i64>(wide, wide_of(t.canvas.blocks[k].size.to_u64()).to_i64())
+        if far && n < 2 { n = 2 }
+        if wide >= 16 && n < 4 { n = 4 }
+        t.take_moves(h, k, both, n.to_u32() * 2)
+        i += n
+    }
+}
+
+/// Those of a column to the left.
+fn Tile.look_left(mut t: Tile, h: Head, by: i64, both: bool) {
+    let (r, c) = (t.b.r.to_i64(), t.b.c.to_i64())
+    let high = t.b.high.to_i64()
+    let end = std.num.min<i64>(std.num.min<i64>(high, h.rows.to_i64() - r), 16)
+    let far = by < -1
+    if far {
+        c += by + (c & 1)
+        r += 1 - (r & 1)
+    } else { c += by }
+    let i: i64 = 0
+    while i < end {
+        if !t.inside(r + i, c) { break }
+        let k = t.canvas.block((r + i).to_u64(), c.to_u64())
+        let n = std.num.min<i64>(high, high_of(t.canvas.blocks[k].size.to_u64()).to_i64())
+        if far && n < 2 { n = 2 }
+        if high >= 16 && n < 4 { n = 4 }
+        t.take_moves(h, k, both, n.to_u32() * 2)
+        i += n
+    }
+}
+
+/// One cell, if it is there already.
+fn Tile.look_at(mut t: Tile, h: Head, down: i64, across: i64, both: bool) {
+    let (r, c) = (t.b.r.to_i64() + down, t.b.c.to_i64() + across)
+    if !t.inside(r, c) { return }
+    let k = t.canvas.block(r.to_u64(), c.to_u64())
+    if k != 0 { t.take_moves(h, k, both, 4) }
+}
+
+/// Takes the moves of block `k`, if they are of the same pictures.
+fn Tile.take_moves(mut t: Tile, h: Head, k: u64, both: bool, weight: u32) {
+    let refs = t.b.cell.refs
+    let from = t.canvas.blocks[k].refs
+    if !t.canvas.blocks[k].other { return }
+    let way = t.canvas.blocks[k].way
+    let told = way == NEW || way >= NEAREST_NEW && way != GLOBAL_GLOBAL
+    let moves = t.canvas.blocks[k].moves
+    if both {
+        if from != refs { return }
+        let m = [move_from(moves[0]), move_from(moves[1])]
+        for i in 0..2u64 {
+            if way == GLOBAL_GLOBAL && h.global_kind[refs[i].to_u64()] > MOVES { m[i] = t.likely.global[i] }
+            m[i] = h.coarse(m[i])
+        }
+        t.likely.found = true
+        t.likely.add(m, weight, true)
+        if told { t.likely.told += 1 }
+        return
+    }
+    let size = t.canvas.blocks[k].size.to_u64()
+    let global = (way == GLOBAL || way == GLOBAL_GLOBAL) && h.global_kind[refs[0].to_u64()] > MOVES && MI_WIDTH_LOG2[size] > 0 && MI_HEIGHT_LOG2[size] > 0
+    for i in 0..2u64 {
+        if from[i] != refs[0] { continue }
+        if told { t.likely.told += 1 }
+        t.likely.found = true
+        t.likely.add([h.coarse(if global { t.likely.global[0] } else { move_from(moves[i]) }), [0, 0]], weight, false)
+    }
+}
+
+/// Gives a move more weight, or adds it.
+fn Likely.add(mut l: Likely, m: [[i32; 2]; 2], weight: u32, both: bool) {
+    for i in 0..l.n {
+        if l.moves[i][0] == m[0] && (!both || l.moves[i][1] == m[1]) {
+            l.weights[i] += weight
+            return
+        }
+    }
+    if l.n == 8 { return }
+    l.moves[l.n] = m
+    l.weights[l.n] = weight
+    l.n += 1
+}
+
+/// Moves that go through the block between other pictures (7.10.2.5).
+fn Tile.look_back(mut t: Tile, j: Job, both: bool) {
+    let (wide, high) = (t.b.wide.to_i64(), t.b.high.to_i64())
+    let (across, down) = (if wide >= 16 { 4i64 } else { 2 }, if high >= 16 { 4i64 } else { 2 })
+    let y: i64 = 0
+    while y < std.num.min<i64>(high, 16) {
+        let x: i64 = 0
+        while x < std.num.min<i64>(wide, 16) {
+            t.look_back_at(j, y, x, both)
+            x += across
+        }
+        y += down
+    }
+    if high < 2 || high >= 16 || wide < 2 || wide >= 16 { return }
+    let (r, c) = ((t.b.r & 15).to_i64(), (t.b.c & 15).to_i64())
+    if r + high < 16 && c >= 2 { t.look_back_at(j, high, -2, both) }
+    if r + high < 16 && c + wide < 16 { t.look_back_at(j, high, wide, both) }
+    if c + wide < 16 { t.look_back_at(j, high - 2, wide, both) }
+}
+
+fn Tile.look_back_at(mut t: Tile, j: Job, down: i64, across: i64, both: bool) {
+    let (r, c) = ((t.b.r.to_i64() + down) | 1, (t.b.c.to_i64() + across) | 1)
+    if !t.inside(r, c) { return }
+    let here = down == 0 && across == 0
+    if here { t.likely.global_state = 1 }
+    let m = [[0i32; 2]; 2]
+    let far = false
+    for i in 0..(if both { 2u64 } else { 1 }) {
+        let from = j.likely[((t.b.cell.refs[i].to_u64() - 1) * (j.head.rows / 2) + (r >> 1).to_u64()) * (j.head.cols / 2) + (c >> 1).to_u64()]
+        if from.y == NO_MOVE { return }
+        m[i] = j.head.coarse(move_from(from))
+        let g = t.likely.global[i]
+        far = far || size_of(m[i][0] - g[0]) >= 16 || size_of(m[i][1] - g[1]) >= 16
+    }
+    if here { t.likely.global_state = one(far) }
+    t.likely.add(m, 2, both)
+}
+
+/// With less than two, also moves of blocks from other pictures (7.10.2.12).
+fn Tile.look_further(mut t: Tile, h: Head, both: bool) {
+    let refs = t.b.cell.refs
+    let n = least(least(least(t.b.wide, 16), h.cols - t.b.c), least(least(t.b.high, 16), h.rows - t.b.r))
+    let (r, c) = (t.b.r.to_i64(), t.b.c.to_i64())
+    // For both pictures: moves of the same one, and of others.
+    let same = [[[0i32; 2]; 2]; 2]
+    let others = [[[0i32; 2]; 2]; 2]
+    let (n_same, n_others) = ([0u64; 2], [0u64; 2])
+    for side in 0..2u64 {
+        let i: u64 = 0
+        while i < n && t.likely.n < 2 {
+            let (y, x) = if side == 0 { (r - 1, c + i.to_i64()) } else { (r + i.to_i64(), c - 1) }
+            if !t.inside(y, x) { break }
+            let k = t.canvas.block(y.to_u64(), x.to_u64())
+            let from = t.canvas.blocks[k].refs
+            for a in 0..2u64 {
+                if from[a] <= 0 { continue }
+                let m = move_from(t.canvas.blocks[k].moves[a])
+                let turned = [0 - m[0], 0 - m[1]]
+                let later = h.later[from[a].to_u64()]
+                if !both {
+                    if later != h.later[refs[0].to_u64()] { m = turned }
+                    let known = false
+                    for z in 0..t.likely.n { if t.likely.moves[z][0] == m { known = true } }
+                    if !known {
+                        t.likely.moves[t.likely.n][0] = m
+                        t.likely.weights[t.likely.n] = 2
+                        t.likely.n += 1
+                    }
+                    continue
+                }
+                for z in 0..2u64 {
+                    if from[a] == refs[z] && n_same[z] < 2 {
+                        same[z][n_same[z]] = m
+                        n_same[z] += 1
+                    } else if n_others[z] < 2 {
+                        others[z][n_others[z]] = if later != h.later[refs[z].to_u64()] { turned } else { m }
+                        n_others[z] += 1
+                    }
+                }
+            }
+            let size = t.canvas.blocks[k].size.to_u64()
+            i += if side == 0 { wide_of(size) } else { high_of(size) }
+        }
+    }
+    if !both {
+        for i in t.likely.n..2 { t.likely.moves[i][0] = t.likely.global[0] }
+        return
+    }
+    let pairs = [[[0i32; 2]; 2]; 2]
+    for z in 0..2u64 { for i in 0..2u64 { pairs[i][z] = if i < n_same[z] { same[z][i] } else if i - n_same[z] < n_others[z] { others[z][i - n_same[z]] } else { t.likely.global[z] } } }
+    if t.likely.n == 1 {
+        t.likely.moves[1] = if pairs[0] == t.likely.moves[0] { pairs[1] } else { pairs[0] }
+        t.likely.weights[1] = 2
+    } else {
+        t.likely.moves[0] = pairs[0]
+        t.likely.moves[1] = pairs[1]
+        t.likely.weights[0] = 2
+        t.likely.weights[1] = 2
+    }
+    t.likely.n = 2
+}
+
+/// Whether a block above or to the left is from another picture (7.10.3).
+fn Tile.has_others(t: Tile, h: Head) -> bool {
+    if t.b.up[0] {
+        let c = t.b.c
+        while c < least(h.cols, t.b.c + t.b.wide) {
+            if t.canvas.blocks[t.canvas.block(t.b.r - 1, c | 1)].refs[0] > 0 { return true }
+            c += 2
+        }
+    }
+    if t.b.left[0] {
+        let r = t.b.r
+        while r < least(h.rows, t.b.r + t.b.high) {
+            if t.canvas.blocks[t.canvas.block(r | 1, t.b.c - 1)].refs[0] > 0 { return true }
+            r += 2
+        }
+    }
+    false
+}
+
+/// Finds blocks around it whose moves tell how it is bent (7.10.4).
+fn Tile.find_samples(mut t: Tile, h: Head) {
+    t.likely.n_samples = 0
+    t.likely.seen = 0
+    let (wide, high) = (t.b.wide, t.b.high)
+    let (corner, right) = (true, true)
+    if t.b.up[0] {
+        let n = wide_of(t.canvas.blocks[t.b.above].size.to_u64())
+        if wide <= n {
+            let from = t.b.c & (n - 1)
+            if from > 0 { corner = false }
+            if n > wide + from { right = false }
+            t.add_sample(-1, 0)
+        } else {
+            let i: u64 = 0
+            while i < least(wide, h.cols - t.b.c) {
+                let n = wide_of(t.canvas.blocks[t.canvas.block(t.b.r - 1, t.b.c + i)].size.to_u64())
+                t.add_sample(-1, i.to_i64())
+                i += least(wide, n)
+            }
+        }
+    }
+    if t.b.left[0] {
+        let n = high_of(t.canvas.blocks[t.b.before].size.to_u64())
+        if high <= n {
+            if t.b.r & (n - 1) > 0 { corner = false }
+            t.add_sample(0, -1)
+        } else {
+            let i: u64 = 0
+            while i < least(high, h.rows - t.b.r) {
+                let n = high_of(t.canvas.blocks[t.canvas.block(t.b.r + i, t.b.c - 1)].size.to_u64())
+                t.add_sample(i.to_i64(), -1)
+                i += least(high, n)
+            }
+        }
+    }
+    if corner { t.add_sample(-1, -1) }
+    if right && wide <= 16 && high <= 16 { t.add_sample(-1, wide.to_i64()) }
+    if t.likely.n_samples == 0 && t.likely.seen > 0 { t.likely.n_samples = 1 }
+}
+
+fn Tile.add_sample(mut t: Tile, down: i64, across: i64) {
+    if t.likely.seen >= 8 { return }
+    let (r, c) = (t.b.r.to_i64() + down, t.b.c.to_i64() + across)
+    if !t.inside(r, c) { return }
+    let k = t.canvas.block(r.to_u64(), c.to_u64())
+    if k == 0 || t.canvas.blocks[k].refs != [t.b.cell.refs[0], -1] { return }
+    let size = t.canvas.blocks[k].size.to_u64()
+    let (wide, high) = (wide_of(size), high_of(size))
+    let y = (r.to_u64() / high * high * 4 + high * 2 - 1).to_i32() * 8
+    let x = (c.to_u64() / wide * wide * 4 + wide * 2 - 1).to_i32() * 8
+    let m = move_from(t.canvas.blocks[k].moves[0])
+    let close = size_of(m[0] - t.b.moves[0][0]) + size_of(m[1] - t.b.moves[0][1]) <= clamp(most(t.b.wide, t.b.high).to_i32() * 4, 16, 112)
+    t.likely.seen += 1
+    if !close && t.likely.seen > 1 { return }
+    t.likely.samples[t.likely.n_samples] = [y, x, y + m[0], x + m[1]]
+    if close { t.likely.n_samples += 1 }
+}

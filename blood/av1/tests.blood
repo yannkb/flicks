@@ -1,0 +1,891 @@
+namespace av1
+
+// ---------------------------------------------------------------- films whose heads are right and whose blocks are noise
+
+/// A picture that later ones can be from.
+@derive(Copy)
+struct Old {
+    width: u64 = 0
+    height: u64 = 0
+    order: i64 = 0
+    id: u64 = 0
+    key: bool = false
+    /// By how much the step of each segment is another.
+    steps: [i64; 8] = [0; 8]
+    global: [[i64; 6]; 8] = [[0, 0, 65536, 0, 0, 65536]; 8]
+}
+
+/// The sizes of the picture that is written: `wide` before it is widened.
+@derive(Copy)
+struct Page { width: u64 = 0, height: u64 = 0, wide: u64 = 0, cols: u64 = 0, rows: u64 = 0, tiles: u64 = 1, log: u32 = 0, bytes: u64 = 0 }
+
+struct Maker {
+    seed: u64
+    /// The bits of what is written now.
+    w: Vec<u8> = []
+    size: (u64, u64)
+    deep: bool = false
+    short: bool = false
+    /// How often tools are there, of 100.
+    tools: u64 = 50
+    layers: u64 = 0
+    numbered: bool = false
+    id_less: u32 = 0
+    id_bits: u32 = 0
+    screeny: u64 = 0
+    id: u64 = 0
+    order: i64 = 0
+    past: [Option<Old>; 8] = [.None; 8]
+    timed: bool = false
+    even: bool = false
+    /// The layers of each choice, and whether times come with it.
+    choices: Vec<(u64, bool)> = []
+    free_bits: u32 = 0
+    show_bits: u32 = 0
+    size_bits: (u32, u32)
+    large: bool = false
+    bends: bool = false
+    ordered: bool = false
+    old_moves: bool = false
+    /// 2: each picture says it.
+    screen: u64 = 2
+    whole: u64 = 2
+    order_bits: u32 = 0
+    widens: bool = false
+    directions: bool = false
+    restores: bool = false
+    own_v: bool = false
+    grainy: bool = false
+}
+
+/// A number below `n`.
+fn Maker.pick(mut m: Maker, n: u64) -> u64 {
+    m.seed = m.seed ^ m.seed << 13
+    m.seed = m.seed ^ m.seed >> 7
+    m.seed = m.seed ^ m.seed << 17
+    (m.seed >> 20) % n
+}
+
+/// True `n` times of 100.
+fn Maker.is(mut m: Maker, n: u64) -> bool { m.pick(100) < n }
+
+fn Maker.of(mut m: Maker, all: [u64]) -> u64 { all[m.pick(all.len())] }
+
+fn Maker.number(mut m: Maker, n: u32, v: u64) { for i in 0..n { m.w.push((v >> (n - 1 - i).to_u64() & 1).to_u8()) } }
+
+/// Any number of `n` bits.
+fn Maker.any(mut m: Maker, n: u32) -> u64 {
+    let v = m.pick(1u64 << n.to_u64())
+    m.number(n, v)
+    v
+}
+
+fn Maker.write(mut m: Maker, v: bool) { m.number(1, if v { 1 } else { 0 }) }
+
+fn Maker.flag(mut m: Maker, n: u64) -> bool {
+    let v = m.is(n)
+    m.write(v)
+    v
+}
+
+/// A number of `n` bits with its sign, that is often small.
+fn Maker.signed(mut m: Maker, n: u32) -> i64 {
+    let half = 1i64 << (n - 1).to_i64()
+    let v = [0i64, 1, -1, m.pick(2 * half.to_u64()).to_i64() - half][m.pick(4)]
+    m.number(n, (if v < 0 { v + 2 * half } else { v }).to_u64())
+    v
+}
+
+/// A number below `n`, in as few bits as it needs (4.10.7).
+fn Maker.below(mut m: Maker, n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let v = m.pick(n)
+    let bits = bits_for(n)
+    let few = (1u64 << bits.to_u64()) - n
+    if v < few { m.number(bits - 1, v) } else {
+        m.number(bits - 1, (v + few) >> 1)
+        m.number(1, (v + few) & 1)
+    }
+    v
+}
+
+/// What was written, as bytes. `ends`: with the bit that says so.
+fn Maker.bytes(mut m: Maker, ends: bool) -> Vec<u8> {
+    if ends { m.w.push(1) }
+    while m.w.len() % 8 != 0 { m.w.push(0) }
+    let out: Vec<u8> = []
+    for i in 0..m.w.len() / 8 {
+        let v: u32 = 0
+        for k in 0..8u64 { v = v * 2 + m.w[i * 8 + k].to_u32() }
+        out.push(v.to_u8())
+    }
+    m.w = []
+    out
+}
+
+fn bits_for(v: u64) -> u32 { (64 - v.leading_zeros()).to_u32() }
+
+fn Maker.new(seed: u64) -> Maker {
+    let m = Maker { seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) % 0x7FFF_FFFF_FFFF + 1, size: (1, 1), size_bits: (0, 0) }
+    for _ in 0..4 { m.pick(2) }
+    m.start()
+    m
+}
+
+/// Other settings, and nothing from before.
+fn Maker.start(mut m: Maker) {
+    let most = m.of([40, 80, 200, 330])
+    m.size = (1 + m.pick(most), 1 + m.pick(most))
+    m.short = m.is(5)
+    m.deep = m.is(33)
+    m.tools = m.of([10, 50, 90, 100])
+    m.layers = m.of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0x103, 0x301, 0x303, 0x101])
+    m.numbered = !m.short && m.is(15)
+    m.id_less = 4 + m.pick(6).to_u32()
+    m.id_bits = 10 + m.pick(5).to_u32()
+    m.screeny = if m.is(35) { 100 } else { 0 }
+    m.past = [.None; 8]
+}
+
+/// The head of the film (5.5).
+fn Maker.film_head(mut m: Maker) -> Vec<u8> {
+    let p = m.tools
+    m.number(3, 0)
+    m.write(m.short)
+    m.write(m.short)
+    m.timed = false
+    m.even = false
+    m.choices = [(m.layers, false)]
+    if m.short { m.number(5, 8) } else {
+        let delay: u32 = 0
+        if m.flag(15) {
+            m.number(32, 1)
+            m.number(32, 30)
+            m.even = m.flag(50)
+            if m.even { m.number(3, 2) }
+            m.timed = m.flag(50)
+            if m.timed {
+                delay = m.any(5).to_u32() + 1
+                m.any(32)
+                m.free_bits = m.any(5).to_u32() + 1
+                m.show_bits = m.any(5).to_u32() + 1
+            }
+        }
+        let has_delay = m.flag(20)
+        let n = m.of([1, 1, 2])
+        m.number(5, n - 1)
+        m.choices = []
+        for i in 0..n {
+            let layers = if i == 0 { m.layers } else { m.of([0, 0x101]) }
+            m.number(12, layers)
+            let level = m.of([8, 8, 4])
+            m.number(5, level)
+            if level > 7 { m.flag(50) }
+            let timed = m.timed && m.flag(50)
+            if timed {
+                m.any(delay)
+                m.any(delay)
+                m.flag(50)
+            }
+            if has_delay && m.flag(50) { m.any(4) }
+            m.choices.push((layers, timed))
+        }
+    }
+    let (wide, high) = m.size
+    m.size_bits = (std.num.max<u32>(bits_for(wide), m.of([4, 9, 16]).to_u32()), std.num.max<u32>(bits_for(high), m.of([4, 9, 16]).to_u32()))
+    m.number(4, m.size_bits.0.to_u64() - 1)
+    m.number(4, m.size_bits.1.to_u64() - 1)
+    m.number(m.size_bits.0, wide - 1)
+    m.number(m.size_bits.1, high - 1)
+    if !m.short {
+        m.write(m.numbered)
+        if m.numbered {
+            m.number(4, m.id_less.to_u64() - 2)
+            let more = std.num.min<u32>(m.id_bits - m.id_less - 1, 7)
+            m.number(3, more.to_u64())
+            m.id_bits = m.id_less + 1 + more
+        }
+    }
+    m.large = m.flag(50)
+    m.flag(p)
+    m.flag(p)
+    m.bends = false
+    m.ordered = false
+    m.old_moves = false
+    m.screen = 2
+    m.whole = 2
+    m.order_bits = 0
+    if !m.short {
+        m.flag(p)
+        m.flag(p)
+        m.bends = m.flag(p)
+        m.flag(p)
+        m.ordered = m.flag(90)
+        if m.ordered {
+            m.flag(p)
+            m.old_moves = m.flag(p)
+        }
+        if !m.flag(80) { m.screen = if m.flag(m.screeny) { 1 } else { 0 } }
+        if m.screen != 0 && !m.flag(80) { m.whole = if m.flag(50) { 1 } else { 0 } }
+        if m.ordered {
+            m.order_bits = m.of([3, 5, 7, 8]).to_u32()
+            m.number(3, m.order_bits.to_u64() - 1)
+        }
+    }
+    m.widens = m.flag(p)
+    m.directions = m.flag(70)
+    m.restores = m.flag(70)
+    m.write(m.deep)
+    m.write(false)
+    if m.flag(30) { m.number(24, m.of([0x010101, 0x090F09, 0x010D06, 0x020200])) }
+    m.flag(50)
+    m.any(2)
+    m.own_v = m.flag(30)
+    m.grainy = m.flag(30)
+    m.bytes(true)
+}
+
+/// How much later `a` is than `b` (7.10.2.1).
+fn Maker.apart(m: Maker, a: i64, b: i64) -> i64 {
+    if !m.ordered { return 0 }
+    let half = 1i64 << (m.order_bits - 1).to_i64()
+    ((a - b) & (half - 1)) - ((a - b) & half)
+}
+
+fn Maker.order_of(m: Maker, i: u64) -> i64 { if m.past[i] is .Some(p) { p.order } else { 0 } }
+
+/// The head of a picture (5.9), and what tiles need of it: none if it is one that is shown again. `None` if it can't be.
+fn Maker.picture(mut m: Maker, first: bool, layer: (u64, u64)) -> Option<Page> {
+    let ready = m.ready()
+    // 0: a key, 1: from others, 2: alone, 3: a switch.
+    let kind: u64 = if first || ready.is_empty() { 0 } else { m.of([0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3]) }
+    if kind == 1 && ready.len() < 8 && m.is(90) { kind = 2 }
+    let (shown, showable, robust) = (true, true, true)
+    if m.short { kind = 0 } else {
+        if first || ready.is_empty() { m.write(false) } else if m.flag(8) {
+            let i = m.of(ready)
+            m.number(3, i)
+            if m.timed && !m.even { m.any(m.show_bits) }
+            if m.past[i] is .Some(p) {
+                if m.numbered { m.number(m.id_bits, p.id) }
+                if p.key { m.past = [.Some(p); 8] }
+            }
+            return .Some(Page { tiles: 0 })
+        }
+        m.number(2, kind)
+        shown = m.flag(if first { 100 } else { 80 })
+        if shown && m.timed && !m.even { m.any(m.show_bits) }
+        if !shown { showable = m.flag(80) }
+        robust = kind == 3 || (kind == 0 && shown) || m.flag(15)
+    }
+    let alone = kind == 0 || kind == 2
+    if kind == 0 && shown { m.past = [.None; 8] }
+    let learns = !m.flag(10)
+    let screen = if m.screen == 2 { m.flag(m.screeny) } else { m.screen == 1 }
+    let whole = screen && (if m.whole == 2 { m.flag(30) } else { m.whole == 1 }) || alone
+    if m.numbered {
+        m.id = (m.id + 1 + m.pick(3)) % (1u64 << m.id_bits.to_u64())
+        m.number(m.id_bits, m.id)
+        // Those that are too far away are gone.
+        let far = 1u64 << m.id_less.to_u64()
+        for i in 0..8u64 { if m.past[i] is .Some(p) { if m.id > far && (p.id > m.id || p.id < m.id - far) || m.id <= far && p.id > m.id && p.id < (1u64 << m.id_bits.to_u64()) + m.id - far { m.past[i] = .None } } }
+    }
+    let own_size = kind == 3 || (!m.short && m.flag(25))
+    m.order += [1i64, 1, 1, 2, -1, -2, 4][m.pick(7)]
+    let order = m.order & ((1i64 << m.order_bits.to_i64()) - 1)
+    m.number(m.order_bits, order.to_u64())
+    let lead: u64 = 7
+    if !alone && !robust { lead = m.any(3) }
+    if m.timed && m.flag(30) { for c in m.choices.clone() { if c.1 && (c.0 == 0 || (c.0 >> layer.0 & 1 == 1 && c.0 >> (layer.1 + 8) & 1 == 1)) { m.any(m.free_bits) } } }
+    let keep: u64 = 255
+    if kind != 3 && !(kind == 0 && shown) {
+        keep = if m.is(33) { m.pick(256) } else { 1u64 << m.pick(8) }
+        // One that is alone can't be kept in all places.
+        if kind == 2 && keep == 255 { keep = 1 }
+        m.number(8, keep)
+    }
+    if (!alone || keep != 255) && robust && m.ordered {
+        for i in 0..8u64 {
+            let (now, v) = (m.order_of(i), m.order_of(i))
+            if m.is(1) { v = m.pick(1u64 << m.order_bits.to_u64()).to_i64() }
+            m.number(m.order_bits, v.to_u64())
+            if v != now { m.past[i] = .None }
+        }
+    }
+    ready = m.ready()
+    let (page, refs, copies, fine): (Page, Vec<u64>, bool, bool) = (Page {}, [], false, false)
+    if alone {
+        page = m.read_size(own_size, [])
+        if screen && page.wide == page.width { copies = m.flag(60) }
+    } else {
+        if ready.is_empty() { return .None }
+        let short = m.ordered && m.flag(if ready.len() == 8 { 20 } else { 0 })
+        if short {
+            let (last, gold) = (m.any(3), m.any(3))
+            refs = m.guess(order, last, gold)
+        }
+        for i in 0..7u64 {
+            if !short {
+                refs.push(m.of(ready))
+                m.number(3, refs[i])
+            }
+            if m.numbered { if m.past[refs[i]] is .Some(p) { m.number(m.id_less, m.id.wrapping_sub(p.id + 1) & ((1u64 << m.id_less.to_u64()) - 1)) } }
+        }
+        let found = false
+        if own_size && !robust {
+            for i in refs {
+                if m.past[i] is .Some(p) {
+                    if m.flag(if m.fits(p.width, p.height, refs) { 30 } else { 0 }) {
+                        page = m.widen(p.width, p.height, refs)
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        if !found { page = m.read_size(own_size, refs) }
+        if !whole { fine = m.flag(50) }
+        if !m.flag(70) { m.any(2) }
+        m.flag(80)
+        if !robust && m.old_moves { m.flag(80) }
+    }
+    if !m.short && learns { m.flag(30) }
+    let before = Old {}
+    if lead != 7 { if m.past[refs[lead]] is .Some(p) { before = p } }
+    m.write_tiles(mut page)
+    let base = [0u64, 0, m.pick(256), m.pick(30), m.pick(256), 255][m.pick(6)]
+    m.number(8, base)
+    let apart = false
+    let same = true
+    for i in 0..5u64 {
+        if i == 1 && m.own_v { apart = m.flag(50) }
+        if i >= 3 && !apart { break }
+        if m.flag(10) { if m.signed(7) != 0 { same = false } }
+    }
+    if m.flag(30) { for _ in 0..(if m.own_v { 3u64 } else { 2 }) { m.any(4) } }
+    let steps = m.write_segments(before.steps, lead == 7, alone)
+    if base > 0 && m.flag(30) {
+        m.any(2)
+        if !copies && m.flag(50) {
+            m.any(2)
+            m.flag(50)
+        }
+    }
+    let exact = same
+    for v in steps { if base.to_i64() + v > 0 { exact = false } }
+    if !exact && !copies {
+        let levels = [m.of([0, m.pick(64), m.pick(20)]), m.of([0, m.pick(64), m.pick(20)])]
+        for v in levels { m.number(6, v) }
+        if levels != [0, 0] { m.any(12) }
+        m.number(3, m.of([0, 0, m.pick(8)]))
+        if m.flag(70) && m.flag(50) { for _ in 0..10 { if m.flag(30) { m.signed(7) } } }
+        if m.directions {
+            m.any(2)
+            for _ in 0..1u64 << m.any(2) { m.any(12) }
+        }
+    }
+    if !(exact && page.wide == page.width) && !copies && m.restores {
+        let how = [m.any(2), m.any(2), m.any(2)]
+        if how != [0, 0, 0] {
+            if m.large { m.flag(50) } else if m.flag(50) { m.flag(50) }
+            if how[1] + how[2] > 0 { m.flag(50) }
+        }
+    }
+    if !exact { m.flag(80) }
+    if !alone && m.flag(80) && m.ordered && m.can_skip(order, refs) { m.flag(80) }
+    if !alone && !robust && m.bends { m.flag(90) }
+    m.flag(20)
+    let old = Old { width: page.width, height: page.height, order, id: m.id, key: kind == 0, steps }
+    if !alone { old.global = m.write_global(before.global, fine) }
+    if m.grainy && (shown || showable) { m.write_grain(kind == 1) }
+    for i in 0..8u64 { if keep >> i & 1 == 1 { m.past[i] = .Some(old) } }
+    .Some(page)
+}
+
+/// The places with a picture.
+fn Maker.ready(m: Maker) -> Vec<u64> { [i for i in 0..8u64 if m.past[i] is .Some(_)] }
+
+/// Whether a picture of this size can be from `refs`.
+fn Maker.fits(m: Maker, wide: u64, high: u64, refs: [u64]) -> bool {
+    for i in refs { if m.past[i] is .Some(p) { if 2 * wide < p.width || 2 * high < p.height || wide > 16 * p.width || high > 16 * p.height { return false } } }
+    true
+}
+
+fn Maker.read_size(mut m: Maker, own: bool, refs: [u64]) -> Page {
+    let (wide, high) = m.size
+    if own {
+        for _ in 0..20 {
+            wide = m.size.0
+            high = m.size.1
+            if m.is(70) {
+                wide = most(wide / 2, 1) + m.pick(wide - most(wide / 2, 1) + 1)
+                high = most(high / 2, 1) + m.pick(high - most(high / 2, 1) + 1)
+            }
+            if m.fits(wide, high, refs) { break }
+        }
+        m.number(m.size_bits.0, wide - 1)
+        m.number(m.size_bits.1, high - 1)
+    }
+    let page = m.widen(wide, high, refs)
+    if m.flag(10) { m.any(32) }
+    page
+}
+
+fn Maker.widen(mut m: Maker, wide: u64, high: u64, refs: [u64]) -> Page {
+    let by: u64 = if m.widens && m.is(30) { 9 + m.pick(8) } else { 8 }
+    if !m.fits((wide * 8 + by / 2) / by, high, refs) { by = 8 }
+    if m.widens {
+        m.write(by > 8)
+        if by > 8 { m.number(3, by - 9) }
+    }
+    let w = (wide * 8 + by / 2) / by
+    Page { width: wide, height: high, wide: w, cols: (w + 7) / 8 * 2, rows: (high + 7) / 8 * 2 }
+}
+
+/// The references that are only told by two of them (7.8).
+fn Maker.guess(m: Maker, order: i64, last: u64, gold: u64) -> Vec<u64> {
+    let found: [Option<u64>; 7] = [.Some(last), .None, .None, .Some(gold), .None, .None, .None]
+    let used: u64 = 1u64 << last | 1u64 << gold
+    let away = [m.apart(m.order_of(i), order) for i in 0..8u64]
+    let n: u64 = 0
+    for k in [6u64, 4, 5, 1, 2, 4, 5, 6] {
+        n += 1
+        if found[k] is .Some(_) { continue }
+        let best: Option<u64> = .None
+        for i in 0..8u64 {
+            if used >> i & 1 == 1 || (n <= 3) != (away[i] >= 0) { continue }
+            let better = true
+            if best is .Some(b) { better = if n == 2 || n == 3 { away[i] < away[b] } else { away[i] >= away[b] } }
+            if better { best = .Some(i) }
+        }
+        if best is .Some(b) {
+            found[k] = best
+            used = used | 1u64 << b
+        }
+    }
+    let first: u64 = 0
+    for i in 0..8u64 { if away[i] < away[first] { first = i } }
+    [f ?? first for f in found]
+}
+
+/// Whether blocks can be the mean of two pictures without more words (5.9.22).
+fn Maker.can_skip(m: Maker, order: i64, refs: [u64]) -> bool {
+    let (one, two): (Option<i64>, Option<i64>) = (.None, .None)
+    for i in refs {
+        let o = m.order_of(i)
+        let d = m.apart(o, order)
+        if d < 0 && (if one is .Some(v) { m.apart(o, v) > 0 } else { true }) { one = .Some(o) }
+        if d > 0 && (if two is .Some(v) { m.apart(o, v) < 0 } else { true }) { two = .Some(o) }
+    }
+    let .Some(v) = one else { return false }
+    if two is .Some(_) { return true }
+    for i in refs { if m.apart(m.order_of(i), v) < 0 { return true } }
+    false
+}
+
+/// How the picture is cut (5.9.15).
+fn Maker.write_tiles(mut m: Maker, mut page: Page) {
+    let square: u64 = if m.large { 32 } else { 16 }
+    let (cols, rows) = ((page.cols + square - 1) / square, (page.rows + square - 1) / square)
+    let (across, down, n, k): (u32, u32, u64, u64) = (0, 0, 0, 0)
+    if m.flag(60) {
+        while 1u64 << across.to_u64() < cols && m.flag(60) { across += 1 }
+        while 1u64 << down.to_u64() < rows && m.flag(60) { down += 1 }
+        let (step, line) = ((cols + (1u64 << across.to_u64()) - 1) >> across.to_u64(), (rows + (1u64 << down.to_u64()) - 1) >> down.to_u64())
+        n = (cols + step - 1) / step
+        k = (rows + line - 1) / line
+    } else {
+        let at: u64 = 0
+        while at < cols {
+            at += m.below(cols - at) + 1
+            n += 1
+        }
+        at = 0
+        while at < rows {
+            at += m.below(rows - at) + 1
+            k += 1
+        }
+        across = bits_for(n - 1)
+        down = bits_for(k - 1)
+    }
+    page.tiles = n * k
+    page.log = across + down
+    if page.log > 0 {
+        m.number(page.log, m.pick(page.tiles))
+        m.number(2, 3)
+        page.bytes = 4
+    }
+}
+
+fn Maker.write_segments(mut m: Maker, before: [i64; 8], fresh: bool, alone: bool) -> [i64; 8] {
+    if !m.flag(35) { return [0; 8] }
+    let given = fresh || m.flag(70)
+    if !fresh && given { m.flag(50) }
+    if !fresh && !m.flag(60) { return before }
+    let steps: [i64; 8] = [0; 8]
+    for i in 0..8u64 {
+        for k in 0..8u64 {
+            if !m.flag([50u64, 20, 20, 20, 20, 5, 3, 3][k]) { continue }
+            if k == 0 { steps[i] = std.num.clamp<i64>(m.signed(9), -255, 255) } else if k < 5 { m.signed(7) } else if k == 5 { m.number(3, if alone { 0 } else { m.pick(8) }) }
+        }
+    }
+    steps
+}
+
+/// How whole pictures move (5.9.24).
+fn Maker.write_global(mut m: Maker, before: [[i64; 6]; 8], fine: bool) -> [[i64; 6]; 8] {
+    let out: [[i64; 6]; 8] = [[0, 0, 65536, 0, 0, 65536]; 8]
+    for i in 1..8u64 {
+        // 0: not, 1: aside, 2: turned, 3: bent.
+        let kind: u64 = if !m.flag(30) { 0 } else if m.flag(40) { 2 } else if m.flag(40) { 1 } else { 3 }
+        if kind >= 2 {
+            for k in 2..(if kind == 3 { 6u64 } else { 4 }) { out[i][k] = m.part(before[i][k], if k == 2 || k == 5 { 65536 } else { 0 }, 12, 15) }
+            if kind == 2 {
+                out[i][4] = 0 - out[i][3]
+                out[i][5] = out[i][2]
+            }
+        }
+        let coarse: u32 = if fine { 0 } else { 1 }
+        if kind >= 1 { for k in 0..2u64 { out[i][k] = if kind == 1 { m.part(before[i][k], 0, 9 - coarse, 3 - coarse) } else { m.part(before[i][k], 0, 12, 6) } } }
+    }
+    out
+}
+
+/// One number of it, told by the one before.
+fn Maker.part(mut m: Maker, old: i64, one: i64, bits: u32, exact: u32) -> i64 {
+    let (shift, half) = ((16 - exact).to_i64(), 1i64 << bits.to_i64())
+    (m.near(2 * half + 1, (old >> shift) - (one >> shift) + half) - half << shift) + one
+}
+
+fn Maker.near(mut m: Maker, n: i64, v: i64) -> i64 {
+    let (k, at, v0, more) = (3u32, 0i64, 0i64, false)
+    while true {
+        let size = 1i64 << k.to_i64()
+        if n <= at + 3 * size {
+            v0 = m.below((n - at).to_u64()).to_i64() + at
+            break
+        }
+        if !m.flag(40) {
+            v0 = m.any(k).to_i64() + at
+            break
+        }
+        if more { k += 1 }
+        more = true
+        at += size
+    }
+    if v * 2 <= n { nearer(v, v0) } else { n - 1 - nearer(n - 1 - v, v0) }
+}
+
+fn nearer(near: i64, v: i64) -> i64 { if v > 2 * near { v } else if v & 1 == 1 { near - ((v + 1) >> 1) } else { near + (v >> 1) } }
+
+/// The film grain (5.9.30).
+fn Maker.write_grain(mut m: Maker, other: bool) {
+    if !m.flag(80) { return }
+    m.any(16)
+    if other && !m.flag(80) {
+        m.any(3)
+        return
+    }
+    let first = m.write_points(14)
+    let by_luma = m.flag(30)
+    let points: [u64; 3] = [first, 0, 0]
+    if !by_luma && first > 0 { for p in 1..3u64 { points[p] = m.write_points(10) } }
+    m.any(2)
+    let lag = m.any(2)
+    let n = 2 * lag * (lag + 1)
+    // Values close to 128 don't let the noise explode.
+    let near = m.is(70)
+    for p in 0..3u64 { if points[p] > 0 || (p > 0 && by_luma) { for _ in 0..n + (if p > 0 && first > 0 { 1u64 } else { 0 }) { m.number(8, if near { 108 + m.pick(41) } else { m.pick(256) }) } } }
+    m.any(4)
+    for p in 1..3u64 { if points[p] > 0 { m.any(25) } }
+    let _ = m.any(2)
+}
+
+fn Maker.write_points(mut m: Maker, most: u64) -> u64 {
+    let n = m.pick(most + 1)
+    m.number(4, n)
+    for i in 0..n {
+        m.number(8, i * 18 + m.pick(18))
+        m.any(8)
+    }
+    n
+}
+
+/// A part of the data (5.3).
+fn unit(kind: u8, layer: Option<(u64, u64)>, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [kind << 3 | 2]
+    if layer is .Some(l) {
+        out[0] = out[0] | 4
+        out.push((l.0 << 5 | l.1 << 3).to_u8())
+    }
+    let n = body.len()
+    while n > 127 {
+        out.push((n & 127 | 128).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+    out.append_copy(body)
+    out
+}
+
+fn Maker.noise(mut m: Maker, n: u64) -> Vec<u8> { [m.pick(256).to_u8() for _ in 0..n] }
+
+/// All of one time: mostly one picture that is shown.
+fn Maker.time(mut m: Maker, first: bool) -> Vec<u8> {
+    let out = unit(2, .None, [])
+    let first = first
+    if !first && m.is(3) {
+        // Other settings: the next picture has to start anew.
+        m.start()
+        first = true
+    }
+    if first { out.append_copy(unit(1, .None, m.film_head())) }
+    if m.is(10) {
+        let (kind, n) = (m.of([5, 15, 8, 0, 9]).to_u8(), m.pick(20))
+        out.append_copy(unit(kind, .None, m.noise(n)))
+    }
+    for i in 0..m.of([1, 1, 1, 2, 3]) {
+        let layer: (u64, u64) = if m.layers != 0 && !first { (m.pick(2), m.pick(2)) } else { (0, 0) }
+        let kept = m.layers == 0 || (m.layers >> layer.0 & 1 == 1 && m.layers >> (layer.1 + 8) & 1 == 1)
+        let (past, id, order) = (m.past, m.id, m.order)
+        let page = m.picture(first && i == 0, layer)
+        if !kept || page is .None {
+            m.past = past
+            m.id = id
+            m.order = order
+        }
+        let head = m.w.clone()
+        let mark: Option<(u64, u64)> = if m.layers != 0 || m.is(5) { .Some(layer) } else { .None }
+        let whole = m.bytes(true)
+        let .Some(page) = page else { continue }
+        let together = page.tiles > 0 && m.is(50)
+        if !together { out.append_copy(unit(3, mark, whole)) }
+        let at: u64 = 0
+        while at < page.tiles {
+            let to = if m.is(50) { at + 1 + m.pick(page.tiles - at) } else { page.tiles }
+            if at == 0 && together {
+                m.w = head.clone()
+                while m.w.len() % 8 != 0 { m.w.push(0) }
+            }
+            if page.tiles > 1 && m.flag(if at > 0 || to < page.tiles { 100 } else { 30 }) {
+                m.number(page.log, at)
+                m.number(page.log, to - 1)
+            }
+            let body = m.bytes(false)
+            for k in at..to {
+                let n = m.of([1, 5, 40, 400, 1500])
+                let tile = m.noise(1 + m.pick(n))
+                if k + 1 < to { for b in 0..page.bytes { body.push((tile.len() - 1 >> 8 * b & 255).to_u8()) } }
+                body.append_copy(tile)
+            }
+            if at > 0 && m.is(10) { out.append_copy(unit(7, mark, whole)) }
+            out.append_copy(unit(if at == 0 && together { 6 } else { 4 }, mark, body))
+            at = to
+        }
+    }
+    out
+}
+
+fn film(seed: u64) -> Vec<Vec<u8>> {
+    let m = Maker.new(seed)
+    [m.time(i == 0) for i in 0..m.of([2, 6, 10])]
+}
+
+// ---------------------------------------------------------------- what comes out
+
+fn hash(p: Plane) -> u32 {
+    let s: u32 = 7
+    match p {
+        .Small { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+        .Large { samples } => for v in samples { s = s.wrapping_mul(31).wrapping_add(v.to_u32()) }
+    }
+    s
+}
+
+/// As `crates/av1/examples/av1.rs` prints it.
+fn Picture.line(p: Picture) -> str { "${p.width} ${p.height} ${p.bits} ${p.pts} ${p.primaries} ${p.curve} ${p.matrix} ${if p.full_range { 1u32 } else { 0 }} ${hash(p.y)} ${hash(p.u)} ${hash(p.v)}\n" }
+
+/// All that a decoder says of a film, line by line.
+fn lines(all: Vec<Vec<u8>>, threads: u64) -> Vec<str> needs { std.tasks.Tasks } {
+    let d = Decoder.new(threads)
+    let out: Vec<str> = []
+    let n: i64 = 0
+    for f in all {
+        n += 1000
+        match try d.decode(f, n) {
+            .Ok(x) => for p in x { out.push(p.line()) }
+            .Err(e) => out.push("${e.message()}\n")
+        }
+    }
+    match try d.flush() {
+        .Ok(x) => for p in x { out.push(p.line()) }
+        .Err(e) => out.push("${e.message()}\n")
+    }
+    out
+}
+
+fn text(all: Vec<str>) -> u32 {
+    let s: u32 = 7
+    for x in all { for b in std.bytes.of_str(x) { s = s.wrapping_mul(31).wrapping_add(b.to_u32()) } }
+    s
+}
+
+/// The films with noise in the tests.
+const SEEDS: [u64; 48] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 52, 54, 82, 234, 354, 771, 813, 1679
+]
+
+/// What Rust makes of each, as the hash of its lines.
+const KNOWN: [u32; 48] = [
+    1236409695, 378242552, 2322197668, 1475139462, 1136117382, 3433493859, 1293469053, 654105540, 3571680565,
+    2821255563, 2690438151, 1268158778, 850950610, 1882443378, 2254337837, 384738353, 1273411670, 2613949582,
+    3889606673, 3520392544, 1254318883, 3728436883, 3134912615, 1556163297, 1542467186, 629564281, 800317966,
+    1780943292, 4267720322, 2250814076, 2696877996, 564238756, 2532768700, 2735238030, 749531188, 3030831676,
+    4069766569, 424423830, 1260240214, 335296418, 2071047157, 1416311145, 3738326691, 1744114039, 326639657,
+    709981365, 3018320402, 3623840675
+]
+
+test "films with noise are as in Rust" {
+    provide { std.tasks.PoolTasks } {
+        let wrong: Vec<u64> = []
+        for i in 0..SEEDS.len() { if text(lines(film(SEEDS[i]), 1)) != KNOWN[i] { wrong.push(SEEDS[i]) } }
+        assert wrong.is_empty()
+    }
+}
+
+test "several threads make the same pictures" {
+    provide { std.tasks.PoolTasks } {
+        for i in 0..12u64 {
+            let one = lines(film(i), 1)
+            for threads in [2u64, 3, 8] { assert lines(film(i), threads) == one }
+        }
+    }
+}
+
+/// Bytes, written with two digits each.
+fn bytes_of(s: str) -> Vec<u8> {
+    let (out, all): (Vec<u8>, Vec<u8>) = ([], std.bytes.of_str(s))
+    for i in 0..all.len() / 2 {
+        let v: u8 = 0
+        for k in 0..2u64 { v = v << 4 | (if all[i * 2 + k] > 57 { all[i * 2 + k] - 87 } else { all[i * 2 + k] - 48 }) }
+        out.push(v)
+    }
+    out
+}
+
+test "heads that can't be, and films that aren't decoded" {
+    provide { std.tasks.PoolTasks } {
+        for (data, message) in [
+            ("0a0b0000002798107d004f18881a091009ec90298e5115a4", "invalid AV1 data: context_update_tile_id")
+            ("18", "invalid AV1 data: frame before sequence header")
+            ("0a10021000440008dbfc012800007fa760103208100502e00ce2e0c0", "invalid AV1 data: frame is missing tile coverage")
+            ("0a0b000000327fe004006690c4320d1117f8000d7740511223d1bb9d", "invalid AV1 data: frame size")
+            ("0a0f0002002478281038027d9090f092c01a2110fc43437080403fe4800003fcdc12cbdc1ffbfff2007ff80004eda50519a8ff90", "invalid AV1 data: num_cb_points")
+            ("0a0c020004471100a04ceb99e7331a2d100180a0500402e4034e486af32fb381b68cddc66c010dd2eb31d7fbd7c6eaec1eab87e669d07ca7c1104c2201", "invalid AV1 data: num_cr_points")
+            ("12000a110010002000123c1e000a75d772121e12783218100940185fe07fe03ff00001fe0009eff0803fe0606000ba", "invalid AV1 data: num_y_points")
+            ("92", "invalid AV1 data: obu_forbidden_bit")
+            ("0a0c020004471100a04ceb99e7331a2d100180a0500402e4034e486af32fb381b68cddc66c010dc9d2eb31d7fbeaec1eab87e669d07ca7c1104c2201b3", "invalid AV1 data: point_cb_value")
+            ("0a0c020004571100a04ceb99e7331a2d100180a0500402e4034e486af32fb381b68cddc66c0109c9d2eb31d7fbd7c61eab87e669d07ca7c1104c2201b3", "invalid AV1 data: point_cr_value")
+            ("0a0a000000461029861a42221a0b1044000b65397b0e46b58835be4a39d645e9cc9dfc9b242201", "invalid AV1 data: point_y_value")
+            ("0a0b0000002798107d004f18881a093009ec90298e5115a4", "invalid AV1 data: reference to an empty slot")
+            ("0b0c02000141f0001807401a21904a05b67880320a19a0", "invalid AV1 data: show_existing_frame of an empty slot")
+            ("0a10021000440008dbfc012800007fa760103208100502e00cc2e0c0", "invalid AV1 data: tile group range")
+            ("20", "invalid AV1 data: tile group without a frame header")
+            ("0a0b0200002eddf7290035425a1a0b15395f3c3b37a6001b8320221b8a00000000ef00000000d9000000008b00000000e3000000003d1a2475c9", "invalid AV1 data: tile is covered by multiple tile groups")
+            ("0a110400000000000000020000000000000000", "invalid AV1 data: uvlc")
+            ("52", "truncated AV1 data")
+            ("0a0c420004411e0f80129f7efc441a0a160023994de8954000802201a2", "unsupported AV1 feature: only 4:2:0 video with 8 or 10 bits")
+            ("0893", "unsupported AV1 feature: seq_profile > 2")
+        ] {
+            let d = Decoder.new(1)
+            match try d.decode(bytes_of(data), 0) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message() == message
+            }
+            assert d.flush()?.is_empty()
+        }
+        // Nothing comes from nothing.
+        let d = Decoder.new(2)
+        assert d.decode([], 0)?.is_empty() && d.flush()?.is_empty()
+    }
+}
+
+test "what is left of films after something wrong is as in Rust" {
+    provide { std.tasks.PoolTasks } {
+        let all: Vec<(Vec<str>, u32)> = [
+            (["12000a0e001303404050f80122113ff7bc6c36000f11f83fe005bf1002bdd6ce7c803ad0"], 862666880)
+            (["12000a0e0013014040491e03000c77f579881e0007170179", "1280"], 2337518727)
+            (["12000a0d00000043fc02340030fffa89401a06100788001e882202fd0e", "12001a0c287f12790003830b202022015a"], 2539487046)
+            (["12000a071a3d0009f7fc043600074401024ed042f21a18c5fe"], 3844406739)
+            (["12000a0d00000021c7095edda021a0c6801a0a383fc32a8001dcb8962822012a"], 2143715730)
+            (["12000a0d00000043fc00fc00fc02188040322f1802c8000000002291d8cdc310411e7ec27378a661c935187c07e4d5636e9bc3c400b27244b8cd3a97f11ae6510705", "120032300a0004b2000000002291d8cdc310411e7ec27378a661c935187c07e4d5636e9bc3c400b27244b8cd3a97f11ae6510705", "12001a0d34078200000005900000000008", "12001a0198", "120022282291d8cdc310411e7ec27378a661c935187c07e4d5636e9bc3c400b27244b8cd3a97f11ae6510705"], 3058843440)
+            (["12000a0d00000043fc00fc00fc02188040322f1802c8000000002291d8cdc310411e7ec27378a661c935187c07e4d5636e9bc3c400b27244b8cd3a97f11ae6510705", "12001a0d34078200000005900000000008", "120022282291d8cdc310411e7ec27378a661c935187c07e4d5636e9bc3c400b27244b8cd3a97f11ae6510705"], 2289188290)
+            (["12000a0a00000144e343e85bea6232061002c007e575"], 603273862)
+        ]
+        for (units, known) in all {
+            let units = [bytes_of(u) for u in units]
+            let one = lines(units, 1)
+            assert text(one) == known
+            // With several threads, errors come at another time.
+            if !(one.any { l => l.contains("AV1 data") }) { assert lines(units, 8) == one }
+        }
+        // With one thread, nothing waits for more data.
+        let d = Decoder.new(1)
+        assert d.decode(film(0)[0], 0)?.len() > 0 && d.flush()?.is_empty()
+    }
+}
+
+test "what Rust decodes and this doesn't" {
+    provide { std.tasks.PoolTasks } {
+        let all: Vec<(Vec<str>, str)> = [
+            (["13000a0a00010340d1f86fc5412036000814aecc010000f215", "12001e00397324924951b3781bf903b1305c88d192f804020100ff08044004096e2017fffc08002050020b38abb5bf44f31f2926cf34a522592fe26d1040260002cb8b"], "invalid AV1 data: reference frame size\n")
+            (["12000a18040000000400000078000011ff001e0003009a34043418d01a0a14e3fe4081ed1949852822010f1a06525004eb407022028f1d", "122bd0453209523404b90a7a90ce3f", "12000a0e00030322fc0003a850c88101002a1e", "120036081253f57a0001d2d880f4898814d316c5c0a5b4", "120036201a33fa001fe236f4001d520b74e85e24075420c9849cd602b4bbde"], "invalid AV1 data: reference frame format differs from the current frame\n")
+            (["12000a0d00000043fc001c001c0218804032081802c80000000000", "12000a0c20000047f80038003804300432081802c80000000000", "120032081802c80000000000"], "invalid AV1 data: frame before sequence header\n")
+        ]
+        for (units, message) in all { assert lines([bytes_of(u) for u in units], 1).contains(message) }
+    }
+}
+
+test "small films with very many pictures don't fill the memory" {
+    provide { std.tasks.PoolTasks } {
+        let head = bytes_of("12000a0d00000043fc001c001c02188040")
+        let key = bytes_of("32081802c80000000000")
+        for threads in [1u64, 4] {
+            // All in one part.
+            let d = Decoder.new(threads)
+            let all = head.clone()
+            for _ in 0..300 { all.append_copy(key) }
+            assert d.decode(all, 0)?.len() + d.flush()?.len() == 300 && d.frames.len() <= 24
+            // The same one again and again, before it is decoded.
+            let d = Decoder.new(threads)
+            let all = head.clone()
+            all.append_copy(key)
+            let n = d.decode(all, 0)?.len()
+            for i in 0..300u64 {
+                n += d.decode(bytes_of("12001a0188"), 0)?.len()
+                assert d.out.len() <= 2 * threads + 4
+            }
+            assert n + d.flush()?.len() == 301
+        }
+    }
+}
+
+test "random input never ends the program" {
+    provide { std.tasks.PoolTasks } {
+        let m = Maker.new(4242)
+        for round in 0..80u64 {
+            let d = Decoder.new(1 + round % 2)
+            for f in film(100 + round) {
+                let f = f.clone()
+                for _ in 0..m.pick(4) {
+                    let at = m.pick(std.num.min<u64>(f.len(), [12u64, 60, 5000][m.pick(3)]))
+                    f[at] = f[at] ^ (1u8 << m.pick(8).to_u8())
+                }
+                if m.is(10) { f.truncate(m.pick(f.len())) }
+                try { d.decode(f, 0)? } catch { _ => [] }
+            }
+            try { d.flush()? } catch { _ => [] }
+        }
+    }
+}
