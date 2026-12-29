@@ -1,0 +1,43 @@
+/// The calls into `native/gpu.m`.
+namespace gpu
+
+/// Where a call failed, as a place in `STEPS`, and the number the Mac gave.
+@repr(C) @derive(Copy)
+struct Fail { step: i32 = 0, status: i32 = 0 }
+
+/// The graphics chip of the Mac. Handles are 0 when a call failed.
+pub extern service Metal {
+    fn open(mut fail_at: Fail) -> u64 = "gd_open"
+    fn close(renderer: u64) = "gd_close"
+    fn upload(renderer: u64, bytes: u32, width: u32, height: u32, y: [u8], uv: [u8], y_stride: u32, uv_stride: u32, mut fail_at: Fail) -> u64 = "gd_upload"
+    fn import(renderer: u64, bytes: u32, width: u32, height: u32, image: u64, mut fail_at: Fail) -> u64 = "gd_import"
+    fn draw(renderer: u64, frame: u64, numbers: [f32], width: u32, height: u32, mut fail_at: Fail) -> u64 = "gd_draw"
+    fn read(image: u64, mut out: [u8], mut fail_at: Fail) -> i32 = "gd_read"
+    fn release(object: u64) = "gd_release"
+}
+
+const STEPS: [str; 9] = ["", "opening the graphics chip", "compiling the shader", "making the pipeline", "making a texture", "importing a picture", "making a picture to draw into", "drawing", "reading a picture"]
+
+@derive(Eq, Show)
+pub enum Error {
+    Frame { what: str }
+    Target
+    /// The Mac refused it.
+    Platform { step: str, status: i32 }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Frame { what } => "invalid frame: $what"
+        .Target => "invalid draw target or rectangle"
+        .Platform { step, status } => "$step failed ($status)"
+    }
+}
+
+fn Fail.error(f: Fail) -> Error { Error.Platform { step: STEPS[std.num.clamp<i32>(f.step, 0, 8).to_u64()].clone(), status: f.status } }
+
+/// Checks the handle a call gave.
+fn Fail.check(f: Fail, handle: u64) -> u64 fails { Error } {
+    if handle == 0 { fail f.error() }
+    handle
+}

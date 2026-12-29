@@ -1,0 +1,330 @@
+namespace gpu
+
+// ---------------------------------------------------------------- pictures
+
+struct Fixture { width: u32, height: u32, crop: (u32, u32, u32, u32), format: platform.PixelFormat, color: Color, y: Vec<u8>, uv: Vec<u8>, y_stride: u32, uv_stride: u32 }
+
+/// Ramps, also darker than black and brighter than white, grey above and colours below. Gaps between lines are 0, so
+/// that reading them would show.
+fn Fixture.new(width: u32, height: u32, format: platform.PixelFormat, color: Color) -> Fixture {
+    let bytes: u32 = if format == .P010 { 2 } else { 1 }
+    let f = Fixture { width, height, crop: (0, 0, width, height), format, color, y: [], uv: [], y_stride: width * bytes + 8, uv_stride: width * bytes + 16 }
+    f.y = fill(width, height, f.y_stride, bytes, true)
+    f.uv = fill(width, height / 2, f.uv_stride, bytes, false)
+    f
+}
+
+fn fill(width: u32, rows: u32, stride: u32, bytes: u32, bright: bool) -> Vec<u8> {
+    let out = std.Vec.filled((stride * (rows - 1) + width * bytes).to_u64(), 0u8)
+    for y in 0..rows {
+        for x in 0..width {
+            let v = if bright { (x * 251 / width + y * 7) % 256 } else if y < rows / 2 { 128 } else { 72 + (x * 13 + y * 17) % 113 }
+            put(mut out, (y * stride + x * bytes).to_u64(), if bytes == 1 { v } else { v * 4 + x % 4 }, bytes)
+        }
+    }
+    out
+}
+
+fn put(mut d: [u8], at: u64, v: u32, bytes: u32) {
+    if bytes == 1 { d[at] = v.to_u8() } else {
+        d[at] = (v << 6 & 255).to_u8()
+        d[at + 1] = (v >> 2).to_u8()
+    }
+}
+
+fn Fixture.samples(f: Fixture) -> Samples {
+    Samples { width: f.width, height: f.height, crop: f.crop, format: f.format, y: f.y, uv: f.uv, y_stride: f.y_stride, uv_stride: f.uv_stride, color: f.color }
+}
+
+/// The pixels of a picture from memory.
+fn drawn(r: Renderer, s: Samples, width: u32, height: u32) -> Vec<u8> needs { Metal } fails { Error } {
+    let f = r.upload(s)?
+    defer (move f).release()
+    pixels(r, f, width, height)?
+}
+
+fn pixels(r: Renderer, f: Frame, width: u32, height: u32) -> Vec<u8> needs { Metal } fails { Error } {
+    let d = r.draw(f, width, height)?
+    defer (move d).release()
+    d.pixels()?
+}
+
+// ---------------------------------------------------------------- the same colours, one by one in 64 bits
+
+// Ported from the reference in `crates/gpu/src/tests.rs`, adapted from FilmCraft (MIT OR Apache-2.0). It shares nothing
+// with the shader.
+
+fn pq_encode(nits: f64) -> f64 {
+    let p = std.f64.pow(std.num.clamp<f64>(nits, 0.0, 10000.0) / 10000.0, 2610.0 / 16384.0)
+    std.f64.pow((3424.0 / 4096.0 + 2413.0 / 128.0 * p) / (1.0 + 2392.0 / 128.0 * p), 2523.0 / 32.0)
+}
+
+fn pq_decode(e: f64) -> f64 {
+    let p = std.f64.pow(std.num.max<f64>(e, 0.0), 32.0 / 2523.0)
+    std.f64.pow(std.num.max<f64>(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p), 16384.0 / 2610.0) * 10000.0
+}
+
+fn tone(nits: f64, peak: f64) -> f64 {
+    if peak <= 203.0 { return std.num.min<f64>(nits, 203.0) }
+    let most = pq_encode(peak)
+    let x = std.num.min<f64>(pq_encode(nits) / most, 1.0)
+    let end = pq_encode(203.0) / most
+    let knee = 1.5 * end - 0.5
+    if x < knee { return nits }
+    let t = (x - knee) / (1.0 - knee)
+    pq_decode(((2.0 * t * t * t - 3.0 * t * t + 1.0) * knee + (t * t * t - 2.0 * t * t + t) * (1.0 - knee) + (3.0 * t * t - 2.0 * t * t * t) * end) * most)
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+fn least(c: [f64; 3]) -> f64 { std.num.min<f64>(std.num.min<f64>(c[0], c[1]), c[2]) }
+
+fn most(c: [f64; 3]) -> f64 { std.num.max<f64>(std.num.max<f64>(c[0], c[1]), c[2]) }
+
+fn light(v: f64, t: Transfer) -> f64 {
+    match t {
+        .Bt1886 => std.f64.pow(v, 2.4)
+        .Srgb => if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+        .Pq => pq_decode(v) / 203.0
+        .Hlg => if v <= 0.5 { v * v / 3.0 } else { (std.f64.exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0 }
+    }
+}
+
+/// What brightness and colours, as they are stored, look like: red, green and blue from 0 to 255, in sRGB.
+fn look(code: [f64; 3], format: platform.PixelFormat, color: Color) -> [f64; 3] {
+    let (one, top): (f64, f64) = if format == .P010 { (4.0, 1023.0) } else { (1.0, 255.0) }
+    let full = color.range == .Full
+    let y = if full { code[0] / top } else { (code[0] / one - 16.0) / 219.0 }
+    let (cb, cr) = if full { ((code[1] - 128.0 * one) / top, (code[2] - 128.0 * one) / top) } else { ((code[1] / one - 128.0) / 224.0, (code[2] / one - 128.0) / 224.0) }
+    let (kr, kb): (f64, f64) = match color.matrix { .Bt601 => (0.299, 0.114), .Bt709 => (0.2126, 0.0722), .Bt2020 => (0.2627, 0.0593) }
+    let kg = 1.0 - kr - kb
+    let c = [y + (2.0 - 2.0 * kr) * cr, y - 2.0 * kb * (1.0 - kb) / kg * cb - 2.0 * kr * (1.0 - kr) / kg * cr, y + (2.0 - 2.0 * kb) * cb]
+    let wide = color.primaries == .Bt2020
+    for i in 0..3u64 { c[i] = light(std.num.clamp<f64>(c[i], 0.0, 1.0), color.transfer) }
+    if color.transfer == .Hlg {
+        let weights: [f64; 3] = if wide { [0.2627, 0.6780, 0.0593] } else { [0.2126, 0.7152, 0.0722] }
+        let by = std.f64.pow(dot(c, weights), 0.2) * 1000.0 / 203.0
+        for i in 0..3u64 { c[i] = c[i] * by }
+    }
+    if wide { c = [dot([1.660491, -0.587641, -0.072850], c), dot([-0.124550, 1.132900, -0.008349], c), dot([-0.018151, -0.100579, 1.118730], c)] }
+    let m = most(c)
+    if color.transfer is .Pq | .Hlg && m > 0.0 {
+        let by = tone(m * 203.0, if color.transfer == .Hlg { 1000.0 } else { color.peak.to_f64() }) / (m * 203.0)
+        for i in 0..3u64 { c[i] = c[i] * by }
+    }
+    let low = least(c)
+    if low < 0.0 {
+        let l = dot(c, [0.2126, 0.7152, 0.0722])
+        for i in 0..3u64 { c[i] = if l <= 0.0 { 0.0 } else { l + (c[i] - l) * l / (l - low) } }
+    }
+    for i in 0..3u64 {
+        let v = std.num.clamp<f64>(c[i], 0.0, 1.0)
+        c[i] = (if v <= 0.0031308 { 12.92 * v } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) * 255.0
+    }
+    c
+}
+
+/// Brightness (0) or a colour (1, 2) at a place between samples, from those that are shown.
+fn Fixture.at(f: Fixture, what: u32, x: f64, y: f64) -> f64 {
+    let half: u32 = if what == 0 { 1 } else { 2 }
+    let bytes: u32 = if f.format == .P010 { 2 } else { 1 }
+    let (px, py) = (x / half.to_f64() - 0.5, y / half.to_f64() - 0.5)
+    let (fx, fy) = (px - std.f64.floor(px), py - std.f64.floor(py))
+    let sum = 0.0
+    for (dx, dy, part) in [(0.0f64, 0.0f64, (1.0 - fx) * (1.0 - fy)), (1.0, 0.0, fx * (1.0 - fy)), (0.0, 1.0, (1.0 - fx) * fy), (1.0, 1.0, fx * fy)] {
+        let sx = std.num.clamp<f64>(std.f64.floor(px) + dx, (f.crop.0 / half).to_f64(), ((f.crop.0 + f.crop.2 - 1) / half).to_f64()).to_u32()
+        let sy = std.num.clamp<f64>(std.f64.floor(py) + dy, (f.crop.1 / half).to_f64(), ((f.crop.1 + f.crop.3 - 1) / half).to_f64()).to_u32()
+        let (d, stride, place) = if what == 0 { (f.y[..], f.y_stride, sx) } else { (f.uv[..], f.uv_stride, sx * 2 + what - 1) }
+        let i = (sy * stride + place * bytes).to_u64()
+        let v = if bytes == 1 { d[i].to_u32() } else { (d[i].to_u32() | d[i + 1].to_u32() << 8) >> 6 }
+        sum += v.to_f64() * part
+    }
+    sum
+}
+
+/// How far the pixels are from what they should be, at most.
+fn Fixture.worst(f: Fixture, got: [u8], width: u32, height: u32) -> f64 {
+    let worst = 0.0
+    for y in 0..height {
+        for x in 0..width {
+            let (sx, sy) = (f.crop.0.to_f64() + (x.to_f64() + 0.5) / width.to_f64() * f.crop.2.to_f64(), f.crop.1.to_f64() + (y.to_f64() + 0.5) / height.to_f64() * f.crop.3.to_f64())
+            let c = look([f.at(0, sx, sy), f.at(1, sx, sy), f.at(2, sx, sy)], f.format, f.color)
+            let at = ((y * width + x) * 4).to_u64()
+            for i in 0..3u64 {
+                let far = got[at + 2 - i].to_f64() - c[i]
+                worst = std.num.max<f64>(worst, if far < 0.0 { 0.0 - far } else { far })
+            }
+            if got[at + 3] != 255 { return 255.0 }
+        }
+    }
+    worst
+}
+
+// ---------------------------------------------------------------- tests
+
+test "all kinds of colours" {
+    provide { Metal } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        for format in [platform.PixelFormat.Nv12, platform.PixelFormat.P010] {
+            for matrix in [Matrix.Bt601, Matrix.Bt709, Matrix.Bt2020] {
+                for range in [Range.Limited, Range.Full] {
+                    for transfer in [Transfer.Bt1886, Transfer.Srgb, Transfer.Pq, Transfer.Hlg] {
+                        for primaries in [Primaries.Bt709, Primaries.Bt2020] {
+                            let f = Fixture.new(32, 16, format, Color { matrix, range, transfer, primaries })
+                            // Rounding alone makes 0.5.
+                            assert f.worst(drawn(r, f.samples(), 46, 20)?, 46, 20) < 1.6
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "how bright a film gets" {
+    provide { Metal } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        for transfer in [Transfer.Pq, Transfer.Hlg, Transfer.Bt1886] {
+            for peak in [203.0f32, 204.0, 600.0, 4000.0, 10000.0] {
+                let f = Fixture.new(32, 16, .P010, Color { matrix: .Bt2020, transfer, primaries: .Bt2020, peak })
+                assert f.worst(drawn(r, f.samples(), 32, 16)?, 32, 16) < 1.6
+            }
+        }
+    }
+}
+
+test "only what is shown is read" {
+    provide { Metal } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        for format in [platform.PixelFormat.Nv12, platform.PixelFormat.P010] {
+            let bytes: u32 = if format == .P010 { 2 } else { 1 }
+            for crop in [(0u32, 0u32, 64u32, 36u32), (3, 2, 21, 11), (9, 31, 21, 11), (63, 47, 1, 1), (5, 6, 7, 1)] {
+                let f = Fixture.new(64, 48, format, Color {})
+                f.crop = crop
+                let want = drawn(r, f.samples(), 50, 40)?
+                assert f.worst(want, 50, 40) < 1.6
+                // Bright colours all around it change nothing.
+                let (x0, y0, x1, y1) = (crop.0, crop.1, crop.0 + crop.2, crop.1 + crop.3)
+                let top: u32 = if bytes == 1 { 255 } else { 1023 }
+                for y in 0..48u32 { for x in 0..64u32 { if x < x0 || x >= x1 || y < y0 || y >= y1 { put(mut f.y, (y * f.y_stride + x * bytes).to_u64(), top, bytes) } } }
+                for y in 0..24u32 {
+                    for x in 0..32u32 {
+                        if x >= x0 / 2 && x <= (x1 - 1) / 2 && y >= y0 / 2 && y <= (y1 - 1) / 2 { continue }
+                        put(mut f.uv, (y * f.uv_stride + x * 2 * bytes).to_u64(), top, bytes)
+                        put(mut f.uv, (y * f.uv_stride + (x * 2 + 1) * bytes).to_u64(), 0, bytes)
+                    }
+                }
+                assert drawn(r, f.samples(), 50, 40)? == want
+            }
+        }
+    }
+}
+
+test "pictures that are drawn stay as they are" {
+    provide { Metal } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        let (a, b) = (Fixture.new(32, 16, .Nv12, Color {}), Fixture.new(32, 16, .P010, Color { transfer: .Pq }))
+        let (one, two) = (r.upload(a.samples())?, r.upload(b.samples())?)
+        defer (move one).release()
+        defer (move two).release()
+        let first = r.draw(one, 64, 32)?
+        defer (move first).release()
+        let was = first.pixels()?
+        // Of the same size, then of others, and the first again.
+        for (w, h) in [(64u32, 32u32), (64, 32), (10, 300), (64, 32), (64, 20), (30, 20), (1, 1)] {
+            let d = r.draw(two, w, h)?
+            defer (move d).release()
+            assert (d.width, d.height) == (w, h) && d.pixels()?.len() == (w * h * 4).to_u64()
+            assert d.handle() != first.handle() && d.handle() != 0
+        }
+        assert first.pixels()? == was
+        assert pixels(r, one, 64, 32)? == was
+    }
+}
+
+/// The message for a picture that can't be drawn.
+fn refusal(r: Renderer, s: Samples) -> str needs { Metal } { try { (move r.upload(s)?).release(); "" } catch { e => e.message() } }
+
+test "what can't be drawn" {
+    provide { Metal } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        let f = Fixture.new(32, 16, .P010, Color {})
+        let bright = 0.0f32 / 0.0
+        assert refusal(r, f.samples()) == ""
+        for (w, h) in [(0u32, 16u32), (31, 16), (32, 15), (32, 0), (4294967295, 2), (8194, 2), (2, 8194)] {
+            assert refusal(r, Samples { width: w, height: h, ..f.samples() }) == "invalid frame: 4:2:0 requires even dimensions, 2..8192 within device limits"
+        }
+        for crop in [(0u32, 0u32, 0u32, 16u32), (0, 0, 32, 0), (0, 0, 33, 16), (1, 0, 32, 16), (0, 2, 32, 15), (4294967295, 0, 2, 2), (0, 4294967295, 2, 2)] {
+            assert refusal(r, Samples { crop, ..f.samples() }) == "invalid frame: crop must be a non-empty rectangle within the frame"
+        }
+        for peak in [bright, 1.0 / 0.0, -1.0, 202.9, 10001.0] { assert refusal(r, Samples { color: Color { peak }, ..f.samples() }) == "invalid frame: peak must be finite and in 203..10000 nits" }
+        let short = "invalid frame: short plane or stride"
+        assert refusal(r, Samples { y: f.y[..f.y.len() - 1], ..f.samples() }) == short
+        assert refusal(r, Samples { uv: f.uv[..f.uv.len() - 1], ..f.samples() }) == short
+        for stride in [62u32, 0, 4294967295] {
+            assert refusal(r, Samples { y_stride: stride, ..f.samples() }) == short
+            assert refusal(r, Samples { uv_stride: stride, ..f.samples() }) == short
+        }
+        // Lines without gaps are fine.
+        assert refusal(r, Samples { y_stride: 64, uv_stride: 64, ..f.samples() }) == ""
+        assert refusal(r, Samples { y_stride: 65, ..f.samples() }) == "invalid frame: stride must be aligned to a plane texel"
+        assert refusal(r, Samples { uv_stride: 66, ..f.samples() }) == "invalid frame: stride must be aligned to a plane texel"
+        let up = r.upload(f.samples())?
+        defer (move up).release()
+        for (w, h) in [(0u32, 1u32), (1, 0), (16385, 1), (1, 16385)] { assert (try { pixels(r, up, w, h)?; "" } catch { e => e.message() }) == "invalid draw target or rectangle" }
+        assert pixels(r, up, 16384, 1)?.len() == 65536 && pixels(r, up, 1, 16384)?.len() == 65536
+        for (w, h) in [(8192u32, 2u32), (2, 8192)] {
+            let most = Fixture.new(w, h, .P010, Color {})
+            assert refusal(r, most.samples()) == ""
+        }
+    }
+}
+
+/// H.265 films of one picture of 64x64, made by ffmpeg: `hvcC` and the picture. With 8 bits and with 10, each first
+/// with a limited range, then with the full one.
+const FILMS: [(str, str); 4] = [
+    ("AQFgAAAAkAAAAAAAHvAA/P34+AAADwOgAAEAGEABDAH//wFgAAADAJAAAAMAAAMAHpWYCaEAAQAoQgEBAWAAAAMAkAAAAwAAAwAeoCCBBZZWaSTK8BaAgAAAAwCAAAAMBKIAAQAHRAHBcrQiQA==", "AAAA7ygBrwTYx20KCN+8x1nLfP82hL+Yh2zoDaH9uc5u4XYJgA+6njA7kH1a3w/yf2WWvFi+OdB5JpTsGJnbnIWSkgeA7JQgvjb8RDV4dDB062TdMtW2Z8wiUSKYrsPGu8a33yfnR5ilbaPg5+9WjGkGeoHQij4Np4hcMqZTHZhWYNXUxvUfSYrNWr7UCaHUwpU/7lv/+DVtfyQoJxSUcCVACyg4J6qA971pSZf45EvWXZlED+nI9X/ZkIf+QA/kuS8trP7E9RygABGTi2tPwQEjKEuTVaCJM4zcHaqNZTTTuhnayBjRSmHh3Xe4/9kmL5PW")
+    ("AQFgAAAAkAAAAAAAHvAA/P34+AAADwOgAAEAGEABDAH//wFgAAADAJAAAAMAAAMAHpWYCaEAAQAoQgEBAWAAAAMAkAAAAwAAAwAeoCCBBZZWaSTK8BbAgAAAAwCAAAAMBKIAAQAHRAHBcrQiQA==", "AAABIigBrwTY2d9ZqJh5ShecyHF2v1yPA7EYEW3HS56ftzz8U6aHXnWKIWznjzT+niPOOUhDCx1cHVhTDZlST04ZKgOiVlEUgt7S9jj2DbS6WsKd57lJF0vRr2Wn6sCqn3Cxy8OK/J5mxLrLmpPtUixd1A0ktOh20ACJT5RFDmVSDEXfa+nqbnff1mKshX9BfNOZS/3wr/wQwjIzozV5k1Q2vyEgMEAZ4tTaUIVARh3KeDki5adMGMBZC166aETSgyEKwaarDAv6rl+WCdTogWSZ8SSw/tzNpSjRp8bkcM60veJJKqRiNO3+RTMHGo9jl1pgH9TVB8jMnSp8icysISjTuqcZpJpnVR5r2OvdMFCEjNNUHnZSmrJG8forxcxLn2ldfM3w")
+    ("AQIgAAAAkAAAAAAAHvAA/P36+gAADwOgAAEAGEABDAH//wIgAAADAJAAAAMAAAMAHpWYCaEAAQAqQgEBAiAAAAMAkAAAAwAAAwAeoCCBBNllZpJMrwFoCAAAAwAIAAADAMBAogABAAdEAcFytCJA", "AAAA8CgBrwTY/uY6zlvn+bQl/MQ7Z0BtD+3Oc3dYMpL6SWrSXPMjpgu7arLdw6MGFYVRz4TgRdWh7ZEwZThu0lEhDRWPZnMut3oWE7eRubIe94ftEOm2U3L1Xi3+ET4r9m5qYnwtN1I6YaY1dE11wlyAoaLuUgeVDA7cnxreTNst3Tq7SZHbauxlGKz53MOwwZQM+nqw6hA+qlZIoapWoW/ErdhLwWYq9lSx7PxblWjWtkelULRw2mgU5amHaDecJOd35bqwIh0cqxsOFvfdGiRjz6dHO8hzxLmfCnpvI2Zq6bl9SGqUUrwPmyF59XP+iM9owA==")
+    ("AQIgAAAAkAAAAAAAHvAA/P36+gAADwOgAAEAGEABDAH//wIgAAADAJAAAAMAAAMAHpWYCaEAAQAqQgEBAiAAAAMAkAAAAwAAAwAeoCCBBNllZpJMrwFsCAAAAwAIAAADAMBAogABAAdEAcFytCJA", "AAABHCgBrwTY/uaF5zIcXa/XI8DsRgRbcdLnp+3PPxTpodedYohbOePNP6eI845SEMLHVwdWFMNmVJPThkqA6JWURSC3tL2OPYNtLpawp3nuUdlTRGvZj2Q/Nd/cNLLxMSqUh1vOsuak+1FOov0mXcExneGZwzo82ZBHvQY18o27SvKL39ZirIWDYww1O7LU9gV5dFZBka00PMmqG19/ex7dNA/ksrP2xIt4Kus+B4VhfYxFb+kuNcJUFDswqoFrGF1QrOlQpoD9RAskw/Gh3Hh3shUjGsaUhpqUQv3dxJHGWA6pYAwgnUxUcYgwD3K1wK2xmSFaR3WqvjJ5K1wb/oVLRxaUyav4OvucRcxsaFm7RBeI8XK+5bcJRiePiJI/")
+]
+
+/// The picture of a film that has one. The decoder is gone after it.
+fn only(move d: platform.Decoder, data: [u8]) -> Vec<platform.Frame> needs { platform.Mac } fails { platform.Error } {
+    defer (move d).close()
+    Vec.drain_with(d.decode(data, 0)?) { move f => (move f).release() }
+    d.flush()?
+}
+
+test "pictures of the decoder, without a copy" {
+    provide { Metal, platform.Mac } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        for i in 0..4u64 {
+            let d = platform.Decoder.new(.Hevc, std.enc.base64_decode_vec(std.bytes.of_str(FILMS[i].0), .Standard)?)?
+            let all = only(move d, std.enc.base64_decode_vec(std.bytes.of_str(FILMS[i].1), .Standard)?)?
+            defer Vec.drain_with(move all) { move f => (move f).release() }
+            assert all.len_linear() == 1
+            let p = all.view_linear()[0]
+            let (range, wrong): (Range, Range) = if i % 2 == 1 { (.Full, .Limited) } else { (.Limited, .Full) }
+            let color = Color { matrix: .Bt2020, range, transfer: .Pq, primaries: .Bt2020 }
+            let planes = p.planes()?
+            let stride: u32 = if i < 2 { 64 } else { 128 }
+            let s = Samples { width: 64, height: 64, crop: (2, 3, 50, 41), format: if i < 2 { .Nv12 } else { .P010 }, y: planes.0, uv: planes.1, y_stride: stride, uv_stride: stride, color }
+            // The picture says its range itself.
+            let f = r.import(p, Color { range: wrong, ..color }, s.crop)?
+            defer (move f).release()
+            assert f.color == color
+            assert pixels(r, f, 90, 70)? == drawn(r, s, 90, 70)?
+            for crop in [(0u32, 0u32, 66u32, 2u32), (0, 0, 2, 0)] {
+                assert (try { (move r.import(p, color, crop)?).release(); "" } catch { e => e.message() }) == "invalid frame: crop must be a non-empty rectangle within the frame"
+            }
+            assert (try { (move r.import(p, Color { peak: 1.0 }, s.crop)?).release(); "" } catch { e => e.message() }) == "invalid frame: peak must be finite and in 203..10000 nits"
+        }
+    }
+}

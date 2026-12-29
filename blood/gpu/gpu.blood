@@ -1,0 +1,162 @@
+/// Turns pictures of a film into pictures for the screen: from brightness and colours, with 8 or 10 bits, HDR or not, to
+/// sRGB. The result is a `CVPixelBufferRef`, which a window of `pkg/ui` shows with `bind_external`.
+///
+/// Ported from `crates/gpu/src/{lib,macos}.rs`.
+namespace gpu
+
+@derive(Copy, Eq, Show)
+pub enum Matrix { Bt601, Bt709, Bt2020 }
+
+@derive(Copy, Eq, Show)
+pub enum Range { Limited, Full }
+
+@derive(Copy, Eq, Show)
+pub enum Transfer {
+    /// Films that aren't HDR: gamma 2.4.
+    Bt1886
+    Srgb
+    Pq
+    Hlg
+}
+
+@derive(Copy, Eq, Show)
+pub enum Primaries { Bt709, Bt2020 }
+
+/// HDR is mapped to a screen whose white has 203 cd/m².
+@derive(Copy, Eq, Show)
+pub struct Color {
+    matrix: Matrix = .Bt709
+    range: Range = .Limited
+    transfer: Transfer = .Bt1886
+    primaries: Primaries = .Bt709
+    /// The brightest a film with PQ gets, in cd/m². For HLG it is always 1000.
+    peak: f32 = 1000.0
+}
+
+/// A picture in normal memory. Lines may have gaps between them; the last one ends with its last sample.
+pub struct Samples {
+    width: u32
+    height: u32
+    /// What is shown: x, y, width and height. Nothing else is ever read.
+    crop: (u32, u32, u32, u32)
+    format: platform.PixelFormat
+    y: [u8]
+    uv: [u8]
+    /// Bytes from one line to the next.
+    y_stride: u32
+    uv_stride: u32
+    color: Color
+}
+
+/// Draws. It has to be closed. Only one thread at a time may use it.
+pub linear struct Renderer { priv handle: u64 }
+
+/// A picture in the memory of the graphics chip. It can be drawn more than once, until `release`.
+pub linear struct Frame {
+    format: platform.PixelFormat
+    color: Color
+    crop: (u32, u32, u32, u32)
+    priv handle: u64
+}
+
+/// A picture for the screen. Once a window shows it, it can be released: its memory is used again when no one needs it.
+pub linear struct Drawn {
+    width: u32
+    height: u32
+    priv image: u64
+}
+
+pub fn Renderer.new() -> Renderer needs { Metal } fails { Error } {
+    let f = Fail {}
+    let handle = Metal.open(mut f)
+    Renderer { handle: f.check(handle)? }
+}
+
+pub fn Renderer.close(move r: Renderer) needs { Metal } {
+    let Renderer { handle } = move r
+    Metal.close(handle)
+}
+
+pub fn Frame.release(move f: Frame) needs { Metal } {
+    let Frame { handle, .. } = move f
+    Metal.release(handle)
+}
+
+pub fn Drawn.release(move d: Drawn) needs { Metal } {
+    let Drawn { image, .. } = move d
+    Metal.release(image)
+}
+
+/// The `CVPixelBufferRef`, for `Window.bind_external` with `.PixelBuffer`. It is good until `release`.
+pub fn Drawn.handle(d: Drawn) -> u64 { d.image }
+
+/// Copies the pixels, 4 bytes each: blue, green, red and 255.
+pub fn Drawn.pixels(d: Drawn) -> Vec<u8> needs { Metal } fails { Error } {
+    let out = std.Vec.filled(d.width.to_u64() * d.height.to_u64() * 4, 0u8)
+    let f = Fail {}
+    if Metal.read(d.image, mut out, mut f) == 0 { fail f.error() }
+    out
+}
+
+fn bad(what: str) -> Error { Error.Frame { what: what.clone() } }
+
+fn check(width: u32, height: u32, crop: (u32, u32, u32, u32)) fails { Error } {
+    for v in [width, height] { if v == 0 || v > 8192 || v % 2 != 0 { fail bad("4:2:0 requires even dimensions, 2..8192 within device limits") } }
+    let (x, y, w, h) = crop
+    if w == 0 || h == 0 || x.saturating_add(w) > width || y.saturating_add(h) > height { fail bad("crop must be a non-empty rectangle within the frame") }
+}
+
+fn Color.check(c: Color) fails { Error } { if !(c.peak >= 203.0 && c.peak <= 10000.0) { fail bad("peak must be finite and in 203..10000 nits") } }
+
+/// `texel` is how many bytes the graphics chip takes at once.
+fn check_plane(d: [u8], stride: u32, row: u32, rows: u32, texel: u32) fails { Error } {
+    if stride < row || (rows - 1).to_u64() * stride.to_u64() + row.to_u64() > d.len() { fail bad("short plane or stride") }
+    if stride % texel != 0 { fail bad("stride must be aligned to a plane texel") }
+}
+
+/// Copies a picture into the memory of the graphics chip.
+pub fn Renderer.upload(r: Renderer, s: Samples) -> Frame needs { Metal } fails { Error } {
+    check(s.width, s.height, s.crop)?
+    s.color.check()?
+    let bytes: u32 = if s.format == .P010 { 2 } else { 1 }
+    let row = s.width * bytes
+    check_plane(s.y, s.y_stride, row, s.height, bytes)?
+    check_plane(s.uv, s.uv_stride, row, s.height / 2, bytes * 2)?
+    let f = Fail {}
+    let handle = Metal.upload(r.handle, bytes, s.width, s.height, s.y, s.uv, s.y_stride, s.uv_stride, mut f)
+    Frame { format: s.format, color: s.color, crop: s.crop, handle: f.check(handle)? }
+}
+
+/// Takes a picture of the decoder without a copy. The decoder doesn't use its memory again before `release`. The picture
+/// says its range itself, whatever `color` has.
+pub fn Renderer.import(r: Renderer, p: platform.Frame, color: Color, crop: (u32, u32, u32, u32)) -> Frame needs { Metal } fails { Error } {
+    color.check()?
+    check(p.info.width, p.info.height, crop)?
+    let range: Range = if p.info.color.full_range { .Full } else { .Limited }
+    let bytes: u32 = if p.info.format == .P010 { 2 } else { 1 }
+    let f = Fail {}
+    let handle = Metal.import(r.handle, bytes, p.info.width, p.info.height, p.handle(), mut f)
+    Frame { format: p.info.format, color: Color { range, ..color }, crop, handle: f.check(handle)? }
+}
+
+/// What the shader has to know: `Numbers` in `native/video.metal`.
+fn Frame.numbers(f: Frame) -> [f32; 16] {
+    let c = f.color
+    let (kr, kb): (f32, f32) = match c.matrix { .Bt601 => (0.299, 0.114), .Bt709 => (0.2126, 0.0722), .Bt2020 => (0.2627, 0.0593) }
+    // Of 10 bits in 16, and of 8.
+    let (scale, most, one): (f32, f32, f32) = if f.format == .P010 { (4.0, 1023.0, 65535.0 / 64.0) } else { (1.0, 255.0, 255.0) }
+    let (from, bright, colors): (f32, f32, f32) = if c.range == .Limited { (16.0 * scale, 219.0 * scale, 224.0 * scale) } else { (0.0, most, most) }
+    let curve: f32 = match c.transfer { .Bt1886 => 0.0, .Srgb => 1.0, .Pq => 2.0, .Hlg => 3.0 }
+    [
+        from, bright, 128.0 * scale, colors, kr, kb, one, curve, if c.primaries == .Bt2020 { 1.0 } else { 0.0 }, if c.transfer == .Hlg { 1000.0 } else { c.peak }, 0.0, 0.0
+        f.crop.0.to_f32(), f.crop.1.to_f32(), f.crop.2.to_f32(), f.crop.3.to_f32()
+    ]
+}
+
+/// Draws what is shown of a picture, scaled to `width` by `height` pixels, and waits for the graphics chip.
+pub fn Renderer.draw(r: Renderer, f: Frame, width: u32, height: u32) -> Drawn needs { Metal } fails { Error } {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { fail .Target }
+    let at = Fail {}
+    let image = Metal.draw(r.handle, f.handle, f.numbers(), width, height, mut at)
+    Drawn { width, height, image: at.check(image)? }
+}
