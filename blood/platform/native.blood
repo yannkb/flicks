@@ -36,8 +36,8 @@ struct RawSound { priming: u32 = 0, trailing: u32 = 0, most_bytes: u32 = 0 }
 @repr(C) @derive(Copy)
 struct RawSoundPacket { from: i64 = 0, count: u32 = 0, frames: u32 = 0, size: u32 = 0 }
 
-/// The decoders and encoders of the Mac.
-pub extern service Mac {
+/// The decoders and encoders of the Mac. Different ones can work on different threads; Blood lets no two threads have the same one.
+pub shareable extern service Mac {
     fn decoder_open(hevc: i32, sets: [u8], sizes: [u32], prefix: u32, format: u32, soft: i32, mut fail_at: Fail) -> u64 = "pf_decoder_open"
     fn decoder_submit(decoder: u64, data: [u8], pts: i64, mut dropped: u32, mut fail_at: Fail) -> i32 = "pf_decoder_submit"
     fn decoder_wait(decoder: u64, last: i32, mut fail_at: Fail) -> i32 = "pf_decoder_wait"

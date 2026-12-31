@@ -1,12 +1,12 @@
 /// The calls into `native/gpu.m`.
-namespace gpu
+namespace flicks_gpu
 
 /// Where a call failed, as a place in `STEPS`, and the number the Mac gave.
 @repr(C) @derive(Copy)
 struct Fail { step: i32 = 0, status: i32 = 0 }
 
 /// The graphics chip of the Mac. Handles are 0 when a call failed.
-pub extern service Metal {
+pub shareable extern service Metal {
     fn open(mut fail_at: Fail) -> u64 = "gd_open"
     fn close(renderer: u64) = "gd_close"
     fn upload(renderer: u64, bytes: u32, width: u32, height: u32, y: [u8], uv: [u8], y_stride: u32, uv_stride: u32, mut fail_at: Fail) -> u64 = "gd_upload"

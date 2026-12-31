@@ -2,7 +2,7 @@
 /// sRGB. The result is a `CVPixelBufferRef`, which a window of `pkg/ui` shows with `bind_external`.
 ///
 /// Ported from `crates/gpu/src/{lib,macos}.rs`.
-namespace gpu
+namespace flicks_gpu
 
 @derive(Copy, Eq, Show)
 pub enum Matrix { Bt601, Bt709, Bt2020 }
@@ -48,7 +48,7 @@ pub struct Samples {
     color: Color
 }
 
-/// Draws. It has to be closed. Only one thread at a time may use it.
+/// Draws. It has to be closed. Several threads may use it.
 pub linear struct Renderer { priv handle: u64 }
 
 /// A picture in the memory of the graphics chip. It can be drawn more than once, until `release`.

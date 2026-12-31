@@ -1,8 +1,9 @@
 /// Draws video with the graphics chip of the Mac: turns the colours of a film, also HDR, into those of the screen. Ported
 /// from `crates/gpu` (MIT OR Apache-2.0), whose colours are adapted from FilmCraft (MIT OR Apache-2.0).
 Package {
-    name: "gpu"
+    name: "flicks_gpu"
     caps: []
+    test_caps: [.Scheduler]
     deps: [Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }]
     ffi: Ffi {
         symbols: ["gd_*"]

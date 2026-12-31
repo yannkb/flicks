@@ -124,8 +124,12 @@ uint64_t gd_draw(uint64_t renderer, uint64_t frame, const float *numbers, size_t
         GdRenderer *r = (__bridge GdRenderer *)(void *)(uintptr_t)renderer;
         GdFrame *f = (__bridge GdFrame *)(void *)(uintptr_t)frame;
         CVPixelBufferRef out = NULL;
-        CVReturn status = set_size(r, width, height);
-        if (!status) status = CVPixelBufferPoolCreatePixelBuffer(NULL, r->pool, &out);
+        CVReturn status;
+        // The only thing of a renderer that changes, for when two threads draw with it.
+        @synchronized(r) {
+            status = set_size(r, width, height);
+            if (!status) status = CVPixelBufferPoolCreatePixelBuffer(NULL, r->pool, &out);
+        }
         if (status || !out) return failed(fail, 6, status);
         MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:width height:height mipmapped:NO];
         t.usage = MTLTextureUsageRenderTarget;

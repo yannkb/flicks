@@ -1,4 +1,4 @@
-namespace gpu
+namespace flicks_gpu
 
 // ---------------------------------------------------------------- pictures
 
@@ -326,5 +326,22 @@ test "pictures of the decoder, without a copy" {
             }
             assert (try { (move r.import(p, Color { peak: 1.0 }, s.crop)?).release(); "" } catch { e => e.message() }) == "invalid frame: peak must be finite and in 203..10000 nits"
         }
+    }
+}
+
+test "two threads draw with one renderer" {
+    provide { Metal, std.tasks.PoolTasks } {
+        let r = Renderer.new()?
+        defer (move r).close()
+        let f = Fixture.new(64, 48, .Nv12, Color {})
+        let sizes: [(u32, u32); 2] = [(64, 48), (90, 30)]
+        let alone = [drawn(r, f.samples(), s.0, s.1)? for s in sizes]
+        // Each size makes the renderer take new memory, while the other thread draws.
+        let wrong = std.tasks.par_map([n for n in 0..400u64], { n =>
+            let s = sizes[n % 2]
+            let got = try { drawn(r, f.samples(), s.0, s.1)? } catch { _ => [] }
+            got != alone[n % 2]
+        })
+        assert !wrong.any({ w => w })
     }
 }
