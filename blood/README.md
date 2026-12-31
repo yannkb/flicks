@@ -27,7 +27,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
-| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | |
+| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface" |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
 
 ## Measured
@@ -224,3 +224,30 @@ Different from Rust:
 - Paths have to be UTF-8, and the texts of errors of the system and of TLS differ.
 
 `compare/answers.py` makes and damages what is read, `compare/certificates.py` makes the certificates and runs both halves.
+
+## The interface
+`trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):
+
+| Motion, 120 beats a second | Beats, frames | Frames over 1.5 beats | Work of the program p50, p95 |
+|---|---|---|---|
+| The page, 1,500 points a second | 721, 721 | 0 | 0.9, 1.7 ms |
+| A shelf, 1,500 points a second | 721, 721 | 0 | 1.2, 2.0 ms |
+| The pointer over the tiles | 601, 601 | 0 | 1.1, 1.9 ms |
+
+A beat has 8.3 ms. The other run with this film lost 3 frames of 2,042. The film shows 24 pictures a second. At rest without a film nothing is drawn. The app takes 15 to 30% of one core and 375 MB, of which 113 MB are the posters it keeps to send. For comparison, Rust and Rune took 1.2 to 2.8 ms (p95) at 60 Hz on an M5 Max, for other motions (`docs/perf.md`, FLK-48).
+
+Not measured: a real screen of 120 Hz, sound, typing in fields, VoiceOver.
+
+What `pkg/ui` lacks, also in 0.0.29, and what `trial` does instead:
+
+- No container scrolls sideways: the app keeps the place of each shelf (`shelf`).
+- A window holds 256 pictures, Flicks in Rust keeps 400: send those near the screen and replace the ones far away. `trial` has 168 and replaces none.
+- Tasks can't wake the window: while a film plays, the app looks every 4 ms, as the Rust app does.
+- Pictures from outside have 8 bits: HDR is turned into SDR first, as in Rust.
+- `pkg/ui` needs Blood's own package `gpu`, so ours is called `flicks_gpu`. `audio` will need another name too.
+
+```sh
+blood build trial.main -o OUT --release   # OUT [film.mp4], Escape or a click leaves the film
+clang -dynamiclib -fobjc-arc -O2 -framework Cocoa -framework Metal -framework QuartzCore -o meter.dylib trial/meter.m
+FREE=1 HZ=120 METER=FOLDER DYLD_INSERT_LIBRARIES=./meter.dylib OUT film.mp4   # FOLDER gets pictures of the window
+```

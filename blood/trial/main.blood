@@ -1,0 +1,99 @@
+/// `trial [film.mp4]`: Home with made-up posters, and a film in its band.
+namespace trial
+
+/// A flat picture that no other tile has: a ground, a disc and a band.
+pub fn poster(n: u64, w: u64, h: u64) -> Vec<u8> {
+    let out = std.Vec.filled(w * h * 4, 255u8)
+    let mix: fn(u64) -> u64 = scramble
+    let a = mix(n * 3 + 1)
+    let b = mix(n * 3 + 2)
+    let ground = (24 + a % 90, 24 + (a >> 8) % 90, 40 + (a >> 16) % 110)
+    let disc = (120 + b % 136, 90 + (b >> 8) % 150, 80 + (b >> 16) % 150)
+    let (cx, cy, r) = (w * (30 + a % 40) / 100, h * (25 + b % 35) / 100, w * (18 + (a >> 24) % 22) / 100)
+    let top = h * (70 + (b >> 24) % 12) / 100
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x.to_i64() - cx.to_i64(), y.to_i64() - cy.to_i64())
+            let c = if (dx * dx + dy * dy).to_u64() < r * r || y >= top && y < top + h / 40 { disc } else { ground }
+            let at = (y * w + x) * 4
+            out[at] = c.0.to_u8()
+            out[at + 1] = c.1.to_u8()
+            out[at + 2] = c.2.to_u8()
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn scramble(n: u64) -> u64 {
+    let x = (n + 0x9e3779b97f4a7c15) * 0xbf58476d1ce4e5b9
+    (x ^ x >> 29) * 0x94d049bb133111eb >> 20
+}
+
+fn declare(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "Flicks", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1280.0, 800.0), min: .Some(ui.app.Size.new(760.0, 520.0)), toolbar: .Unified {} }
+        theme: .Dark
+        capacity: 4096
+    })
+}
+
+/// How many posters go to the graphics chip in one turn, as when they come from a server.
+const UPLOADS: u64 = 2
+
+fn run(wish: Wish, frames: std.sync.Channel<flicks_gpu.Drawn>, posters: Vec<Vec<u8>>) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, flicks_gpu.Metal } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = State { pictures: [ui.ImageId.none() for _ in 0..SHELVES * TILES] }
+    let want: Vec<u64> = []
+    while r.next(mut s, declare, { _w, s, mut v => want.clear(); draw(s, mut v, mut want) }, update) {
+        if !r.is_open(ui.app.MAIN) { return 0 }
+        let scale: f32 = 2.0
+        if r.window(ui.app.MAIN) is .Some(i) {
+            scale = i.scale
+            if i.w != s.w || i.h != s.h { s.w = i.w; s.h = i.h; r.invalidate(ui.app.MAIN) }
+        }
+        let high = if s.full { s.h } else { BAND_H }
+        wish.size.store((s.w * scale).to_u64() << 32 | (high * scale).to_u64(), .Release)
+        let sent: u64 = 0
+        for n in want {
+            if sent == UPLOADS { r.wake_now(); break }
+            if s.pictures[n].is_none() {
+                let size = size_of(n / TILES)
+                let id = ui.ImageId.none()
+                r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(posters[n], size.w.to_u64() * 2, size.h.to_u64() * 2) }
+                s.pictures[n] = id
+                sent += 1
+            }
+        }
+        if sent > 0 { r.invalidate(ui.app.MAIN) }
+        while move frames.try_recv() is .Ok(d) {
+            if ui.ExternalSlot.new(FILM_SLOT) is .Some(slot) {
+                r.with_window(ui.app.MAIN) { mut w => let _ = w.bind_external(slot, .PixelBuffer, d.handle(), true) }
+            }
+            (move d).release()
+            s.playing = true
+            r.set_idle_wait_ms(4)
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.MacUnsafeHost, platform.Mac, flicks_gpu.Metal, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let posters = std.tasks.par_map([n for n in 0..SHELVES * TILES], { n => let size = size_of(n / TILES); poster(n, size.w.to_u64() * 2, size.h.to_u64() * 2) })
+        let wish = Wish { size: std.sync.Atomic.new(2560u64 << 32 | 800), stop: std.sync.Atomic.new(false) }
+        let frames = std.sync.Channel.new<flicks_gpu.Drawn>(4)
+        let code: u8 = 0
+        scope {
+            let film = fork { if args.len() > 0 { try { play(args[0], wish, frames)? } catch { Trouble.Film { what } => std.sys.Stdio.eprintln("the film: $what") } } }
+            code = run(wish, frames, posters)
+            wish.stop.store(true, .Release)
+            std.tasks.Task.join_ok(move film)
+        }
+        std.sync.Channel.close_drain(move frames) { move d => (move d).release() }
+        code
+    }
+}

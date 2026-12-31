@@ -1,0 +1,65 @@
+/// Decodes a film with the hardware in a task of its own and hands each picture to the window when its time comes.
+namespace trial
+
+/// What the window wants of the film: the size to draw at, in pixels, as `width << 32 | height`.
+pub struct Wish { size: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool> }
+
+pub enum Trouble { Film { what: str } }
+
+fn trouble(what: str) -> Trouble { Trouble.Film { what: what.clone() } }
+
+/// Which part of the picture fills a place of this shape.
+pub fn filled(c: (u32, u32, u32, u32), w: u32, h: u32) -> (u32, u32, u32, u32) {
+    if w == 0 || h == 0 { return c }
+    let high = (c.2.to_u64() * h.to_u64() / w.to_u64()).to_u32()
+    if high <= c.3 { return (c.0, c.1 + (c.3 - high) / 2, c.2, std.num.max<u32>(high, 1)) }
+    let wide = (c.3.to_u64() * w.to_u64() / h.to_u64()).to_u32()
+    (c.0 + (c.2 - std.num.min<u32>(wide, c.2)) / 2, c.1, std.num.clamp<u32>(wide, 1, c.2), c.3)
+}
+
+fn colors(c: platform.Color) -> flicks_gpu.Color {
+    flicks_gpu.Color {
+        matrix: match c.matrix { 9 | 10 => .Bt2020, 5 | 6 => .Bt601, _ => .Bt709 }
+        transfer: match c.transfer { 16 => .Pq, 18 => .Hlg, _ => .Bt1886 }
+        primaries: if c.primaries == 9 { .Bt2020 } else { .Bt709 }
+    }
+}
+
+/// Plays the film over and over until told to stop.
+pub fn play(path: str, wish: Wish, out: std.sync.Channel<flicks_gpu.Drawn>) needs { std.sys.Fs, platform.Mac, flicks_gpu.Metal, std.tasks.Tasks } fails { Trouble } {
+    let data = try { std.sys.Fs.read(path)? } catch { _ => fail trouble("it can't be read") }
+    provide { container.Source.Memory(data) } {
+        let film = try { container.mp4.open()? } catch { e => fail trouble(e.message()) }
+        let .Some(at) = film.tracks.find_index({ t => t.kind == .Video }) else { fail trouble("no picture in it") }
+        let r = try { flicks_gpu.Renderer.new()? } catch { e => fail trouble(e.message()) }
+        defer (move r).close()
+        while !wish.stop.load(.Acquire) { once(film, at, r, wish, out)? }
+    }
+}
+
+fn once(film: container.mp4.Film, at: u64, r: flicks_gpu.Renderer, wish: Wish, out: std.sync.Channel<flicks_gpu.Drawn>) needs { container.Source, platform.Mac, flicks_gpu.Metal, std.tasks.Tasks } fails { Trouble } {
+    let t = film.tracks[at]
+    let (codec, config): (platform.Codec, Vec<u8>) = match t.entries[0].codec { .Avc(c) => (.H264, c.bytes()), .Hevc(c) => (.Hevc, c.bytes()), _ => fail trouble("not H.264 or H.265") }
+    let d = try { platform.Decoder.new(codec, config)? } catch { e => fail trouble(e.message()) }
+    defer (move d).close()
+    let from = std.perf.now_ns()
+    for n in 0..t.samples.len() + 1 {
+        if wish.stop.load(.Acquire) { return }
+        let frames = try { if t.samples.get(n) is .Some(x) { d.decode(film.read_sample(at, n)?, x.pts)? } else { d.flush()? } } catch { _ => fail trouble("sample $n") }
+        Vec.drain_with(move frames) { move f =>
+            defer (move f).release()
+            let due = from + std.num.max<i64>(f.pts, 0).to_u64() * 1_000_000_000 / t.timescale.to_u64()
+            let now = std.perf.now_ns()
+            // Drawn 6 ms ahead, so that it is there in time.
+            if due > now + 6_000_000 { let _ = try std.tasks.sleep(std.time.Duration { ns: (due - now - 6_000_000).to_i64() }) }
+            let size = wish.size.load(.Acquire)
+            let (w, h) = ((size >> 32).to_u32(), size.to_u32())
+            let _ = try {
+                let p = r.import(f, colors(f.info.color), filled(f.info.crop, w, h))?
+                defer (move p).release()
+                let shown = r.draw(p, w, h)?
+                if move out.try_send(move shown) is .Err(e) { match move e { .Full { item } | .Closed { item } => (move item).release() } }
+            }
+        }
+    }
+}

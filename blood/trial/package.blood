@@ -1,0 +1,14 @@
+/// One screen of Flicks on `pkg/ui`, to find out whether the interface can be Blood too.
+Package {
+    name: "trial"
+    entry: "trial.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "container", source: .Path { path: "../container" }, caps: [] }
+        Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }
+        Dep { name: "flicks_gpu", source: .Path { path: "../gpu" }, caps: [], allow_ffi: true }
+    ]
+}

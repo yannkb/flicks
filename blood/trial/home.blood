@@ -1,0 +1,199 @@
+/// Home as `crates/ui/src/library/mod.rs` draws it: a film in the band, its name, and shelves of posters.
+namespace trial
+
+const GUTTER: f32 = 48.0
+const TILE_GAP: f32 = 16.0
+const BAR_H: f32 = 64.0
+const BAND_H: f32 = 400.0
+const LIFT: f32 = 1.08
+/// Room above the tiles for a lifted one.
+const ABOVE: f32 = 16.0
+const CAPTION_H: f32 = 56.0
+
+const BG: u32 = 0x0a0b0d
+const RAISED: u32 = 0x1a1b1d
+const TEXT: u32 = 0xf3ede4
+const MUTED: u32 = 0xa3a5a9
+const ACCENT: u32 = 0xfd6f82
+
+pub const FILM_SLOT: u32 = 1
+pub const SHELVES: u64 = 7
+pub const TILES: u64 = 24
+
+const NAMES: [str; 7] = ["Continue Watching", "Recently Added", "Movies", "TV Shows", "Science Fiction", "Documentaries", "Animation"]
+const TITLES: [str; 8] = ["The Quiet Orbit", "Harbour Lights", "Seven Winters", "Paper Tigers", "Low Tide", "The Long Way Down", "Northbound", "A Field of Static"]
+
+pub enum Msg {
+    Strip { shelf: u64, dx: f32, glide: bool }
+    Open(u64)
+    Full
+}
+
+pub struct State {
+    w: f32 = 1280.0
+    h: f32 = 800.0
+    /// How far each shelf is scrolled, and the one that glides.
+    strips: [f32; 7] = [0.0; 7]
+    glide: u64 = 99
+    /// The film fills the window.
+    full: bool = false
+    playing: bool = false
+    pictures: Vec<ui.ImageId> = []
+    /// The pictures the last frame had a place for.
+    opened: u64 = 0
+}
+
+fn ink(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(color)) })
+    v.text_box(key, text, .Fill, .Fixed { pt: (size * 1.4).ceil() }, st)
+}
+
+pub fn wide(shelf: u64) -> bool { shelf == 0 }
+
+pub fn size_of(shelf: u64) -> ui.Size { if wide(shelf) { ui.Size { w: 320.0, h: 180.0 } } else { ui.Size { w: 168.0, h: 252.0 } } }
+
+fn most(s: State, shelf: u64) -> f32 { std.num.max<f32>(2.0 * GUTTER + TILES.to_f32() * (size_of(shelf).w + TILE_GAP) - TILE_GAP - s.w, 0.0) }
+
+pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Vec<u64>) {
+    let base = v.style(ui.Style { bg: .Some(ink(if s.full { 0 } else { BG })) })
+    v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Full)
+        if s.full { player(mut v, s) } else {
+            v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                band(mut v, s)
+                for i in 0..SHELVES { shelf(mut v, s, i, mut want) }
+                v.spacer("end", .Fill, .Fixed { pt: 56.0 })
+            }
+            bar(mut v)
+        }
+    }
+}
+
+fn film(mut v: ui.View<Msg>, s: State, size: ui.Size) {
+    if s.playing && ui.ExternalSlot.new(FILM_SLOT) is .Some(slot) { v.image("film", size, ui.ImageId.external(slot)) }
+}
+
+fn player(mut v: ui.View<Msg>, s: State) {
+    film(mut v, s, ui.Size { w: s.w, h: s.h })
+    v.rect("touch", ui.Box { w: .Fill, h: .Fill })
+    v.on_click(.Full)
+}
+
+fn band(mut v: ui.View<Msg>, s: State) {
+    v.stack("band", ui.Box { w: .Fill, h: .Fixed { pt: BAND_H } }) { mut v =>
+        film(mut v, s, ui.Size { w: s.w, h: BAND_H })
+    }
+    v.col("info", ui.Box { pad: ui.Insets { left: GUTTER, right: GUTTER, top: 28.0, bottom: 40.0 }, gap: 14.0 }) { mut v =>
+        line(mut v, "title", TITLES[s.opened % 8], 48.0, ui.FACE_BOLD, TEXT)
+        line(mut v, "facts", "S1 · E2  ·  2026  ·  45m  ·  4K  ·  HDR", 14.0, ui.FACE_MEDIUM, MUTED)
+        let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.08)), radius: 1.5 })
+        v.row("progress", ui.Box { style: track, w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 3.0 } }) { mut v =>
+            let done = v.style(ui.Style { bg: .Some(ink(ACCENT)), radius: 1.5 })
+            v.rect("done", ui.Box { style: done, w: .Fixed { pt: 108.0 }, h: .Fill })
+        }
+        v.row("buttons", ui.Box { gap: 12.0 }) { mut v =>
+            button(mut v, "play", "Resume", true)
+            button(mut v, "more", "More Info", false)
+        }
+    }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, first: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(if first { ink(TEXT) } else { ui.Color.from_rgb(0xffffff, 0.16) }), hover_bg: .Some(if first { ink(0xdcd6cd) } else { ui.Color.from_rgb(0xffffff, 0.24) }), radius: 10.0
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 46.0 }, align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+        v.on_click(.Full)
+        let words = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(ink(if first { BG } else { TEXT })) })
+        v.text_box("label", label, .Hug, .Hug, words)
+    }
+}
+
+/// A titled row of tiles that scrolls sideways. `pkg/ui` has no such container: the app keeps the place.
+fn shelf(mut v: ui.View<Msg>, s: State, i: u64, mut want: Vec<u64>) {
+    let size = size_of(i)
+    let pitch = size.w + TILE_GAP
+    let high = ABOVE + size.h + CAPTION_H
+    let at = std.num.clamp<f32>(s.strips[i], 0.0, most(s, i))
+    let glide = s.glide == i
+    // While it glides, what leaves and what comes are both in view.
+    let margin = if glide { s.w } else { pitch }
+    let first = std.num.min<u64>((std.num.max<f32>(at - margin, 0.0) / pitch).to_u64(), TILES)
+    let last = std.num.min<u64>(((at + s.w + margin) / pitch).to_u64() + 1, TILES)
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 28.0 }, pad: ui.Insets.xy(GUTTER, 0.0), align: .Center }) { mut v =>
+            line(mut v, "name", NAMES[i], 19.0, ui.FACE_BOLD, TEXT)
+            for (key, by) in [("back", 0.0f32 - 1.0), ("next", 1.0)] {
+                let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.08)), hover_bg: .Some(ui.Color.from_rgb(0xffffff, 0.2)), radius: 14.0 })
+                v.row(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Strip { shelf: i, dx: by * (s.w - 2.0 * GUTTER), glide: true })
+                    v.icon("chevron", if by < 0.0 { "chevron.left" } else { "chevron.right" }, ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec {})
+                }
+            }
+        }
+        let clip = v.style(ui.Style { clip_children: true })
+        v.row("strip", ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: high }, justify: .End }) { mut v =>
+            let slide = v.style(ui.Style { animate: glide })
+            v.row("all", ui.Box { style: slide, w: .Fixed { pt: s.w + at }, h: .Fixed { pt: high }, pad: ui.Insets { top: ABOVE } }) { mut v =>
+                v.spacer("lead", .Fixed { pt: GUTTER + first.to_f32() * pitch }, .Fixed { pt: 1.0 })
+                for t in first..last {
+                    v.col_ix(t, ui.Box { w: .Fixed { pt: pitch }, h: .Fill }) { mut v => tile(mut v, s, i, t, size, mut want) }
+                }
+            }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dx, dy, .. } => if dx.abs() > dy.abs() { .Send(.Strip { shelf: i, dx, glide: false }) } else { .Pass }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+fn tile(mut v: ui.View<Msg>, s: State, i: u64, t: u64, size: ui.Size, mut want: Vec<u64>) {
+    let n = i * TILES + t
+    let plain = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.col("tile", ui.Box { style: plain, w: .Fixed { pt: size.w }, h: .Fill }) { mut v =>
+        let id = v.scope_id()
+        v.on_click(.Open(n))
+        v.describe(0, TITLES[n % 8])
+        let over = v.hover_within(id)
+        let art = v.style(ui.Style {
+            bg: .Some(ink(RAISED)), radius: 6.0, clip_children: true, scale: if over { LIFT } else { 1.0 }, transition: .Curve(motion.Spring { duration: 0.32, bounce: 0.18 })
+        })
+        v.stack("art", ui.Box { style: art, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+            want.push(n)
+            if n < s.pictures.len() && !s.pictures[n].is_none() {
+                let fade = v.style(ui.Style { fade_enter: true })
+                v.image_styled("picture", size, s.pictures[n], fade)
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed { pt: 12.0 })
+        line(mut v, "name", TITLES[n % 8], 14.0, ui.FACE_SEMIBOLD, TEXT)
+        line(mut v, "sub", if wide(i) { "S1 · E${t + 1}  ·  18m left" } else { "${1980 + n % 46}" }, 12.0, ui.FACE_MEDIUM, MUTED)
+    }
+}
+
+/// The bar over the page, which blurs what goes under it.
+fn bar(mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BG, 0.55)), overlay: true, blocks_input: false, frost: 1.0 })
+    v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: BAR_H }, align: .Center, gap: 24.0, pad: ui.Insets { left: 92.0, right: GUTTER } }) { mut v =>
+        for (key, words, on) in [("logo", "flicks", true), ("home", "Home", true), ("search", "Search", false)] {
+            let st = v.style(ui.Style { font: ui.Font.sized(if key == "logo" { 20.0 } else { 14.0 }, if key == "logo" { ui.FACE_BOLD } else { ui.FACE_MEDIUM }), color: .Some(ink(if on { TEXT } else { MUTED })) })
+            v.text_box(key, words, .Hug, .Hug, st)
+        }
+    }
+}
+
+pub fn update(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
+    match m {
+        .Strip { shelf, dx, glide } => {
+            s.strips[shelf] = std.num.clamp<f32>(s.strips[shelf] + dx, 0.0, most(s, shelf))
+            s.glide = if glide { shelf } else { 99 }
+        }
+        .Open(n) => { s.opened = n }
+        .Full => s.full = !s.full
+    }
+}
