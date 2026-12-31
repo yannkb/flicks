@@ -1,0 +1,149 @@
+/// The text of a cue: `<i>`, `<b>` and `<u>` become styles. All other tags, `{\an8}` and the like and control characters
+/// are left out, and entities become what they stand for.
+namespace subtitle
+
+const MAX_LINES: u64 = 16
+/// How far the end of a tag, of an override and of an entity may be from its start.
+priv const TAG: u64 = 129
+priv const OVERRIDE: u64 = 64
+priv const ENTITY: u64 = 12
+
+/// Text of one style.
+@derive(Eq, Show)
+pub struct Span {
+    pub text: str
+    pub italic: bool = false
+    pub bold: bool = false
+    pub underline: bool = false
+}
+
+struct Markup {
+    lines: Vec<Vec<Span>> = []
+    line: Vec<Span> = []
+    text: str = ""
+    /// How many `<i>`, `<b>` and `<u>` are open.
+    depth: [u64; 3] = [0; 3]
+}
+
+fn Markup.flush(mut m: Markup) {
+    if m.text.is_empty() { return }
+    let next = Span { text: m.text.clone(), italic: m.depth[0] > 0, bold: m.depth[1] > 0, underline: m.depth[2] > 0 }
+    m.text = ""
+    let n = m.line.len()
+    if n > 0 && m.line[n - 1].italic == next.italic && m.line[n - 1].bold == next.bold && m.line[n - 1].underline == next.underline {
+        m.line[n - 1].text.push(next.text)
+    } else { m.line.push(next) }
+}
+
+fn Markup.end_line(mut m: Markup) {
+    m.flush()
+    let n = m.line.len()
+    if n > 0 {
+        let first = m.line[0].text.clone()
+        m.line[0].text = first[start_of(first)..].clone()
+        let last = m.line[n - 1].text.clone()
+        m.line[n - 1].text = last[0..end_of(last)].clone()
+    }
+    let line = [s.clone() for s in m.line if !s.text.is_empty()]
+    m.line = []
+    if !line.is_empty() && m.lines.len() < MAX_LINES { m.lines.push(line) }
+}
+
+fn Markup.push(mut m: Markup, c: std.text.Char) {
+    if c == '\t' { m.text.push(" ") } else if c >= 32 && c < 127 || c >= 160 { std.text.push_char(mut m.text, c) }
+}
+
+/// Lines of styles. A tag may go over several lines, and ends with the cue.
+fn parse_markup(text: str) -> Vec<Vec<Span>> {
+    let m = Markup {}
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let used = match b {
+            '\n' => {
+                m.end_line()
+                1u64
+            }
+            '<' => m.tag(text, at)
+            '{' => override_len(text, at)
+            '&' => m.entity(text, at)
+            _ => 0
+        }
+        if used > 0 {
+            at += used
+            continue
+        }
+        // Not markup, up to what may be.
+        let from = at
+        at += 1
+        while at < text.len() && !is_special(text.byte(at)) { at += 1 }
+        for c in text[from..at].chars() { m.push(c) }
+    }
+    m.end_line()
+    m.lines
+}
+
+/// All of them are ASCII, so none is within another character.
+fn is_special(b: u8) -> bool { b == '<' || b == '{' || b == '&' || b == '\n' }
+
+/// The length of the tag at `at`, 0 if it isn't one, which may change the style. `<i.class>` counts as `<i>`.
+fn Markup.tag(mut m: Markup, text: str, at: u64) -> u64 {
+    let end = at + 1
+    let most = std.num.min<u64>(text.len(), at + TAG + 1)
+    while end < most && text.byte(end) != '>' && text.byte(end) != '<' && text.byte(end) != '\n' { end += 1 }
+    if end >= most || text.byte(end) != '>' { return 0 }
+    let closing = text.byte(at + 1) == '/'
+    let from = if closing { at + 2 } else { at + 1 }
+    let to = from
+    while to < end && std.text.is_ascii_alnum(text.byte(to)) { to += 1 }
+    if to == from { return 0 }
+    let slot: u64 = match text.byte(from) { 'i' | 'I' => 0, 'b' | 'B' => 1, 'u' | 'U' => 2, _ => 3 }
+    if to == from + 1 && slot < 3 {
+        // What came before has the old style.
+        m.flush()
+        m.depth[slot] = if closing { m.depth[slot].saturating_sub(1) } else { m.depth[slot] + 1 }
+    }
+    end + 1 - at
+}
+
+/// The length of `{\...}` at `at`, or 0.
+fn override_len(text: str, at: u64) -> u64 {
+    if at + 1 >= text.len() || text.byte(at + 1) != '\\' { return 0 }
+    for i in at..std.num.min<u64>(text.len(), at + OVERRIDE) { if text.byte(i) == '}' { return i + 1 - at } }
+    0
+}
+
+/// The length of the entity at `at`, 0 if it isn't one, after adding what it stands for.
+fn Markup.entity(mut m: Markup, text: str, at: u64) -> u64 {
+    let end = at
+    let most = std.num.min<u64>(text.len(), at + ENTITY)
+    while end < most && text.byte(end) != ';' { end += 1 }
+    if end >= most { return 0 }
+    let name = text[at + 1..end]
+    let c: u64 = match name {
+        "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'', "nbsp" => 0xa0, "lrm" => 0x200e, "rlm" => 0x200f
+        _ => {
+            if !name.starts_with("#") { return 0 }
+            code_of(name[1..]) ?? { return 0 }
+        }
+    }
+    let Option.Some(c) = std.text.Char.check(std.num.min<u64>(c, std.u32.MAX.to_u64()).to_u32()) else { return 0 }
+    m.push(c)
+    end + 1 - at
+}
+
+/// `65` or `x41`. Rust takes a `+` before the digits as well.
+fn code_of(text: str) -> Option<u64> {
+    let hex = text.starts_with("x") || text.starts_with("X")
+    let at: u64 = if hex { 1 } else { 0 }
+    if at < text.len() && text.byte(at) == '+' { at += 1 }
+    if at == text.len() { return .None }
+    let code: u64 = 0
+    for i in at..text.len() {
+        let b = text.byte(i)
+        let digit = if std.text.is_ascii_digit(b) { b - '0' } else if hex && std.text.is_ascii_hexdigit(b) { (b | 32) - 'a' + 10 } else { return .None }
+        // At most ten digits, so it fits.
+        code = code * (if hex { 16 } else { 10 }) + digit.to_u64()
+    }
+    .Some(code)
+}

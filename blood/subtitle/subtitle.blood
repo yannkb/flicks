@@ -1,0 +1,250 @@
+/// SRT and WebVTT (W3C Candidate Recommendation, April 2019) as texts with times. Files are UTF-8, or UTF-16 with a mark
+/// at the start, and what isn't is read as U+FFFD. A cue that makes no sense is left out and the rest of the file stays.
+/// Settings, `STYLE`, `REGION` and `NOTE` are left out, and a cue may follow another without an empty line.
+namespace subtitle
+
+pub const MAX_INPUT: u64 = 8 * 1024 * 1024
+/// What comes after so many is left out.
+pub const MAX_CUES: u64 = 100_000
+priv const MAX_CUE_BYTES: u64 = 8192
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// More than `MAX_INPUT` bytes.
+    TooLarge
+    /// WebVTT has to start with `WEBVTT`.
+    NotWebVtt
+}
+
+/// Shown from `start_ms` until just before `end_ms`.
+@derive(Eq, Show)
+pub struct Cue {
+    pub start_ms: u64
+    pub end_ms: u64
+    /// At least one, each with at least one span.
+    pub lines: Vec<Vec<Span>>
+}
+
+/// A cue of a container, with its text as Matroska has it in `S_TEXT/UTF8` or `S_TEXT/WEBVTT`. None if it ends before it
+/// starts or has no text.
+pub fn Cue.from_payload(start_ms: u64, end_ms: u64, payload: [u8]) -> Option<Cue> {
+    if end_ms <= start_ms { return .None }
+    let lines = parse_markup(newlines(std.text.from_utf8_lossy(payload[0..std.num.min<u64>(payload.len(), MAX_CUE_BYTES)])))
+    if lines.is_empty() { .None } else { .Some(Cue { start_ms, end_ms, lines }) }
+}
+
+/// Without styles, the lines with `\n` between them.
+pub fn Cue.text(c: Cue) -> str { std.text.join([std.text.join([s.text.clone() for s in line], "") for line in c.lines], "\n") }
+
+/// Cues in the order of their starts.
+pub struct Track {
+    cues: Vec<Cue> = []
+    /// The latest end up to each cue.
+    max_end: Vec<u64> = []
+}
+
+/// Without cues that end before they start or have no text, and those after `MAX_CUES`.
+pub fn Track.new(cues: [Cue]) -> Track {
+    let kept: Vec<Cue> = []
+    for c in cues {
+        if kept.len() == MAX_CUES { break }
+        if c.end_ms > c.start_ms && !c.lines.is_empty() { kept.push(c.clone()) }
+    }
+    Track.sorted(move kept)
+}
+
+fn Track.sorted(move cues: Vec<Cue>) -> Track {
+    cues.sort_by_key { c => (c.start_ms, c.end_ms) }
+    let latest: u64 = 0
+    let max_end: Vec<u64> = []
+    for c in cues {
+        latest = std.num.max<u64>(latest, c.end_ms)
+        max_end.push(latest)
+    }
+    Track { cues, max_end }
+}
+
+pub fn Track.cues(t: Track) -> [Cue] { t.cues }
+
+/// Which of `cues` are shown at this time, in their order. Looks at those back to the first that still is.
+pub fn Track.active_at(t: Track, ms: u64) -> Vec<u64> {
+    let i = std.slice.partition_point<Cue>(t.cues, { c => c.start_ms <= ms })
+    let from = i
+    while from > 0 && t.max_end[from - 1] > ms { from -= 1 }
+    [k for k in from..i if t.cues[k].end_ms > ms]
+}
+
+pub fn parse_srt(data: [u8]) -> Track fails { Error } { Track.sorted(parse_cues(decode(data)?, false)) }
+
+pub fn parse_webvtt(data: [u8]) -> Track fails { Error } {
+    let text = decode(data)?
+    if !text.starts_with("WEBVTT") { fail .NotWebVtt }
+    if text.len() > 6 && text.byte(6) != ' ' && text.byte(6) != '\t' && text.byte(6) != '\n' { fail .NotWebVtt }
+    // With the word, so that times on its line aren't those of a cue.
+    Track.sorted(parse_cues(text, true))
+}
+
+/// Every kind of line end as `\n`.
+fn newlines(text: str) -> str { if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() } }
+
+fn decode(data: [u8]) -> str fails { Error } {
+    if data.len() > MAX_INPUT { fail .TooLarge }
+    let has_mark = data.len() >= 2
+    newlines(if has_mark && data[0] == 0xff && data[1] == 0xfe { utf16(data[2..], 0) } else if has_mark && data[0] == 0xfe && data[1] == 0xff { utf16(data[2..], 1) } else if data.len() >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+        std.text.from_utf8_lossy(data[3..])
+    } else { std.text.from_utf8_lossy(data) })
+}
+
+fn unit(d: [u8], i: u64, low: u64) -> u32 { d[2 * i + 1 - low].to_u32() << 8 | d[2 * i + low].to_u32() }
+
+/// `low` says which byte of two is the lower one.
+fn utf16(data: [u8], low: u64) -> str {
+    let out = ""
+    let n = data.len() / 2
+    let i: u64 = 0
+    while i < n {
+        let c = unit(data, i, low)
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < n {
+            let next = unit(data, i, low)
+            if next >= 0xdc00 && next < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + (next - 0xdc00)
+                i += 1
+            }
+        }
+        std.text.push_char(mut out, std.text.Char.check(c) ?? 0xfffd)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum Reading {
+    /// Between cues, where numbers, names and junk don't count.
+    Nothing
+    Text
+    /// What is left out, up to the next empty line or times.
+    Skipped
+}
+
+fn parse_cues(text: str, webvtt: bool) -> Vec<Cue> {
+    let cues: Vec<Cue> = []
+    let reading: Reading = if webvtt { .Skipped } else { .Nothing }
+    let times = (0u64, 0u64)
+    // The text of the cue is `text[from..to]`, its last line starts at `last`, and with `seen` bytes it is too long.
+    let (from, to, last, seen) = (0u64, 0u64, 0u64, 0u64)
+    let at: u64 = 0
+    while at <= text.len() && cues.len() < MAX_CUES {
+        let end = text.find_from("\n", at) ?? text.len()
+        let line = text[at..end]
+        let arrow = line.contains("-->")
+        let new: Option<(u64, u64)> = if arrow { parse_timing(line) } else { .None }
+        let blank = start_of(line) == line.len()
+        if arrow || blank {
+            if reading == .Text { finish(mut cues, times, text, from, if arrow && is_index(text[last..to]) { last } else { to }) }
+            reading = if blank { .Nothing } else if new.is_some() { .Text } else { .Skipped }
+            if new is .Some(t) { times = t }
+            from = end + 1
+            to = from
+            last = from
+            seen = 0
+        } else if reading == .Text {
+            seen += line.len()
+            if seen <= MAX_CUE_BYTES {
+                last = at
+                to = end
+            }
+        } else if reading == .Nothing && webvtt && is_block_start(line) { reading = .Skipped }
+        at = end + 1
+    }
+    if reading == .Text { finish(mut cues, times, text, from, to) }
+    cues
+}
+
+fn finish(mut cues: Vec<Cue>, times: (u64, u64), text: str, from: u64, to: u64) {
+    if from >= to { return }
+    let lines = parse_markup(text[from..to])
+    if !lines.is_empty() { cues.push(Cue { start_ms: times.0, end_ms: times.1, lines }) }
+}
+
+/// Only digits: the number of the next cue, when that follows without an empty line.
+fn is_index(line: str) -> bool {
+    let from = start_of(line)
+    from < line.len() && is_digits(line[from..end_of(line)])
+}
+
+fn is_digits(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+fn is_block_start(line: str) -> bool {
+    for word in ["NOTE", "STYLE", "REGION"] { if line.starts_with(word) && (line.len() == word.len() || line.byte(word.len()) == ' ' || line.byte(word.len()) == '\t') { return true } }
+    false
+}
+
+/// Where the text starts after its blanks: at its end if there is nothing else.
+fn start_of(text: str) -> u64 {
+    let at: u64 = 0
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { return at }
+        at += width(c)
+    }
+    at
+}
+
+/// Where the text ends before its blanks.
+fn end_of(text: str) -> u64 {
+    let (at, end) = (0u64, 0u64)
+    for c in text.chars() {
+        at += width(c)
+        if !std.text.is_whitespace(c) { end = at }
+    }
+    end
+}
+
+fn width(c: u32) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+/// `start --> end`, whatever comes after it. None if it ends before it starts.
+fn parse_timing(line: str) -> Option<(u64, u64)> {
+    let Result.Ok(at) = try line.find("-->") else { return .None }
+    let start = parse_timestamp(line[0..at])?
+    let rest = line[at + 3..]
+    let from = start_of(rest)
+    let to = from
+    for c in rest[from..].chars() {
+        if std.text.is_whitespace(c) { break }
+        to += width(c)
+    }
+    let end = parse_timestamp(rest[from..to])?
+    if end > start { .Some((start, end)) } else { .None }
+}
+
+/// `[H:]MM:SS[.,]fff` in milliseconds, with 6 digits at most for the hours.
+fn parse_timestamp(text: str) -> Option<u64> {
+    let from = start_of(text)
+    if from == text.len() { return .None }
+    let body = text[from..end_of(text)]
+    let first = body.find(":") ?? { return .None }
+    let second = body.find_from(":", first + 1) ?? body.len()
+    let has_hours = second < body.len()
+    let hours = if has_hours { number(body[0..first], 6)? } else { 0 }
+    let minutes = if has_hours { number(body[first + 1..second], 2)? } else { number(body[0..first], 2)? }
+    // Another `:` in it makes it no number.
+    let rest = if has_hours { body[second + 1..] } else { body[first + 1..] }
+    let dot: u64 = 0
+    while dot < rest.len() && rest.byte(dot) != '.' && rest.byte(dot) != ',' { dot += 1 }
+    let seconds = number(rest[0..dot], 2)?
+    let fraction = if dot < rest.len() { rest[dot + 1..] } else { "" }
+    if minutes >= 60 || seconds >= 60 || !is_digits(fraction) { return .None }
+    // ",5" is half a second.
+    let ms: u64 = 0
+    for i in 0..3 { ms = ms * 10 + if i < fraction.len() { (fraction.byte(i) - '0').to_u64() } else { 0 } }
+    .Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms)
+}
+
+fn number(text: str, most: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > most || !is_digits(text) { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    .Some(n)
+}

@@ -58,7 +58,18 @@ pub fn is_dns_name(name: str) -> bool {
 /// How to talk to one server: its key, and authorities to trust besides the public ones (DER certificates in a row).
 pub struct Trust { pub server: PublicKey, pub extra: Vec<u8> = [] }
 
-pub struct Request { pub method: str, pub path: str, pub authorization: str = "", pub range: str = "", pub body: Vec<u8> = [] }
+/// For a server of the web, which has no key known here: only its name counts. No key is written with zeros.
+pub fn Trust.web() -> Trust { Trust { server: PublicKey { bytes: [0; 33] } } }
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub authorization: str = ""
+    pub range: str = ""
+    pub body: Vec<u8> = []
+    /// How long all of it may take, in place of the limits for connecting, the head and a body that stands still.
+    pub within_ns: Option<u64> = .None
+}
 
 pub struct Response {
     pub status: u16
@@ -232,7 +243,8 @@ pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64)
     if ip is .None && !is_dns_name(to.host) { fail .BadAddress }
     let asked = request.encode(addr)?
     let start = now()
-    let connected = start + CONNECT_NS
+    let last: Option<u64> = if request.within_ns is .Some(ns) { .Some(start.saturating_add(ns)) } else { .None }
+    let connected = last ?? start + CONNECT_NS
     let addrs = match ip {
         .Some(.V4 { ip, .. }) => [std.sys.SocketAddr.V4 { ip, port: to.port }].to_vec()
         .Some(.V6 { ip, .. }) => [std.sys.SocketAddr.V6 { ip, port: to.port }].to_vec()
@@ -249,7 +261,7 @@ pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64)
     let wire = Wire { fd, tls, piece: Vec.filled(PIECE, 0), bytes: std.bytes.Bytes.with_capacity(PIECE) }
     defer Wire.close(move wire)
     wire.handshake(connected)?
-    let until = start + head_ns
+    let until = last ?? start + head_ns
     if Native.tls_write(wire.tls, asked) != 1 { fail .Tls { why: "out of memory" } }
     wire.push(until)?
     let reply = Reply.new(limit)
@@ -260,7 +272,7 @@ pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64)
             let (was, had) = (reply.has_head(), reply.body.len())
             reply.feed(wire.piece[0..got.to_u64()])?
             if reply.has_head() && !was { began = now() }
-            if reply.has_head() && (!was || reply.body.len() > had) { until = now() + IDLE_NS }
+            if reply.has_head() && (!was || reply.body.len() > had) { until = last ?? now() + IDLE_NS }
         } else if got == NONE {
             // Keys can change on the way, which needs an answer.
             wire.push(until)?

@@ -1,0 +1,76 @@
+/// The other half is `crates/metadata/examples/metadata.rs`.
+namespace compare.metadata
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+layer Canned(move body: Vec<u8>): metadata.Web needs { std.sys.Stdio } {
+    fn get(url: str) -> Vec<u8> {
+        say(url)
+        body.clone()
+    }
+}
+
+layer Pictures: metadata.Web { fn get(url: str) -> Vec<u8> { if url.contains("/w500/") { [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'] } else { [0xff, 0xd8, 0xff] } } }
+
+fn o(s: Option<str>) -> str { if s is .Some(s) { "+$s" } else { "-" } }
+
+fn n(v: Option<u16>) -> str { if v is .Some(v) { "$v" } else { "-" } }
+
+fn matched(m: metadata.Match) -> str {
+    let (d, e) = (m.details.clone(), m.episode.clone())
+    "${m.id}|${m.media.name()}|${m.title}|${n(m.year)}|${o(m.poster)}|${o(m.backdrop)}|${o(d.overview)}|${o(d.logo)}|${o(e.still)}|${o(e.title)}|${o(e.overview)}"
+}
+
+fn asked(name: str, year: Option<u16>) needs { metadata.Web, std.sys.Stdio } {
+    let t = metadata.Tmdb { key: "k" }
+    for media in [metadata.Media.Movie, .Tv] {
+        say(match try t.find_as(metadata.Parsed { title: name.clone(), year }, media) { .Ok(.Some(m)) => matched(m), .Ok(.None) => "none", .Err(_) => "bad" })
+        say(match try t.fetch_by_id(42, media, .Some(1), year) { .Ok(m) => matched(m), .Err(.NotFound) => "none", .Err(_) => "bad" })
+    }
+    for media in [Option<metadata.Media>.None, .Some(.Movie), .Some(.Tv)] {
+        let Result.Ok(list) = try t.search_candidates(name, media, year) else {
+            say("bad")
+            continue
+        }
+        for c in list { say("${c.tmdb_id}|${c.media.name()}|${c.title}|${n(c.year)}|${o(c.overview)}|${o(c.poster_path)}|${o(c.backdrop_path)}") }
+    }
+}
+
+fn describe(d: [u8], dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let (kind, d) = (d[0], d[1..])
+    if kind == 0 {
+        let s = compare.client.text_of(d)
+        let p = metadata.parse(s)
+        say("${p.title}|${n(p.year)}|${n(p.season)}|${n(p.episode)}|${n(p.episode_end)}|${o(p.edition)}|${metadata.normalize(s)}")
+    } else if kind == 1 {
+        let (year, size) = (d[0].to_u16() << 8 | d[1].to_u16(), 3 + d[2].to_u64())
+        provide { Canned(d[size..].to_vec()) } { asked(compare.client.text_of(d[3..size]), if year > 0 { .Some(year) } else { .None }) }
+    } else {
+        provide { Pictures } {
+            for k in [metadata.ArtworkKind.Poster, .Backdrop, .LargeBackdrop, .Logo] {
+                say(if (try metadata.cache_artwork(dir, k, compare.client.text_of(d))) is .Ok(p) { p[dir.len() + 1..].clone() } else { "bad" })
+            }
+        }
+    }
+}
+
+/// `text FILE DIR`, with a new folder for pictures, `time FILE`, or `get URL FILE` with the real TMDB.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, client.Native, metadata.Web.Live } {
+        let args = std.os.args()
+        if args[0] == "get" {
+            match try metadata.Web.get(args[1]) { .Ok(d) => std.sys.Fs.write(args[2], d)?, .Err(e) => say("$e") }
+            return
+        }
+        let list = compare.client.records(std.sys.Fs.read(args[1])?)
+        if args[0] == "text" {
+            for d in list { describe(d, args[2]) }
+            return
+        }
+        let names = [compare.client.text_of(d[1..]) for d in list if d[0] == 0]
+        let start = std.perf.now_ns()
+        let titles: u64 = 0
+        for s in names { titles += metadata.parse(s).title.len() }
+        say("${names.len()} names in ${(std.perf.now_ns() - start) / 1000} us, $titles bytes of titles")
+    }
+}

@@ -1,0 +1,213 @@
+/// The search of TMDB (its API, version 3).
+namespace metadata
+
+priv const API: str = "https://api.themoviedb.org/3"
+/// Of the results, how many are looked at for a match, and how many a person gets to see.
+priv const LOOKED_AT: u64 = 20
+priv const SHOWN: u64 = 12
+priv const LOGOS: u64 = 100
+/// How deep the values of an answer may go, as with Rust's `serde_json`.
+priv const DEPTH: u64 = 127
+
+@derive(Copy, Eq, Show)
+pub enum Media { Movie, Tv }
+
+pub fn Media.name(m: Media) -> str { match m { .Movie => "movie", .Tv => "tv" } }
+
+/// What may be meant, for a person to pick from, in the order of TMDB.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub tmdb_id: i64
+    pub media: Media
+    pub title: str
+    pub year: Option<u16> = .None
+    pub overview: Option<str> = .None
+    pub poster_path: Option<str> = .None
+    pub backdrop_path: Option<str> = .None
+}
+
+/// The entry of TMDB that a name belongs to. `poster` and `backdrop` are paths of pictures there (`/abc.jpg`).
+@derive(Eq, Show)
+pub struct Match {
+    pub id: u64
+    pub media: Media
+    pub title: str
+    pub year: Option<u16> = .None
+    pub poster: Option<str> = .None
+    pub backdrop: Option<str> = .None
+    pub details: Details = Details {}
+    pub episode: Episode = Episode {}
+}
+
+/// What `Tmdb.details` adds to a match. `logo` is the path of a PNG.
+@derive(Eq, Show)
+pub struct Details { pub overview: Option<str> = .None, pub logo: Option<str> = .None }
+
+/// What `Tmdb.episode` knows about one episode. `still` is the path of a picture.
+@derive(Eq, Show)
+pub struct Episode { pub still: Option<str> = .None, pub title: Option<str> = .None, pub overview: Option<str> = .None }
+
+/// The key of the API. A show is matched as a whole: its episodes keep the season and number of their names.
+@derive(Eq)
+pub struct Tmdb { pub key: str }
+
+/// With the key in `FLICKS_TMDB_KEY`, if there is one. Without it all still plays, under the names of the files.
+pub fn Tmdb.from_env() -> Option<Tmdb> needs { std.sys.Env } {
+    let key = client.trim(std.os.env("FLICKS_TMDB_KEY") ?? "")
+    if key.is_empty() { .None } else { .Some(Tmdb { key }) }
+}
+
+/// The best entry for a name: one with the same title, and a year at most one off. A show if the name has an episode,
+/// or else a film.
+pub fn Tmdb.find(t: Tmdb, p: Parsed) -> Option<Match> needs { Web } fails { Error } { t.find_as(p, if p.is_episode() { .Tv } else { .Movie })? }
+
+pub fn Tmdb.find_as(t: Tmdb, p: Parsed, media: Media) -> Option<Match> needs { Web } fails { Error } {
+    if normalize(p.title).is_empty() { return .None }
+    if p.year.is_some() {
+        let found = t.search(p, media, p.year)?
+        if found.is_some() { return found }
+    }
+    t.search(p, media, .None)?
+}
+
+/// The picture, name and story of the episode itself. One that TMDB doesn't have is empty.
+pub fn Tmdb.episode(t: Tmdb, show: u64, season: u16, episode: u16) -> Episode needs { Web } fails { Error } {
+    let got = try { Web.get("$API/tv/$show/season/$season/episode/$episode?api_key=${t.key}")? } catch {
+        Error.NotFound => return Episode {}
+        e => fail e
+    }
+    let json = decode(got)?
+    Episode { still: filled(json, "still_path"), title: filled(json, "name"), overview: filled(json, "overview") }
+}
+
+/// The story and the logo of a match, in one request.
+pub fn Tmdb.details(t: Tmdb, m: Match) -> Details needs { Web } fails { Error } { details_of(t.whole(m.id, m.media)?) }
+
+fn Tmdb.whole(t: Tmdb, id: u64, media: Media) -> std.json.Value needs { Web } fails { Error } {
+    decode(Web.get("$API/${media.name()}/$id?api_key=${t.key}&append_to_response=images&include_image_language=en,null")?)?
+}
+
+/// The entry with this number, with its details, and its episode if one is meant.
+pub fn Tmdb.fetch_by_id(t: Tmdb, id: i64, media: Media, season: Option<u16>, episode: Option<u16>) -> Match needs { Web } fails { Error } {
+    if id <= 0 { fail .NotFound }
+    let row = t.whole(id.to_u64(), media)?
+    let Option.Some(m) = entry(row, media) else { fail .NotFound }
+    if m.id != id.to_u64() { fail .NotFound }
+    m.details = details_of(row)
+    if media == .Tv && season is .Some(s) && episode is .Some(e) { m.episode = t.episode(m.id, s, e)? }
+    m
+}
+
+/// What a person who looks for `query` may mean; films and shows if `media` doesn't say which.
+pub fn Tmdb.search_candidates(t: Tmdb, query: str, media: Option<Media>, year: Option<u16>) -> Vec<Candidate> needs { Web } fails { Error } {
+    let out: Vec<Candidate> = []
+    for row in t.rows(query, media, year)? {
+        if out.len() == SHOWN { break }
+        let Option.Some(kind) = (if media.is_some() { media } else {
+            match text_at(row, "media_type") ?? "" { "movie" => .Some(Media.Movie), "tv" => .Some(Media.Tv), _ => .None }
+        }) else { continue }
+        let Option.Some(m) = entry(row, kind) else { continue }
+        if year.is_some() && m.year != year || m.id > std.i64.MAX.to_u64() { continue }
+        out.push(Candidate { tmdb_id: m.id.to_i64(), media: kind, title: m.title, year: m.year, overview: filled(row, "overview"), poster_path: m.poster, backdrop_path: m.backdrop })
+    }
+    out
+}
+
+fn Tmdb.rows(t: Tmdb, query: str, media: Option<Media>, year: Option<u16>) -> Vec<std.json.Value> needs { Web } fails { Error } {
+    let url = "$API/search/${if media is .Some(m) { m.name() } else { "multi" }}?api_key=${t.key}&query=${escaped(query)}"
+    if media is .Some(m) && year is .Some(y) { url.push("&${if m == .Movie { "year" } else { "first_air_date_year" }}=$y") }
+    let Result.Ok(results) = try decode(Web.get(url)?)?.get("results") else { fail .Json { why: "no results" } }
+    if results is .List { items } { [items.get(i).clone() for i in 0..items.len()] } else { fail .Json { why: "no results" } }
+}
+
+fn Tmdb.search(t: Tmdb, p: Parsed, media: Media, year: Option<u16>) -> Option<Match> needs { Web } fails { Error } {
+    let rows = t.rows(p.title, .Some(media), year)?
+    let want = normalize(p.title)
+    let near: Option<Match> = .None
+    for row in rows[0..std.num.min<u64>(rows.len(), LOOKED_AT)] {
+        let Option.Some(m) = entry(row, media) else { continue }
+        if normalize(m.title) != want {
+            let Option.Some(original) = text_at(row, original_key(media)) else { continue }
+            if normalize(original) != want { continue }
+        }
+        let Option.Some(a) = p.year else { return .Some(m) }
+        let Option.Some(b) = m.year else { continue }
+        if a == b { return .Some(m) }
+        if near is .None && std.num.max<u16>(a, b) - std.num.min<u16>(a, b) == 1 { near = .Some(m) }
+    }
+    near
+}
+
+fn original_key(media: Media) -> str { if media == .Movie { "original_title" } else { "original_name" } }
+
+fn decode(bytes: [u8]) -> std.json.Value fails { Error } {
+    try { std.json.decode_value_bytes(bytes, DEPTH)? } catch { e => fail .Json { why: "$e" } }
+}
+
+fn text_at(json: std.json.Value, key: str) -> Option<str> { if (try json.get(key)) is .Ok(.Str { value }) { .Some(value.clone()) } else { .None } }
+
+/// The text at `key`, unless there is nothing in it but blanks.
+fn filled(json: std.json.Value, key: str) -> Option<str> {
+    let text = text_at(json, key)?
+    if client.trim(text).is_empty() { .None } else { .Some(text) }
+}
+
+fn details_of(json: std.json.Value) -> Details {
+    let logos: Vec<std.json.Value> = []
+    if (try json.get("images")) is .Ok(images) && (try images.get("logos")) is .Ok(.List { items }) {
+        for i in 0..std.num.min<u64>(items.len(), LOGOS) { logos.push(items.get(i).clone()) }
+    }
+    let logo = png(logos, .Some("en"))
+    if logo is .None { logo = png(logos, .None) }
+    Details { overview: filled(json, "overview"), logo }
+}
+
+/// The first PNG in this language, or in none.
+fn png(logos: [std.json.Value], language: Option<str>) -> Option<str> {
+    for logo in logos {
+        let Option.Some(path) = text_at(logo, "file_path") else { continue }
+        if text_at(logo, "iso_639_1") == language && path.ends_with(".png") { return .Some(path) }
+    }
+    .None
+}
+
+fn entry(row: std.json.Value, media: Media) -> Option<Match> {
+    let title = text_at(row, if media == .Movie { "title" } else { "name" }) ?? text_at(row, original_key(media))?
+    let Result.Ok(.Number { value }) = try row.get("id") else { return .None }
+    let date = text_at(row, if media == .Movie { "release_date" } else { "first_air_date" }) ?? ""
+    .Some(Match { id: whole_number(value.text)?, media, title, year: year_of(date), poster: path_at(row, "poster_path"), backdrop: path_at(row, "backdrop_path") })
+}
+
+fn path_at(row: std.json.Value, key: str) -> Option<str> {
+    let path = text_at(row, key)?
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Only digits, and no more than fit.
+fn whole_number(text: str) -> Option<u64> {
+    if text.is_empty() || !all_digits(text) { return .None }
+    let n: Option<u64> = try std.text.parse_u64(text)
+    n
+}
+
+/// The first four letters of a date. Rust reads a `+` before a number as well.
+fn year_of(date: str) -> Option<u16> {
+    if date.len() < 4 || !date.is_char_boundary(4) { return .None }
+    let digits = if date.starts_with("+") { date[1..4] } else { date[0..4] }
+    all_number(digits, 4)
+}
+
+/// All but letters, digits and `-._~` as `%` and its number.
+fn escaped(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' { std.text.push_char(mut out, std.text.Char(b.to_u32())) } else {
+            out.push("%")
+            out.push(HEX[(b >> 4).to_u64()])
+            out.push(HEX[(b & 15).to_u64()])
+        }
+    }
+    out
+}
+
+priv const HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]

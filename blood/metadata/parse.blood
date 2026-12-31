@@ -1,0 +1,413 @@
+/// Names from paths: folders as Plex and Jellyfin have them (`Show (2010)/Season 01/Show - S01E02.mkv`,
+/// `Movie (2010) {edition-IMAX}.mkv`), releases (`The.Movie.2010.1080p.BluRay.x264-GRP.mkv`) and the names of fans
+/// (`[Group] Show - 05 [1080p].mkv`).
+///
+/// The name of the file is cut into tokens. The title is all before the first year, mark of an episode or tag of a
+/// release. Folders only give what the name lacks: the show, a year.
+namespace metadata
+
+/// What a path says about its file. Without a `title` it says nothing of use.
+@derive(Eq, Show)
+pub struct Parsed {
+    title: str = ""
+    year: Option<u16> = .None
+    season: Option<u16> = .None
+    episode: Option<u16> = .None
+    /// The last episode of a file with more than one (`S01E01E02`, `S01E01-E03`).
+    episode_end: Option<u16> = .None
+    edition: Option<str> = .None
+}
+
+pub fn Parsed.is_episode(p: Parsed) -> bool { p.episode.is_some() }
+
+/// The one letter that is two in lower case: i and a dot over it, as Rust has it.
+priv const DOTTED_I: u32 = 0x130
+priv const DOT_OVER: std.text.Char = 0x307
+
+/// To compare titles: only letters and digits, in lower case, `&` as "and", and common Latin accents left out ("Shōgun"
+/// and "Amélie" are the same as "Shogun" and "Amelie").
+pub fn normalize(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '&' { out.push("and") } else if std.text.is_alphanumeric(c) {
+            let small = std.text.lower_char(c)
+            let plain = fold(small)
+            if plain.is_empty() { std.text.push_char(mut out, small) } else { out.push(plain) }
+            if c == DOTTED_I { std.text.push_char(mut out, DOT_OVER) }
+        }
+    }
+    out
+}
+
+/// How a small Latin letter with an accent is written without it, or nothing for any other.
+priv fn fold(c: u32) -> str {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a"
+        'ç' | 'ć' | 'č' => "c"
+        'ď' | 'đ' | 'ð' => "d"
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => "e"
+        'ğ' => "g"
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ı' => "i"
+        'ł' => "l"
+        'ñ' | 'ń' | 'ň' => "n"
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => "o"
+        'ř' => "r"
+        'ś' | 'š' | 'ş' => "s"
+        'ť' | 'ţ' => "t"
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => "u"
+        'ý' | 'ÿ' => "y"
+        'ź' | 'ż' | 'ž' => "z"
+        'æ' => "ae"
+        'œ' => "oe"
+        'ß' => "ss"
+        _ => ""
+    }
+}
+
+/// What the name of a film ends in.
+const VIDEO_EXTENSIONS: [str; 15] = [
+    "mkv", "mp4", "m4v", "mov", "avi", "ts", "m2ts", "mts", "webm", "wmv", "mpg", "mpeg", "flv", "ogv", "divx"
+]
+
+/// Tags of a release, which end the title: only words that no title is likely to have.
+const TAGS: [str; 52] = [
+    "bluray", "blu-ray", "bdrip", "brrip", "bdremux", "remux", "webrip", "web-dl", "web-rip", "webdl", "hdtv", "pdtv",
+    "dvdrip", "dvdscr", "hdrip", "hdcam", "hdts", "telesync", "x264", "x265", "av1", "vp9", "h264", "h265", "hevc",
+    "xvid", "divx", "aac", "ac3", "eac3", "dts", "dtshd", "dtsx", "truehd", "atmos", "10bit", "8bit", "hdr", "hdr10",
+    "hdr10plus", "dovi", "uhd", "4k", "8k", "repack", "rerip", "subbed", "dubbed", "amzn", "dsnp", "atvp", "hmax"
+]
+
+/// What names an edition, longest first (in lower case, without apostrophes), and what it is called.
+const EDITIONS: [(str, str); 19] = [
+    ("directors cut", "Director's Cut")
+    ("director s cut", "Director's Cut")
+    ("extended cut", "Extended")
+    ("extended edition", "Extended")
+    ("extended version", "Extended")
+    ("theatrical cut", "Theatrical")
+    ("theatrical edition", "Theatrical")
+    ("theatrical version", "Theatrical")
+    ("special edition", "Special Edition")
+    ("ultimate edition", "Ultimate Edition")
+    ("ultimate cut", "Ultimate Cut")
+    ("collectors edition", "Collector's Edition")
+    ("final cut", "Final Cut")
+    ("extended", "Extended")
+    ("theatrical", "Theatrical")
+    ("unrated", "Unrated")
+    ("uncut", "Uncut")
+    ("remastered", "Remastered")
+    ("imax", "IMAX")
+]
+
+struct Token {
+    text: str
+    /// In lower case, without apostrophes and `+`.
+    lower: str
+    /// Within `()`, `[]` or `{}`.
+    bracket: bool
+}
+
+fn lower_of(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '\'' || c == '’' || c == '+' { continue }
+        std.text.push_char(mut out, std.text.lower_char(c))
+        if c == DOTTED_I { std.text.push_char(mut out, DOT_OVER) }
+    }
+    out
+}
+
+fn tokenize(s: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let bytes: [u8] = s
+    // All that ends a token is one byte long, and no byte of a longer character looks like it.
+    for i in 0..s.len() + 1 {
+        let c: u8 = if i < s.len() { bytes[i] } else { ' ' }
+        let ends = match c { '(' | '[' | '{' | ')' | ']' | '}' | ' ' | '.' | '_' | '\t' | ',' => true, _ => false }
+        if !ends { continue }
+        if i > from { out.push(Token { text: s[from..i].clone(), lower: lower_of(s[from..i]), bracket: depth > 0 }) }
+        from = i + 1
+        match c {
+            '(' | '[' | '{' => depth += 1
+            ')' | ']' | '}' => depth = depth.saturating_sub(1)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The number from `at` on, of `most` digits (4 at most), and where it ends. More digits make it none.
+fn number(s: str, at: u64, most: u64) -> Option<(u16, u64)> {
+    let i = at
+    let v: u16 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        if i - at == most { return .None }
+        v = v * 10 + (s.byte(i) - '0').to_u16()
+        i += 1
+    }
+    if i > at { .Some((v, i)) } else { .None }
+}
+
+fn all_number(s: str, most: u64) -> Option<u16> {
+    let (v, end) = number(s, 0, most)?
+    if end == s.len() { .Some(v) } else { .None }
+}
+
+fn all_digits(s: str) -> bool { std.bytes.of_str(s).all { b => std.text.is_ascii_digit(b) } }
+
+fn Token.year(t: Token) -> Option<u16> {
+    if t.text.len() != 4 { return .None }
+    let y = all_number(t.text, 4)?
+    if y >= 1900 && y <= 2035 { .Some(y) } else { .None }
+}
+
+/// What tells which episode a file is.
+@derive(Copy)
+struct Marker { season: Option<u16> = .None, episode: Option<u16> = .None, end: Option<u16> = .None }
+
+/// `s01`, `s01e02`, `s01e02e03`, `s01e02-e03` or `s01e02-03`.
+fn season_episode(t: str) -> Option<Marker> {
+    if !t.starts_with("s") { return .None }
+    let (season, i) = number(t, 1, 3)?
+    if i == t.len() { return .Some(Marker { season: .Some(season) }) }
+    if t.byte(i) != 'e' { return .None }
+    let (episode, i) = number(t, i + 1, 3)?
+    let end: Option<u16> = .None
+    while i < t.len() {
+        let at = i + 1
+        if t.byte(i) == '-' { if at < t.len() && t.byte(at) == 'e' { at += 1 } } else if t.byte(i) != 'e' { break }
+        let Option.Some(next) = number(t, at, 3) else { break }
+        end = .Some(next.0)
+        i = next.1
+    }
+    .Some(Marker { season: .Some(season), episode: .Some(episode), end })
+}
+
+/// `1x05` or `10x12`.
+fn season_x_episode(t: str) -> Option<Marker> {
+    let (season, i) = number(t, 0, 2)?
+    if i == t.len() || t.byte(i) != 'x' { return .None }
+    let (episode, end) = number(t, i + 1, 3)?
+    if end == t.len() { .Some(Marker { season: .Some(season), episode: .Some(episode) }) } else { .None }
+}
+
+/// `e05` or `ep05`.
+fn bare_episode(t: str) -> Option<u16> {
+    if t.starts_with("ep") { all_number(t[2..], 3) } else if t.starts_with("e") { all_number(t[1..], 3) } else { .None }
+}
+
+/// `05` or `05v2`: an episode after a dash.
+fn dash_number(t: str) -> Option<u16> {
+    let (n, i) = number(t, 0, 3)?
+    let rest = t[i..]
+    if rest.is_empty() || rest.starts_with("v") && all_number(rest[1..], 1).is_some() { .Some(n) } else { .None }
+}
+
+/// What is before the first dash.
+fn before_dash(t: str) -> str { if (try t.find("-")) is .Ok(at) { t[0..at].clone() } else { t.clone() } }
+
+fn is_tag(t: str) -> bool {
+    let base = before_dash(t)
+    for tag in TAGS { if tag == t || tag == base { return true } }
+    // 720p, 1080i
+    if (base.ends_with("p") || base.ends_with("i")) && (base.len() == 4 || base.len() == 5) && all_digits(base[0..base.len() - 1]) { return true }
+    // How many channels, and which disc of several.
+    for p in ["ddp", "dd", "aac", "eac3", "ac3", "cd", "disc", "disk"] {
+        if base.starts_with(p) && base.len() > p.len() && all_digits(base[p.len()..]) { return true }
+    }
+    false
+}
+
+/// When a number by itself may be an episode: never, in the names of fans (`[Group] Show - 05`), or within the folder of a
+/// season (`Season 1/05 - Pilot.mkv`).
+@derive(Copy, Eq)
+enum Bare { No, Group, Season }
+
+/// The token at `i`, if there is one and it isn't within brackets.
+fn open_at(t: [Token], i: u64) -> Option<Token> { if i < t.len() && !t[i].bracket { .Some(t[i].clone()) } else { .None } }
+
+fn number_at(t: [Token], i: u64) -> Option<u16> { if i < t.len() && !t[i].bracket { all_number(t[i].lower, 3) } else { .None } }
+
+fn marker(tokens: [Token], i: u64, bare: Bare, first: u64) -> Option<Marker> {
+    let t = open_at(tokens, i)?
+    let next = open_at(tokens, i + 1)
+    if season_episode(t.lower) is .Some(m) {
+        if m.episode is .None && next is .Some(n) && bare_episode(n.lower) is .Some(e) { return .Some(Marker { season: m.season, episode: .Some(e) }) }
+        return .Some(m)
+    }
+    if season_x_episode(t.lower) is .Some(m) { return .Some(m) }
+    if t.lower == "season" {
+        let season = number_at(tokens, i + 1)?
+        let episode: Option<u16> = .None
+        // The number may be within brackets.
+        if open_at(tokens, i + 2) is .Some(w) && (w.lower == "episode" || w.lower == "ep") && i + 3 < tokens.len() { episode = all_number(tokens[i + 3].lower, 3) }
+        return .Some(Marker { season: .Some(season), episode })
+    }
+    if bare == .No { return .None }
+    let episode: Option<u16> = .None
+    if bare_episode(t.lower) is .Some(e) { episode = .Some(e) } else if t.lower == "episode" { episode = number_at(tokens, i + 1) } else if t.text == "-" {
+        if next is .Some(n) { episode = dash_number(n.lower) }
+    } else if bare == .Season && i == first && next.is_some() { episode = all_number(t.lower, 3) }
+    if episode is .None { .None } else { .Some(Marker { episode }) }
+}
+
+struct Name {
+    title: str = ""
+    year: Option<u16> = .None
+    marker: Marker = Marker {}
+    edition: Option<str> = .None
+    /// Starts with a `[Group]`.
+    group: bool = false
+}
+
+/// Plex's `{edition-Director's Cut}`: the name without it, and what it says.
+fn take_edition(name: str) -> (str, Option<str>) {
+    let Result.Ok(at) = try std.text.ascii_lower_str(name).find("{edition-") else { return (name.clone(), .None) }
+    let Result.Ok(end) = try name.find_from("}", at + 9) else { return (name.clone(), .None) }
+    let label = client.trim(name[at + 9..end])
+    ("${name[0..at]}${name[end + 1..]}", if label.is_empty() { .None } else { .Some(label) })
+}
+
+/// Whether these words, with one blank between them, stand at `i`, and how many they are; 0 if not.
+fn words_at(tokens: [Token], i: u64, words: str) -> u64 {
+    if tokens[i].lower.is_empty() || !words.starts_with(tokens[i].lower) { return 0 }
+    let n: u64 = 0
+    for w in words.split(" ") {
+        if i + n >= tokens.len() || tokens[i + n].lower != w { return 0 }
+        n += 1
+    }
+    n
+}
+
+/// The first edition after the token `start`, and which tokens name one.
+fn find_editions(tokens: [Token], start: u64) -> (Option<str>, Vec<bool>) {
+    let used = Vec.filled(tokens.len(), false)
+    let found: Option<str> = .None
+    // What is before a year in brackets is the title ("The Final Cut (2004)").
+    let year = last_year(tokens, tokens.len()) ?? 0
+    let i = start + 1
+    while i < tokens.len() {
+        let n: u64 = 0
+        if tokens[i].bracket || i >= year {
+            for (words, label) in EDITIONS {
+                n = words_at(tokens, i, words)
+                if n == 0 { continue }
+                if found is .None { found = .Some(label.clone()) }
+                break
+            }
+        }
+        for k in i..i + n { used[k] = true }
+        i += std.num.max<u64>(n, 1)
+    }
+    (found, used)
+}
+
+/// The last year in brackets of the first `n` tokens.
+fn last_year(tokens: [Token], n: u64) -> Option<u64> {
+    for back in 0..n { if tokens[n - 1 - back].bracket && tokens[n - 1 - back].year().is_some() { return .Some(n - 1 - back) } }
+    .None
+}
+
+/// The last year without brackets that has a title before it ("1917.2019", "Wonder Woman 1984 (2020)").
+fn bare_year(tokens: [Token], used: [bool], start: u64, end: u64) -> Option<u64> {
+    // Where the title starts.
+    let title = start
+    while title < end && (tokens[title].bracket || tokens[title].text == "-" || used[title]) { title += 1 }
+    for back in 0..end.saturating_sub(title + 1) {
+        let i = end - 1 - back
+        if !tokens[i].bracket && tokens[i].year().is_some() { return .Some(i) }
+    }
+    .None
+}
+
+fn parse_name(text: str, bare: Bare) -> Name {
+    let (raw, tagged) = take_edition(text)
+    let raw = raw.replace("–", "-").replace("—", "-")
+    let tokens = tokenize(raw)
+    let name = Name { group: client.trim(raw).starts_with("[") }
+    if tokens.len() == 1 && (tokens[0].lower == "specials" || tokens[0].lower == "special") {
+        name.marker.season = .Some(0)
+        return name
+    }
+    let start = tokens.find_index({ t => !t.bracket }) ?? tokens.len()
+    let (edition, used) = find_editions(tokens, start)
+    name.edition = if tagged.is_some() { tagged } else { edition }
+
+    // The title ends at the first mark of an episode or tag of a release.
+    let end = tokens.len()
+    for i in start..tokens.len() {
+        if marker(tokens, i, bare, start) is .Some(m) {
+            name.marker = m
+            end = i
+            break
+        }
+        let next = if i + 1 < tokens.len() { tokens[i + 1].lower.clone() } else { "" }
+        // "WEB-DL" and "H.264" can be two tokens.
+        let web = tokens[i].lower == "web" && (next == "dl" || next == "rip" || next == "dlrip")
+        let codec = tokens[i].lower == "h" && (before_dash(next) == "264" || before_dash(next) == "265")
+        if web || codec || is_tag(tokens[i].lower) {
+            end = i
+            break
+        }
+    }
+    let year = last_year(tokens, end)
+    if year is .None { year = bare_year(tokens, used, start, end) }
+    if year is .Some(i) {
+        name.year = tokens[i].year()
+        end = i
+    }
+
+    let words: Vec<str> = []
+    // With how many words the title is whole: dashes at its ends don't count.
+    let whole: u64 = 0
+    for i in start..end {
+        if tokens[i].bracket || used[i] || tokens[i].text == "-" && words.is_empty() { continue }
+        words.push(tokens[i].text.clone())
+        if tokens[i].text != "-" { whole = words.len() }
+    }
+    name.title = std.text.join(words[0..whole].to_vec(), " ")
+    name
+}
+
+fn strip_extension(file: str) -> str {
+    let Result.Ok(at) = try std.text.rfind(file, ".") else { return file.clone() }
+    let ending = file[at + 1..].clone()
+    ending = std.text.ascii_lower_str(ending)
+    for e in VIDEO_EXTENSIONS { if e == ending { return file[0..at].clone() } }
+    file.clone()
+}
+
+fn same(a: str, b: str) -> bool {
+    let a = normalize(a)
+    !a.is_empty() && a == normalize(b)
+}
+
+/// What the path of a file says, with `/` or `\\` between its parts.
+pub fn parse(path: str) -> Parsed {
+    let parts = [p.clone() for p in path.replace("\\", "/").split("/") if !p.is_empty() && p != "."]
+    if parts.is_empty() { return Parsed {} }
+    let file = strip_extension(parts[parts.len() - 1])
+    let folders = [parse_name(parts[parts.len() - 1 - back], .No) for back in 1..std.num.min<u64>(parts.len(), 3)]
+    let in_season = !folders.is_empty() && folders[0].marker.season.is_some() && folders[0].marker.episode is .None
+
+    let f = parse_name(file, .No)
+    if f.marker.episode is .None && (in_season || f.group) {
+        let other = parse_name(file, if in_season { .Season } else { .Group })
+        if other.marker.episode.is_some() { f = other }
+    }
+    let tv = f.marker.episode.is_some()
+    for i in 0..folders.len() {
+        // Only shows have a folder in between.
+        if i == 1 && !tv { break }
+        let p = folders[i].clone()
+        if f.title.is_empty() { f.title = p.title.clone() }
+        if f.year is .None && (p.title.is_empty() || same(p.title, f.title)) { f.year = p.year }
+        if !tv && f.edition is .None && same(p.title, f.title) { f.edition = p.edition.clone() }
+    }
+    let season = f.marker.season
+    if season is .None && tv && !folders.is_empty() { season = folders[0].marker.season }
+    Parsed { title: f.title, year: f.year, season, episode: f.marker.episode, episode_end: f.marker.end, edition: f.edition }
+}

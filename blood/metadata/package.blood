@@ -1,0 +1,10 @@
+/// Names from paths (title, year, season, episode, edition), what TMDB knows about them, and its pictures kept on the
+/// disk. Ported from `crates/metadata`, whose rights stay with Anomaly.
+Package {
+    name: "metadata"
+    caps: []
+    test_caps: [.Scheduler, .Net, .Fs, .Env, .Random, .Clock]
+    // `Web.Live` needs the C of `client`.
+    ffi: Ffi { symbols: ["cl_*"] }
+    deps: [Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }]
+}

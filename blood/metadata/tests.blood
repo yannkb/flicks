@@ -1,0 +1,242 @@
+namespace metadata
+
+/// Answers every address with the same.
+layer Canned(move body: str): Web { fn get(_url: str) -> Vec<u8> { std.bytes.of_str(body) } }
+
+/// The same, and writes the addresses down.
+layer Logged(move body: Vec<u8>, asked: std.sync.Mutex<str>): Web {
+    fn get(url: str) -> Vec<u8> {
+        asked.with { mut a => a.push("$url\n") }
+        body.clone()
+    }
+}
+
+layer Fails(move error: Error): Web { fn get(_url: str) -> Vec<u8> fails { Error } { fail error.clone() } }
+
+fn o(s: Option<str>) -> str { if s is .Some(s) { "+$s" } else { "-" } }
+
+fn n(v: Option<u16>) -> str { if v is .Some(v) { "$v" } else { "-" } }
+
+fn shown(m: Match) -> str {
+    let (d, e) = (m.details.clone(), m.episode.clone())
+    "${m.id}|${m.media.name()}|${m.title}|${n(m.year)}|${o(m.poster)}|${o(m.backdrop)}|${o(d.overview)}|${o(d.logo)}|${o(e.still)}|${o(e.title)}|${o(e.overview)}"
+}
+
+/// `names.tsv` has paths and what Rust makes of them: the 2,200 of its own tests, whose names it gets right, and made-up
+/// ones.
+test "names as Rust reads them" {
+    provide { std.sys.SystemFs } {
+        let count: u64 = 0
+        let wrong: Vec<str> = []
+        for line in std.sys.Fs.read_text("metadata/names.tsv")?.lines() {
+            let c = line.split("\t")
+            let p = parse(c[0])
+            let got = "${p.title}|${n(p.year)}|${n(p.season)}|${n(p.episode)}|${n(p.episode_end)}|${o(p.edition)}|${normalize(c[0])}"
+            if got != c[1] { wrong.push("${c[0]}: $got") }
+            assert p.is_episode() == p.episode.is_some()
+            count += 1
+        }
+        assert wrong == [] && count == 2838
+    }
+}
+
+fn say(asked: std.sync.Mutex<str>, line: str) { asked.with { mut a => a.push("$line\n") } }
+
+/// Asks all there is to ask, with one answer for everything.
+fn all(asked: std.sync.Mutex<str>, body: str, name: str, year: Option<u16>) {
+    provide { Logged(std.bytes.of_str(body), asked) } {
+        let t = Tmdb { key: "k" }
+        for media in [Media.Movie, .Tv] {
+            say(asked, match try t.find_as(Parsed { title: name.clone(), year }, media) { .Ok(.Some(m)) => shown(m), .Ok(.None) => "none", .Err(_) => "bad" })
+            say(asked, match try t.fetch_by_id(42, media, .Some(1), year) { .Ok(m) => shown(m), .Err(.NotFound) => "none", .Err(_) => "bad" })
+        }
+        for media in [Option<Media>.None, .Some(.Movie), .Some(.Tv)] {
+            let Result.Ok(list) = try t.search_candidates(name, media, year) else {
+                say(asked, "bad")
+                continue
+            }
+            for c in list { say(asked, "${c.tmdb_id}|${c.media.name()}|${c.title}|${n(c.year)}|${o(c.overview)}|${o(c.poster_path)}|${o(c.backdrop_path)}") }
+        }
+    }
+}
+
+/// `answers.txt` has made-up answers of TMDB, some of them damaged, and which addresses Rust asks for and what it finds.
+test "answers of TMDB as Rust reads them" {
+    provide { std.sys.SystemFs } {
+        let lines = std.sys.Fs.read_text("metadata/answers.txt")?.split("\n")
+        let (i, count) = (0u64, 0u64)
+        let wrong: Vec<str> = []
+        while i + 1 < lines.len() {
+            let c = lines[i].split("\t")
+            let year = std.text.parse_u64(c[0])?.to_u16()
+            let want = ""
+            i += 1
+            while !lines[i].is_empty() {
+                want.push("${lines[i]}\n")
+                i += 1
+            }
+            i += 1
+            let asked = std.sync.Mutex.new("")
+            all(asked, c[2], c[1], if year > 0 { .Some(year) } else { .None })
+            let got = asked.into_inner()
+            if got != want { wrong.push("${c[2]}\n$got") }
+            count += 1
+        }
+        assert wrong == [] && count > 160
+    }
+}
+
+priv const SHOW: Match = Match { id: 9, media: .Tv, title: "Show" }
+
+test "an episode, and none" {
+    let t = Tmdb { key: "k" }
+    for (body, still, title, overview) in [
+        ("{\"still_path\":\"/episode.jpg\",\"name\":\"Pilot\",\"overview\":\"It starts.\"}", "+/episode.jpg", "+Pilot", "+It starts.")
+        ("{\"still_path\":null,\"name\":\"Pilot\",\"overview\":\"\"}", "-", "+Pilot", "-")
+        ("{\"still_path\":\"\",\"name\":1}", "-", "-", "-")
+    ] {
+        let e = provide { Canned(body.clone()) } { t.episode(7, 1, 2)? }
+        assert o(e.still) == still && o(e.title) == title && o(e.overview) == overview
+    }
+    provide { Fails(.NotFound) } {
+        assert t.episode(7, 1, 2)? == Episode {}
+        assert (try t.details(SHOW)) is .Err(.NotFound) && (try t.fetch_by_id(9, .Tv, .None, .None)) is .Err(.NotFound)
+    }
+    provide { Fails(.Http { why: "down" }) } {
+        assert (try t.episode(7, 1, 2)) is .Err(.Http { .. }) && (try t.details(SHOW)) is .Err(.Http { .. })
+        assert (try t.find(parse("Heat (1995).mkv"))) is .Err(.Http { .. }) && t.find(parse(""))? is .None
+    }
+    assert provide { Canned("not json") } { (try t.episode(7, 1, 2)) is .Err(.Json { .. }) && (try t.search_candidates("x", .None, .None)) is .Err(.Json { .. }) }
+    assert provide { Canned("{}") } { (try t.search_candidates("x", .None, .None)) is .Err(.Json { .. }) && t.episode(7, 1, 2)? == Episode {} }
+    // Nothing is asked for what can't be there.
+    provide { Fails(.Http { why: "down" }) } { for id in [0i64, -1, std.i64.MIN] { assert (try t.fetch_by_id(id, .Movie, .None, .None)) is .Err(.NotFound) } }
+}
+
+test "a story and an English PNG logo" {
+    let t = Tmdb { key: "k" }
+    for (logos, want) in [
+        ("[{\"file_path\":\"/en.svg\",\"iso_639_1\":\"en\"},{\"file_path\":\"/none.png\",\"iso_639_1\":null},{\"file_path\":\"/en.png\",\"iso_639_1\":\"en\"}]", "+/en.png")
+        ("[{\"file_path\":\"/en.svg\",\"iso_639_1\":\"en\"},{\"file_path\":\"/fr.png\",\"iso_639_1\":\"fr\"},{\"file_path\":\"/none.png\",\"iso_639_1\":null}]", "+/none.png")
+        ("[{\"file_path\":\"/en.svg\",\"iso_639_1\":\"en\"},{\"file_path\":1,\"iso_639_1\":\"en\"},{\"iso_639_1\":null}]", "-")
+        ("[]", "-"), ("\"x\"", "-")
+        // The hundredth is the last that counts.
+        ("[${std.text.repeat("1,", 99)}{\"file_path\":\"/a.png\"}]", "+/a.png"), ("[${std.text.repeat("1,", 100)}{\"file_path\":\"/a.png\"}]", "-")
+    ] {
+        let d = provide { Canned("{\"overview\":\"About it.\",\"images\":{\"logos\":$logos}}") } { t.details(SHOW)? }
+        assert o(d.overview) == "+About it." && o(d.logo) == want
+    }
+}
+
+fn found(rows: str, name: str) -> u64 fails { Error } {
+    let m = provide { Canned("{\"results\":[$rows]}") } { Tmdb { key: "k" }.find(parse(name))? }
+    if m is .Some(m) { m.id } else { 0 }
+}
+
+test "the year picks between two of a name" {
+    let film: fn(u64, u64) -> str = { id, year => "{\"id\":$id,\"title\":\"Heat\",\"release_date\":\"$year-01-01\"}" }
+    assert found("${film(1, 1993)},${film(2, 1994)},${film(3, 1996)},${film(4, 1995)}", "Heat (1995).mkv")? == 4
+    assert found("${film(1, 1993)},${film(2, 1994)},${film(3, 1996)}", "Heat (1995).mkv")? == 2
+    assert found("${film(1, 1993)},${film(3, 1996)}", "Heat (1995).mkv")? == 3
+    assert found("${film(1, 1993)},${film(3, 1997)}", "Heat (1995).mkv")? == 0
+    assert found("${film(1, 1993)},${film(3, 1997)}", "Heat.mkv")? == 1
+    // The twentieth is the last that counts.
+    assert found("${std.text.repeat("1,", 19)}${film(1, 1993)}", "Heat.mkv")? == 1
+    assert found("${std.text.repeat("1,", 20)}${film(1, 1993)}", "Heat.mkv")? == 0
+}
+
+test "how deep an answer may go" {
+    let t = Tmdb { key: "k" }
+    for (deep, good) in [(126u64, true), (127, false), (100_000, false)] {
+        let body = "{\"name\":\"x\",\"a\":${std.text.repeat("[", deep)}${std.text.repeat("]", deep)}}"
+        assert provide { Canned(body.clone()) } { (try t.episode(1, 1, 1)) is .Ok(_) } == good
+    }
+}
+
+test "the key in the environment" {
+    for (value, key) in [("k", "k"), (" \u{a0}k\n", "k"), ("", ""), (" \n", "")] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from_in(.Exact, [("FLICKS_TMDB_KEY", value.clone())])?) } { assert (if Tmdb.from_env() is .Some(t) { t.key } else { "" }) == key }
+    }
+    provide { std.sys.Env.Empty } { assert Tmdb.from_env() is .None }
+}
+
+test "addresses that aren't of the web, with nothing of them in the error" {
+    provide { Web.Live, client.Native, std.sys.Net.Live, std.sys.Poll.Live } {
+        for bad in ["", "http://127.0.0.1/?api_key=secret", "https://", "https://127.0.0.1", "https://a b/?api_key=secret", "https://127.0.0.1/?api_key=secret 1", "https://127.0.0.1:1/?api_key=secret"] {
+            let why = if (try Web.get(bad)) is .Err(.Http { why }) { why } else { "" }
+            assert !why.is_empty() && !why.contains("secret")
+        }
+    }
+}
+
+test "addresses and answers" {
+    assert split_url("https://a.b/3/x?k=1/2") == .Some(("a.b", "/3/x?k=1/2")) && split_url("https://a.b") == .Some(("a.b", "")) && split_url("http://a.b/") is .None
+    for status in [200u16, 204, 299] { assert body_of(status, [1])? == [1] }
+    assert (try body_of(404, [1])) is .Err(.NotFound)
+    for status in [100u16, 199, 300, 301, 400, 403, 405, 500] { assert (try body_of(status, [1])) == Result.Err(.Http { why: "http status: $status" }) }
+}
+
+test "a person sees twelve" {
+    let rows = std.text.join(Vec.filled(13, "{\"id\":1,\"title\":\"Heat\"}"), ",")
+    assert provide { Canned("{\"results\":[$rows]}") } { Tmdb { key: "k" }.search_candidates("Heat", .Some(.Movie), .None)? }.len() == 12
+}
+
+test "a person sees the kinds and the year asked for" {
+    let row = "{\"id\":7,\"name\":\"Actor\",\"title\":\"x\",\"media_type\":\"person\"},{\"id\":8,\"title\":\"New\",\"media_type\":\"movie\",\"release_date\":\"2019-01-01\"},{\"id\":42,\"name\":\"New Show\",\"media_type\":\"tv\",\"first_air_date\":\"2020-03-01\"},{\"id\":9223372036854775807,\"title\":\"Last\",\"media_type\":\"movie\"},{\"id\":9223372036854775808,\"title\":\"Over\",\"media_type\":\"movie\"}"
+    let years: [(Option<u16>, Vec<i64>)] = [(.None, [8, 42, 9_223_372_036_854_775_807]), (.Some(2019), [8]), (.Some(2020), [42]), (.Some(2021), [])]
+    for (year, want) in years {
+        let got = provide { Canned("{\"results\":[$row]}") } { Tmdb { key: "k" }.search_candidates("New", .None, year)? }
+        assert [c.tmdb_id for c in got] == want
+    }
+}
+
+test "names that are out of the ordinary" {
+    for odd in ["", "/", "\\", ".", "..", "////", "[]", "(((((", ")))))", "{edition-", "{edition-}", "S99999E99999", "s1e", "1x", "x1", "- - - -", "[a] - 999999999999999", "\u{0}\u{ffff}\u{1F600}"] { let _ = parse(odd) }
+    for (part, times) in [("a/", 10_000u64), ("S01E01.", 10_000), ("(", 100_000), (")", 100_000), ("- ", 50_000), ("the final cut ", 10_000), ("2010 ", 20_000), ("(2010)", 20_000)] { let _ = parse(std.text.repeat(part, times)) }
+    assert parse("${std.text.repeat("a/", 10_000)}Heat (1995).mkv") == Parsed { title: "Heat", year: .Some(1995) }
+}
+
+fn picture(asked: std.sync.Mutex<str>, dir: str, kind: ArtworkKind, path: str, start: Vec<u8>, rest: str) -> str needs { std.sys.Fs } fails { Error } {
+    let image = start.clone()
+    image.push_bytes(std.bytes.of_str(rest))
+    provide { Logged(image, asked) } { cache_artwork(dir, kind, path)? }
+}
+
+test "pictures are had once and kept as sent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        std.test.with_temp_dir("metadata") { top =>
+            let asked = std.sync.Mutex.new("")
+            defer { let _ = asked.into_inner() }
+            let dir = "$top/a/b"
+            let (jpeg, png) = ("\u{0}rest", "\u{0}IHDR")
+            let (j, p): (Vec<u8>, Vec<u8>) = ([0xff, 0xd8, 0xff], [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'])
+            for _ in 0..2 {
+                assert picture(asked, dir, .Poster, "/a1.jpg", j, jpeg)? == "$dir/w342-a1.jpg"
+                assert picture(asked, dir, .Backdrop, "/a1.jpg", j, jpeg)? == "$dir/w780-a1.jpg"
+                assert picture(asked, dir, .LargeBackdrop, "/a1.jpg", j, jpeg)? == "$dir/w1280-a1.jpg"
+                assert picture(asked, dir, .Logo, "/a1.png", p, png)? == "$dir/logo-w500-a1.png"
+            }
+            let base = "https://image.tmdb.org/t/p"
+            assert asked.with { mut a => a.clone() } == "$base/w342/a1.jpg\n$base/w780/a1.jpg\n$base/w1280/a1.jpg\n$base/w500/a1.png\n"
+            assert std.sys.Fs.read("$dir/w342-a1.jpg")? == [0xff, 0xd8, 0xff, 0, 'r', 'e', 's', 't']
+            assert std.sys.Fs.read("$dir/logo-w500-a1.png")?.len() == 13
+            // A slash at the end of the folder counts once.
+            assert picture(asked, "$dir/", .Poster, "/a1.jpg", j, jpeg)? == "$dir/w342-a1.jpg"
+            // Only the four are there, without what they were written to first.
+            assert std.sys.Fs.list(dir)?.len() == 4
+
+            for bad in ["", "/", "/../x.jpg", "/a/b.jpg", "a.jpg", "/a.png", "/a b.jpg", "/..%2f.jpg", "/.jpg", "/ajpg", "/a.JPG", "/é.jpg", "/${std.text.repeat("a", 65)}.jpg"] { assert (try picture(asked, dir, .Poster, bad, j, jpeg)) is .Err(.Image { .. }) }
+            for bad in ["/ok.svg", "/ok.jpg", "/../ok.png", "/.png"] { assert (try picture(asked, dir, .Logo, bad, p, png)) is .Err(.Image { .. }) }
+            assert picture(asked, dir, .Poster, "/${std.text.repeat("a", 64)}.jpg", j, "")?.ends_with("a.jpg")
+            for (kind, path, start) in [(ArtworkKind.Poster, "/ok.jpg", p), (.Poster, "/ok.jpg", [0xff, 0xd8]), (.Poster, "/ok.jpg", []), (.Logo, "/ok.png", j.clone())] { assert (try picture(asked, dir, kind, path, start, "")) is .Err(.Image { .. }) }
+            // 4 MiB is the most.
+            assert (try picture(asked, dir, .Poster, "/ok.jpg", j, std.text.repeat("a", 4_194_302))) is .Err(.Image { .. })
+            assert std.sys.Fs.list(dir)?.len() == 5
+            let _ = picture(asked, dir, .Poster, "/ok.jpg", j, std.text.repeat("a", 4_194_301))?
+            // A folder with the name of a picture isn't one, and a file isn't a folder.
+            std.sys.Fs.create_dir("$dir/w342-d.jpg")?
+            assert (try picture(asked, dir, .Poster, "/d.jpg", j, jpeg)) is .Err(.Io { .. })
+            dir = "$dir/w342-a1.jpg/x"
+            assert (try picture(asked, dir, .Poster, "/a1.jpg", j, jpeg)) is .Err(.Io { .. })
+        }?
+    }
+}

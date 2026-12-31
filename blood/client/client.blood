@@ -123,7 +123,7 @@ pub fn Client.pair(mut c: Client, link: str, device: str) -> Server needs { Nati
 }
 
 /// Without Unicode's blanks at both ends.
-priv fn trim(text: str) -> str {
+pub fn trim(text: str) -> str {
     let (from, to, at) = (text.len(), 0u64, 0u64)
     for c in text.chars() {
         let next = at + if c < 128 { 1u64 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }

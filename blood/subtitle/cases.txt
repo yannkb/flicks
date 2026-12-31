@@ -1,0 +1,1376 @@
+2 5 9 "<b>{\\an8} &#-1;<00:01.000> "
+5 9 / 010[&#-1;]
+
+2 5 9 "Hello\r}</c>&#4294967361;Hello < i>you<c.red><00:01.000>you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you\ryou&#x+41;</u>"
+5 9 / 000[Hello] / 000[}&#4294967361;Hello < i>youyouyou] / 000[youA]
+
+2 0 9 "\u0000&#99999999;<c.red>youyou&#65;"
+0 9 / 000[&#99999999;youyouA]
+
+2 0 9 "you"
+0 9 / 000[you]
+
+2 5 9 "&#x;&AMP;you"
+5 9 / 000[&#x;&AMP;you]
+
+0 "name\r00:00:04,001 --> 0:0:1.0 X1:1\r</i>\r \r2\r00:00:00,000\t--> \r&apos;HelloyouHello&AMP;Hello\r \rname\r00:00:09,611-->00:00:01,000 align:start\r </u>\r{\\an8} &#;{\\an8}you42\r<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>{&#0;\r\r00:17:46,298 --> 01:55:25,921\r&#x+41;&#4294967361;\r-> \ryou\u001b日本 &quot;</i></> <i>&amp;\u000b&#9;\r\r<i.x>\r"
+1 cues
+1066298 6925921 / 000[A&#4294967361;] / 000[->] / 000[you日本 "</> ] 100[&]
+1066298: 1066298
+6925920: 1066298
+6925921: 
+
+2 5 9 "&#x;<u>"
+5 9 / 000[&#x;]
+
+2 0 5 "\t\nHello</i x>\n&amp;youyou}you</i>"
+0 5 / 000[Hello] / 000[&youyou}you]
+
+2 0 5 "HelloHello \f&#+65;<v Bob>HelloHelloyou\t7  \n😀Hello\nHelloyou</u>\n   42&quot;</i x> Hello \tyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#+65;\n&apos;you-> \\Hello HelloHello&#65;}Hello"
+0 5 / 000[HelloHello AHelloHelloyou 7] / 000[😀Hello] / 000[Helloyou] / 000[42" Hello  youA] / 000['you-> \Hello HelloHelloA}Hello]
+
+2 0 9 " youéyou  you&#xd800;< i>you\t&#-1;"
+0 9 / 000[youéyou  you&#xd800;< i>you &#-1;]
+
+2 5 9 "\r\n</i x>\r\n&#133; \r\n</b>& \r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello"
+5 9 / 000[&] / 000[Hello]
+
+2 0 9 "  \n&#13;\n--></c>&lt;\\&#x+41;\u000bHello&#000000065;&#x;&lt;&#x110000;Hello"
+0 9 / 000[--><\AHelloA&#x;<&#x110000;Hello]
+
+2 0 5 "&AMP;\n&#-1;&lt;&gt;</c>-->< i>\n</u>"
+0 5 / 000[&AMP;] / 000[&#-1;<>-->< i>]
+
+2 0 9 "Helloyou\r&#65;&#10;"
+0 9 / 000[Helloyou] / 000[A]
+
+2 0 9 "<c.red>&#10;\u001b<i.x>Hello&#-1;&rlm;&#-1;\f youyou\ryouHelloyou😀&#13; {an8}Hello  {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<font color=\"#fff\">"
+0 9 / 100[Hello&#-1;‏&#-1; youyou] / 100[youHelloyou😀 {an8}Hello]
+
+2 0 5 "NOTE\r{an8}</i x>&amp;NOTE&rlm;</>"
+0 5 / 000[NOTE] / 000[{an8}&NOTE‏</>]
+
+2 0 9 "& you"
+0 9 / 000[& you]
+
+0 "REGION\tx\nHello< i>\n\n٣\n01:51:27, -->  +30:21 align:start\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you42<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you&lrm;\n\n\n \nNOTE\n\n <ib>< i>youyou\u001b\n\n 7 \n 0:0,0 --> 1:0:0:0\n&#x42;&#00000065;"
+0 cues
+
+2 0 9 "{an8}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\n&quot;日本Hello{\\&#x+41;&bogus;&#x42;&#99999999;\u0000  &lt;<u>\r\n< i>Hello&#9;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#65;<i>\r\n&#x42;\r\n"
+0 9 / 000[{an8}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000["日本Hello{\A&bogus;B&#99999999;  <] / 001[< i>Hello <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>A] / 101[B]
+
+2 0 9 "youyouHelloyou <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello Hello&AMP;&#99999999; "
+0 9 / 000[youyouHelloyou <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello Hello&AMP;&#99999999;]
+
+2 0 9 "<i.x>\u000bé<i>7 Hello😀 yo\u000bé<i>7 Hello😀 you&#-1;Kyou\r Hello😀 yow&+-1;Kyou\r"
+0 9 / 100[é7 Hello😀 yoé7 Hello😀 you&#-1;Kyou] / 100[Hello😀 yow&+-1;Kyou]
+
+2 0 9 "\n\n{ \n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n&{&#133;"
+0 9 / 000[{] / 000[&{]
+
+2 0 9 "you\r\n<00:01.000>\u001b"
+0 9 / 000[you]
+
+2 0 5 "\r&#-1;&#13;Hello&#x; <i.x>"
+0 5 / 000[&#-1;Hello&#x;]
+
+1 "\n 7 \n+0:1-->01:05:53,925 X1:1\n&#10;you\n'you&#x;\n \n00:00:09, --> 0:1 X1:1\n\n3\n00:00:01,000 --> --> 0:0,0x\nyou<u><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>youyouyou\n<c.red><i.x>\n&#00000065;\n\t\n0000000:00:01 --> 00:00.000\n\n \n"
+NotWebVtt
+
+2 0 9 "Hello<c.red>Helloyouyouyou\r\r\r-->\r"
+0 9 / 000[HelloHelloyouyouyou] / 000[-->]
+
+2 0 9 "&#+65;;Hello</i x><font color=\"#fff\"> \rHello\r;{\\an8} <b> </>\ryouHello　&apos;->  &lrm;&#;you\\Hello日本\rHelloHello&lrm;\r \r<b>you&#0;\r　Hello&#-1;&quot;Hello\r\u001b<u>Hello\r{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}youHelloyouHello<v Bob>   HelloHello&rlm;\ryou&rlm;\r\ryou\r&#133;</c></c>\u0000&#65; &#xd800;<c.red>HelloHello{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&AMP;\r}HelloHelloHelloé&#133;Helloyou&#9;Helloyou\r&rlm;Hello&#13;<v Bob> Hello ;'<<</i>\r Hello\rHello <I>Helloyou&lt;\r Hello\t\ryou"
+0 9 / 000[A;Hello] / 000[Hello] / 000[; ] 010[ </>] / 010[youHello　'->  ‎&#;you\Hello日本] / 010[HelloHello‎] / 010[you] / 010[Hello&#-1;"Hello] / 011[Hello] / 011[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}youHelloyouHello   HelloHello‏] / 011[you‏] / 011[you] / 011[A &#xd800;HelloHello{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&AMP;] / 011[}HelloHelloHelloéHelloyou Helloyou] / 011[‏Hello Hello ;'<<] / 011[Hello] / 011[Hello ] 111[Helloyou<]
+
+2 0 5 "{\\</i>you &rlm;<i>&#65;&#4294967361;  <u>"
+0 5 / 000[{\you ‏] 100[A&#4294967361;]
+
+2 0 9 "\r&#0;&amp;{an8}</u> &lrm;you youHello<> \rHelloHello"
+0 9 / 000[&{an8} ‎you youHello<>] / 000[HelloHello]
+
+2 0 9 " you"
+0 9 / 000[you]
+
+2 0 9 "Hello&#00000065;\fyou\u000b \n&#0;é \n&#13; \n<00:01.000>Hello　7 you</b>Hello&#13;->日本 \n"
+0 9 / 000[HelloAyou] / 000[é] / 000[Hello　7 youHello->日本]
+
+2 5 9 "Helloyou\r\nyou></> Hello \r\n日本\r\nyou &quot;\r\nHello&#xd800;>Helloyou \r\n<i>\f\r\n&#+65;\r\nHello&#9;\t'<c.red>&#133;&#0;Hello&#000000065;&bogus;;<I>\r\n\u001b\f>&#;&#x42;<ib> you{{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}}< i>\r\nyouyou\r\n   ;<b>&#X1F600;\r\n Hello\r\n{<>Hello  Hello&#9;you&gt;<v Bob></i x>&AMP;\r\n  &#X1F600;&#xd800; &#0;Hello\r\nyou&amp;&#x+41;\r\n&#;\u0000 \r\nyou\\</i x>you&amp;<ib>\r\n&#00000065;\r\n\r\nyou"
+5 9 / 000[Helloyou] / 000[you></> Hello] / 000[日本] / 000[you "] / 000[Hello&#xd800;>Helloyou] / 100[A] / 100[Hello  'HelloA&bogus;;] / 100[>&#;B you{}< i>] / 100[youyou] / 100[;] 110[😀] / 110[Hello] / 110[{<>Hello  Hello you>&AMP;] / 110[😀&#xd800; Hello] / 110[you&A] / 110[&#;] / 110[you\] 010[you&]
+
+1 "WEBVTT\n\n1\n000011:24:15,9109 -->  0:0,938\n</c>youNOTE<ib> \u0000you&#133;<c.red> youHello\nyou{<>youHelloyou&#99999999;you😀-> -->\n7 you<b>\n</i x>&apos;->youH%lloHello\n'   &#x+41;Hello>Helloyou</i> \n\n --> 46 X1:1\nyou&#X1F600;HelloHello &amp;\n <I>you0;you&#0;</c>Hello &#000000065;\t\n\\<font color=\"#fff\">  Hello  😀&#99999999;Hello</i> \nname\n 34:25,564 --> 00:57:46,\n <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\rxxxx</"
+1 cues
+2065564 3466000 / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] / 000[xxxx</]
+2065564: 2065564
+3465999: 2065564
+3466000: 
+
+2 0 9 "&lt;\r\n{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}"
+0 9 / 000[<] / 000[{\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}]
+
+2 0 9 "you&#13;\n</i> "
+0 9 / 000[you]
+
+1 "WEBVTT\tx\r\n\r\n+0:4 --> 00:00:00,　y\r\nHello&#133;you youyou\r\n\r\n 7 \r\n0:0:1.430 --> 01:29:10,290\r\n\u0000&#133;< i>\r\nyou\\&gt;\r\n "
+1 cues
+1430 5350290 / 000[< i>] / 000[you\>]
+1430: 1430
+5350289: 1430
+5350290: 
+
+2 5 9 "&#000000065;&nbsp;HelloHello</b>'{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#+65;{an8}{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp} you\r<< i>;42Helloyou\r<00:01.000>\ryou</c><b>you\u000b \r\r\r  \rHelloHello&bogus; &#+65;you\r\r\r \ryou \ryou>Hello\rHelloHello&#10;Helloyou}\rHello\r  Hello\ryouHelloyou&#x110000;&#000000065;NOTE\r&#;\t \r42<Hello　éyou\r\u001b</c>"
+5 9 / 000[A HelloHello'A{an8} you] / 000[<< i>;42Helloyou] / 000[you] 010[you] / 010[HelloHello&bogus; Ayou] / 010[you] / 010[you>Hello] / 010[HelloHelloHelloyou}] / 010[Hello] / 010[Hello] / 010[youHelloyou&#x110000;ANOTE] / 010[&#;] / 010[42<Hello　éyou]
+
+2 0 9 "Hello\r\n&#13;\r\nyou&rlm;Hello&#x110000;</i>Hello</><i>&#xd800;HelloHello\u0000\r\n<>{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\n</u> you  \u000b</>HelloHello youHello\r\nyouyou<i.x>\r\nHello&#000000065;&#xd800;\r\n&#;&quot;</></u>Hello \r\n&#133;　\r\n&#x;you日本youyou&#4294967361;<you<i>HelloyouHello\r\nyou　  Hello\r\n&#X1F600;&#-1;<I>\r\n&#0;\r\nHello&lrm;\r\n\r\nyou&bogus;{\\ you&#x110000;\r\n-> \r\nHello&#99999999;HelloyouHelloyou\r\n< i></c> you<u>\r\n&#x;<c.red>youyou\u001b "
+0 9 / 000[Hello] / 000[you‏Hello&#x110000;Hello</>] 100[&#xd800;HelloHello] / 100[<>{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 100[you  </>HelloHello youHello] / 100[youyou] / 100[HelloA&#xd800;] / 100[&#;"</>Hello] / 100[&#x;you日本youyou&#4294967361;<youHelloyouHello] / 100[you　  Hello] / 100[😀&#-1;] / 100[Hello‎] / 100[you&bogus;{\ you&#x110000;] / 100[->] / 100[Hello&#99999999;HelloyouHelloyou] / 100[< i> you] / 101[&#x;youyou]
+
+2 0 9 "{\\an8}\r7 &bogus;{\\"
+0 9 / 000[7 &bogus;{\]
+
+2 0 5 "&#x+41; 42you&bogus; &#x42;{you you\u001b"
+0 5 / 000[A 42you&bogus; B{you you]
+
+2 5 9 "</c>\r\n<>}&AMP;\r\n{\\an8}"
+5 9 / 000[<>}&AMP;]
+
+2 0 9 "<>  \r\n\r\n NOTEHello\r\n\r\nyou</>\u000b Hello<i>ymu<font color=\"#fff\"><c.red> you\u0000"
+0 9 / 000[<>] / 000[NOTEHello] / 000[you</> Hello] 100[ymu you]
+
+2 0 5 "&#-1;日本 Hello &#10;\nyouyouHello"
+0 5 / 000[&#-1;日本 Hello] / 000[youyouHello]
+
+0 "REGION\tx\r\nyou\r\n\r\n٣\r\n0:-1 -->   0:3,126x\r\nHello&#0;youyou</b><i.x>\r\n&#9;\r\nHello\r\n "
+0 cues
+
+2 0 5 "{&#4294967361;<u>;< i>{an8}&#+65;7 &#00000065;\\&gt;&#133;"
+0 5 / 000[{&#4294967361;] 001[;< i>{an8}A7 A\>]
+
+2 0 5 "youHello "
+0 5 / 000[youHello]
+
+2 5 9 "&#00000065;<c.red>\r\nHello&#-1;&gt; &AMP;&#;\r\n{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}}&#4294967361;"
+5 9 / 000[A] / 000[Hello&#-1;> &AMP;&#;] / 000[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}}&#4294967361;]
+
+2 0 5 "Helloyou  you"
+0 5 / 000[Helloyou  you]
+
+2 0 9 "Helloyou</b>\n-->\n42\n😀7 é  &#65;you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello&#13;\u000b you\n"
+0 9 / 000[Helloyou] / 000[-->] / 000[42] / 000[😀7 é  Ayou{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello you]
+
+2 0 9 " H\relho&quot;&#-1;<i>-->\n\f&gt;&#+65;&gt;you\u0000Hello \u001b&apos;7 >\n"
+0 9 / 000[H] / 000[elho"&#-1;] 100[-->] / 100[>A>youHello '7 >]
+
+2 0 9 "&# F6&00;\u0000::F6&00;\u0000::"
+0 9 / 000[&# F6&00;::F6&00;::]
+
+2 0 9 "\r\nHello\r\nyouyou\r\n</c>\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>}　"
+0 9 / 000[Hello] / 000[youyou] / 000[}]
+
+2 5 9 "{pppppppppppppppppppppppppppp`pppppp"
+5 9 / 000[{pppppppppppppppppppppppppppp`pppppp]
+
+2 5 9 "&#9;<b>\n&quot;HelloHello &#133;Hello\n \u001b\nHello\n&#x42;&bogus;\n \\\nHelloyouHello&#xd800;\t&#65;\n>you\n</i>\nHello</b></u>HelloNOTEyouyou <i.x>you<c.red>{an8}\n you&&#00000065; {\\youyou<ib>&gt;{\\an8} \n\n&#00000065;   &#000000065; &#x42;&nbsp;<i>youHello Hello\nyouyou&#0;&#99999999;Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>{\\&gt;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello&#; \nyou\n </i>you　Hello<u>\n\n\n \n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>  "
+5 9 / 010["HelloHello Hello] / 010[Hello] / 010[B&bogus;] / 010[\] / 010[HelloyouHello&#xd800; A] / 010[>you] / 010[Hello] 000[HelloNOTEyouyou ] 100[you{an8}] / 100[you&A] / 100[A   A B youHello Hello] / 100[youyou&#99999999;Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>{\>Hello&#;] / 100[you] / 100[you　Hello]
+
+2 0 5 "\u000b{\\an8}<v Bob> Hello \r\nyou&bogus;&#0;Helloyou Hello  \\Hello\t\r\n\u0000\r\n</c>Hello\r\n&lt;　 >&#9;you\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloyouHello&#X1F600;  ' NOTE&#99999999;7 \r\n {\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp} &nbsp;</u>\r\n</>\r\nyou \f{\\an8}&#x+41;&#x+41;&lt;-->&#x42;Hello \r\n&quot;<u>\r\n\r\n\r\n< i>\r\nHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello Hello \r\nyou\r\n</u><>you\r\n<</i>\r\n\r\n\r\n"
+0 5 / 000[Hello] / 000[you&bogus;Helloyou Hello  \Hello] / 000[Hello] / 000[<　 > you] / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloyouHello😀  ' NOTE&#99999999;7] / 000[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 000[</>] / 000[you AA<-->BHello] / 000["] / 001[< i>] / 001[HelloHello Hello] / 001[you] / 000[<>you] / 000[<]
+
+2 5 9 "you\r</i x>&#x;&#00000065;Hello&gt;you\r&#10; \r\r you<i.x>\r<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#4294967361;</b>'<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&amp;Hello\\\u001b&#-1;&#x110000;you\r</b>&#4294967361;you\f\f&amp;&#000000065;you\u000b->HelloHello\r\r\r42<\ryou &#+65;'\\&#x+41;\rHello\r< i><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\u001b Helloyou you\rHello&#x110000;\t &#x+41;&#13;&gt;\u001b<i.x>&apos; &#65;\r<>&#x42;<><I>> \r\r&\ryou\r&#-1;"
+5 9 / 000[you] / 000[&#x;AHello>you] / 000[you] / 100[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#4294967361;'<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&Hello\&#-1;&#x110000;you] / 100[&#4294967361;you&Ayou->HelloHello] / 100[42<] / 100[you A'\A] / 100[Hello] / 100[< i>] / 100[Helloyou you] / 100[Hello&#x110000;  A>' A] / 100[<>B<>>] / 100[&] / 100[you] / 100[&#-1;]
+
+2 5 9 "'  \u000b\\\r\n&quot;Hello&#;Hello&AMP;Hello\r\n\r\n\r\n&#133; &#99999999;&#133;&AMP;youHelloHello \u000b{\\ \r\n \r\n-->&rlm;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> \u0000youyou&#0;&rlm;   \r\n\r\n\r\nyou&#x+41;\r\n  &lt;&#10;youé\r\n<00:01.000>&gt;<font color=\"#fff\">\r\n&#133;&#00000065;youyou</c>\r\n\r\nyou &#x42;you&#x110000; \r\nyou\r\n \r\n\\;NOTE<-->\t\r\n&#00000065;Hello</i x> you &#133;< i>Hello<font color=\"#fff\">HelloHello\r\n"
+5 9 / 000['  \] / 000["Hello&#;Hello&AMP;Hello] / 000[&#99999999;&AMP;youHelloHello {\] / 000[-->‏ youyou‏] / 000[youA] / 000[<youé] / 000[>] / 000[Ayouyou] / 000[you Byou&#x110000;] / 000[you] / 000[\;NOTE<-->] / 000[AHello you < i>HelloHelloHello]
+
+1 "WEBVTT\nX: y\n\n 7 \n:0:1 --> 00:00:03,148x\n you<c.ret></u><font colOr=\"#fff\">&#9;you HelloyouHe|loHello\n \n7 \n"
+0 cues
+
+1 "WEBVTT\n1\n0:0:1.0 --> 0:0:0.0\n&#x;\n\t"
+0 cues
+
+2 0 5 "you< i>\r\nHelloHelloHello"
+0 5 / 000[you< i>] / 000[HelloHelloHello]
+
+0 "﻿1\n00:00:08, --> 00:00:00,000\n<b>Hello you7 }youHelloyou<u>&#x;you\n\n00:00:00,099 -->  0:1,0\n&#xd800;&#-1; &#99999999;\u00007 you&#133;7 <>Hello</u>\nHello\n\t"
+1 cues
+99 1000 / 000[&#xd800;&#-1; &#99999999;7 you7 <>Hello] / 000[Hello]
+99: 99
+999: 99
+1000: 
+
+0 "﻿1\n00:00:08, -> 00:00:00,000\n<b>Hello you7 }youHelloyou<u>&#x;you\n\n00:00:00,099 -->  0:1,0\n&#xd800;&#-1; &#99999999;\u00007 you&33;7 <>Hello</u>\nHello\n\t"
+1 cues
+99 1000 / 000[&#xd800;&#-1; &#99999999;7 you&33;7 <>Hello] / 000[Hello]
+99: 99
+999: 99
+1000: 
+
+2 5 9 "&#9;}"
+5 9 / 000[}]
+
+2 0 9 "\r  you\u0000<b><00:01.000>\r<u>\r\r&lrm;Hello&#x110000;éHelloHelloHello Hello>Helloyou\rHelloyou; &apos;Hello->　7  é{\\\ryou&lt;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello</b>\r&AMP;Hello\r&#x;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}{\\\r\f &#X1F600;< i>{\\an8}Hello Hello<c.red>日本 you\r&#00000065;\rHello\r&quot;\r&#13;Hello\ryouyou&#13; youyou\rHello&#4294967361;\rNOTE\r&lrm;&#x+41;&#99999999;&amp;　you<b>Hello<c.red> Hello \rHelloyou\r"
+0 9 / 000[you] / 011[‎Hello&#x110000;éHelloHelloHello Hello>Helloyou] / 011[Helloyou; 'Hello->　7  é{\] / 011[you<Hello] / 001[&AMP;Hello] / 001[&#x;Hello Hello日本 you] / 001[A] / 001[Hello] / 001["] / 001[Hello] / 001[youyou youyou] / 001[Hello&#4294967361;] / 001[NOTE] / 001[‎A&#99999999;&　you] 011[Hello Hello] / 011[Helloyou]
+
+2 5 9 "\t{\\an8}\rHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx></c> Hello  you Hello <>you\r<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&nbsp;you<c.red>&#13; youHello {\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Helloyou\r { \r&quot;{an8}"
+5 9 / 000[Hello Hello  you Hello <>you] / 000[you youHello {\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Helloyou] / 000[{] / 000["{an8}]
+
+1 "WEBVTT -; x"
+0 cues
+
+2 0 5 "<font color=\"\r#vff"
+0 5 / 000[<font color="] / 000[#vff]
+
+2 0 9 "&#x;->Hello> you&#x110000;  {an8}&apos;</i x</i x>x110000;  {an8}&apos {an8}&apos"
+0 9 / 000[&#x;->Hello> you&#x110000;  {an8}'</i xx110000;  {an8}&apos {an8}&apos]
+
+2 0 9 "  you   <>"
+0 9 / 000[you   <>]
+
+2 5 9 " \nyouHello  \fyouHello&#; ;&#00000065;</>\nyou\n;\n&#xd800;&#x; you you"
+5 9 / 000[youHello  youHello&#; ;A</>] / 000[you] / 000[;] / 000[&#xd800;&#x; you you]
+
+1 "\r\n\r\n00:00:01,000 --> 0:-0\r\nHelloyouHello\r\n \r\n2\r\n 0:1,0 --> 0:0:0.0\r\nHello&#X1F600;HelloHello\u001bHelloyou' you \r\n\r\n3\r\n0:000:0 -->  50x\r\n\r\n &#00000065;Hello\r\n😀&AMP; HelloyouHello\r\n\t\r\n4\r\n+0:0 --> 02:35:10,842\r\n\r\n < i>  Helloyou&nbsp;\r\n Hello\r\nyou\r\n&#13;&#x42;<i.x>\r\n"
+NotWebVtt
+
+2 0 5 "日本&#xd800;\r\n&nbsp; <i.x>&lt;<Hello\r\n <font color=\"#fff\">&#9;&#;you \r\n\r\n you{\\{&#13;<"
+0 5 / 000[日本&#xd800;] / 100[<<Hello] / 100[&#;you] / 100[you{\{<]
+
+0 ":8:9 --> 1:18,297x　y\r<b>&lrm;</i x>\r \rNOTES\r Hello\r\r٣\r000000:00:00,0009 --> 0:2　y\r <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#X1F600;HelloNOTE&#-1;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello&lrm;Hello<c.red>&#x42;\r\r"
+1 cues
+0 2000 / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>😀HelloNOTE&#-1;Hello‎HelloB]
+0: 0
+1999: 0
+2000: 
+
+2 5 9 "Hello\n\n\n</i>you; &#x110000;42\n<i>you&#99999999;\u0000{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}</>Hello  &nbsp; Hello"
+5 9 / 000[Hello] / 000[you; &#x110000;42] / 100[you&#99999999;</>Hello    Hello]
+
+2 5 9 "you NOTE&#x42;;{\\an8}<00:01.000>Helloé{an8}\t\r\n\r\n Hello\r\n</i>{an8}->Hello->you\r\n {\\&#xd800;&nbsp; {\\HelloHello  Hello \r\n&NOTE< i>you you\r\n\r\n<v Bob>{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#4294967361;you'you\r\nHello\r\n->&rlm;Hello->{\\\t&lt;<I> youHello&#x+41;\r\nHello<>&apos;&#9; &apos;you&rlm;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloHello&gt;\r\n<font color=\"#fff\">{\\an8}\r\n\t&#00000065;\r\n&#; \r\n\r\nHello \r\nyou<><u>\r\n \u001b\r\n\r\nHello&#;Hello"
+5 9 / 000[you NOTEB;Helloé{an8}] / 000[Hello] / 000[{an8}->Hello->you] / 000[{\&#xd800;  {\HelloHello  Hello] / 000[&NOTE< i>you you] / 000[&#4294967361;you'you] / 000[Hello] / 000[->‏Hello->{\ <] 100[ youHelloA] / 100[Hello<>'  'you‏<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloHello>] / 100[A] / 100[&#;] / 100[Hello] / 100[you<>] / 101[Hello&#;Hello]
+
+2 0 9 "'yot"
+0 9 / 000['yot]
+
+2 0 9 "HelloyouHello}&#000000065;&#9;Hello</i x>HelloyouHello日本\n\n&gt;\n42\n<00:01.000><00:01.000>\n<i.x>&lrm; \n&#9;&#13;&#00000065; &#00000065;&#x42;Helloyou&lrm; 7 &#x42;\nNOTE\n->Helloyou&lt;</><i.x>&gt;Hello <>Hello\nHelloHello&#000000065;\nHelloHello&AMP;</>{an8}&#99999999;you< i></i x>}you&#10;\n{\\Hello\n&#x+41;&gt;42you <font color=\"#fff\">\n Hello&#10; &#X1F600;\nHelloHello\n&quot;\nyou</i x>you Hello42Hello😀&apos; Hello\nyou <font color=\"#fff\">&apos;<42{youyou youHello\n}HelloHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#xd800;;youHello&#;you<>日本\n"
+0 9 / 000[HelloyouHello}A HelloHelloyouHello日本] / 000[>] / 000[42] / 100[‎] / 100[A ABHelloyou‎ 7 B] / 100[NOTE] / 100[->Helloyou<</>>Hello <>Hello] / 100[HelloHelloA] / 100[HelloHello&AMP;</>{an8}&#99999999;you< i>}you] / 100[{\Hello] / 100[A>42you] / 100[Hello 😀] / 100[HelloHello] / 100["] / 100[you] 000[you Hello42Hello😀' Hello] / 000[you '<42{youyou youHello]
+
+2 0 9 "-->Hello}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> &#-1; you&#;&rlm; <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n \n you<font color=\"#fff\">'<u>you\n  \n"
+0 9 / 000[-->Hello} &#-1; you&#;‏ <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000[you'] 001[you]
+
+0 " 7 \r 32:56,57 --> 0:1 align:start\r\ryou{\\an8}&#x+41;\r\t"
+0 cues
+
+2 0 9 "<00:01.000>&#00000065;Helloyou{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}7 {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}< i>{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Helloyou \r < i>"
+0 9 / 000[AHelloyou7 < i>Helloyou] / 000[< i>]
+
+2 0 9 "<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you\\\r\nyou<ib>  &#13;HelloHello&nbsp; &#65;you&#x42;"
+0 9 / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you\] / 000[you  HelloHello  AyouB]
+
+0 "1\n0000000:00:00 --> 00:00:00,　y\n<I>\n\n\nNOTE\n {\\\u000b&#65;Hello&#xd800;\n\n00:00:00,000 --> 00:00.000 align:start\n-->HelloHello &#x+41;Hello'   <font color=\"#fff\">you\n&amp;you\nyou\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you&rlm; </i>Hello&bogus;&nbsp; &#xd800;&apos;you\nHelloHello\n\u0000\nname\n00:00:01,000 -->  01:10:50,675\nyou</u>Hello    <c.red><i>é you\n&#x42;\n</u></b>Hello->youyouyouyou <u>HelloHello\n \n 7 \n 0:0,0 --> 00:00.000\n&#x;Hello\nHello\n\t"
+1 cues
+1000 4250675 / 000[youHello    ] 100[é you] / 100[B] / 100[Hello->youyouyouyou ] 101[HelloHello]
+1000: 1000
+4250674: 1000
+4250675: 
+
+0 "1\n0000000:00:00 --> 00:00:00,　y\n<I>\n\n\nNOTE\n {\\\u000b&#6Hello&#xd800{;\n\n00:00:00,000 --> 00:00.000 align:start\n-->HelloHello &#x+41;Hello'   <font color=\"#fff\">you\n&amp;you\nyou\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+0 cues
+
+2 5 9 "\n&bogus;{\\an8}&lt;\n"
+5 9 / 000[&bogus;<]
+
+2 0 9 "{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#;<c.red>you>&#13;&lt;<u>é<i.x>you<v Bob>\r<ib>{\\an8}   you&#99999999;7 <>>;\r&apos;&you Hello&#000000065;"
+0 9 / 000[&#;you><] 001[é] 101[you] / 101[you&#99999999;7 <>>;] / 101['&you HelloA]
+
+0 "NOTE x\r\n&#xd800;Hello'</>&#x42;\\&#x110000; Helloyouyou&#-1;\r\n\r\n0:000:0 -->  +0:6\r\n </>Hello{an8}&#; you HelloHello\u001b'\r\n2\r\n000000:00:00,0009\t--> 1:59:30.750\r\nHello{HelloHello&#000000065;HelloHello&#xd800;HelloHello&#-1;é\r\n{\\an8}\r\nyou'\r\n\r\n<font color=\"#fff\">\fHello　&#x+41;  \t< i><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><> \r\n\t"
+1 cues
+0 7170750 / 000[Hello{HelloHelloAHelloHello&#xd800;HelloHello&#-1;é] / 000[you']
+0: 0
+7170749: 0
+7170750: 
+
+0 "NOTE x\r\n&#xd800;Hello'</>&#x42;\\&#x110000; Helloyouyou&#-1;\r\n\r\n0:000:0 -->  +0:6\r\n </>Hello{an8}&#; you HelloHlo\u001b'\r\n2\r\n000000:00:00,0009\t--> 1:59:30.750\r\nHello{HelloHello&#000000065;HelloHello&#xd800;HelloHello&#-1;é\r\n{\\an8}\r\nyou'\r\n\r\n<font color=\"#fff\">\fHello　&#x+41;  \t< i><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><> \r\n\txxxxxxxxx><> \r\n\t"
+1 cues
+0 7170750 / 000[Hello{HelloHelloAHelloHello&#xd800;HelloHello&#-1;é] / 000[you']
+0: 0
+7170749: 0
+7170750: 
+
+2 0 9 "\u000b<b><u>'{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}< i>\ryouyou<c.red><I>&#+65; \rHello--></c>you<> <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx></b> Hello&#00000065;&#-1;</i x>"
+0 9 / 011['< i>] / 011[youyou] 111[A] / 111[Hello-->you<> <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] 101[ HelloA&#-1;]
+
+0 "1\r\n --> +0:1x\r\n you<00:01.000>\r\n 7 \r\n02:37:13,119 --> --> 1:0:6:36\r\n &rlm; &lrm;Hello \r\nHello\r\n\t"
+0 cues
+
+2 0 5 "&#9;<v Bob> \nNOTEHello"
+0 5 / 000[NOTEHello]
+
+2 0 9 "\r\n< Hello\u000b Hello\r\n\r\n \r\nHello"
+0 9 / 000[< Hello Hello] / 000[Hello]
+
+2 0 9 "<ib>Hello{an8}HelloHello日本\\you7 Hello Hello\r<I>&#10; youHello\r\r&#;<i.x>&#000000065;\rHelloHello&apos;\u000bHello &#x110000;&quot;&#9;{&amp;&gt;\ré<>' Hello;\r&#0;Hello&\u000b&quot;7 youyouyou<ib>42Hello\r</i x>\r  &#133;\r\r&#4294967361; \r< i>&quot;\r\r {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\rHello&#00000065;\r<>&#xd800;\r\r&#9; Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> } Hello{an8}&lrm;Hello&AMP;\r \r<I>> "
+0 9 / 000[Hello{an8}HelloHello日本\you7 Hello Hello] / 100[youHello] / 100[&#;A] / 100[HelloHello'Hello &#x110000;" {&>] / 100[é<>' Hello;] / 100[Hello&"7 youyouyou42Hello] / 100[&#4294967361;] / 100[< i>"] / 100[HelloA] / 100[<>&#xd800;] / 100[Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> } Hello{an8}‎Hello&AMP;] / 100[>]
+
+2 0 9 "\r<c.red>you"
+0 9 / 000[you]
+
+2 0 9 "you&amp;\n"
+0 9 / 000[you&]
+
+2 0 9 "éHello\r\r \r&#xd800;&#0;\r\f>you></c> \r　<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you\r you😀you&#133;</>\r&#99999999;<>&#65;you&nbsp;Hello  HelloyouNOTE \rHello\r\r　you&#x110000;you ;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#X1F600;you</b>you\rHelloyouHello\rHello\r <</c>you\u0000&#000000065;Hello&#10;Hello&amp;</i x>Hello\r\r youHello\r\r7 &bogus;\r }&amp;you{ {\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}you\\< i>&apos;<b>\r\f"
+0 9 / 000[éHello] / 000[&#xd800;] / 000[>you>] / 000[you] / 000[you😀you</>] / 000[&#99999999;<>Ayou Hello  HelloyouNOTE] / 000[Hello] / 000[you&#x110000;you ;{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}😀youyou] / 000[HelloyouHello] / 000[Hello] / 000[<youAHelloHello&Hello] / 000[youHello] / 000[7 &bogus;] / 000[}&you{ {\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}you\< i>']
+
+2 0 9 "&apos;y}ou-->}\n <>\nHello '&quot;HelloHelloHello HelloHelloyouHello"
+0 9 / 000['y}ou-->}] / 000[<>] / 000[Hello '"HelloHelloHello HelloHelloyouHello]
+
+1 "WEBVTT\n٣\n0:1 -->  60:00 align:start\n'Hello\\Helloyou \n\n&#99999999;Hello\n\u0000\n1:56:6.797 --> 02:58.979 align:start\n日本\n \n 7 \n --> 00:00:01,000x\n you&AMP;&#10;Hello&#x42;\n \n٣\n00:00.000 --> 0:1\n\u0000</i>Hello\n&bogus;\n Hello&#99999999;you&bogus;&#; you  &#9;é\n &quot;\n&#99999999;you-->->you&#13;\nyou}Hello--></u> \n\\&lt;</c>\n \né \n\n youyou&#x42; &#x+41;\n \n\n   <v Bob>you<>you&apos;<I>&bogus;you</c>\n&#x+41;\n&lt;&quot;&#;<i.x> &#99999999;\n&nbsp;\n\nHello\n\n "
+1 cues
+0 1000 / 000[Hello] / 000[&bogus;] / 000[Hello&#99999999;you&bogus;&#; you   é] / 000["]
+0: 0
+999: 0
+1000: 
+
+2 0 9 "<i.x>Hello </c>&#13;42youHello</u><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&quot;Hello"
+0 9 / 100[Hello 42youHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>"Hello]
+
+2 5 9 "<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\n<i> Hello->&bogus;you\r\nyou&#10;\r\nyou&#0;&lt;\r\n HelloHello&#00000065;Hello \r\n<v Bob>&#4294967361;\r\n{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}😀Hello\r\nHello\r\n\r\n&#99999999;  \r\nyou\r\nHello </c>\r\n{\\an8}\r\nyou\r\n&#x+41; Hello<v Bob>&#00000065;> you&#133;   \r\n\r\n <i>you</>&#65;\r\n \r\n->\r\n&AMP;&lrm;<>you Hello&#10;&#;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello<b> "
+5 9 / 100[Hello->&bogus;you] / 100[you] / 100[you<] / 100[HelloHelloAHello] / 100[&#4294967361;] / 100[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}😀Hello] / 100[Hello] / 100[&#99999999;] / 100[you] / 100[Hello] / 100[you] / 100[A HelloA> you] / 100[you</>A] / 100[->] / 100[&AMP;‎<>you Hello&#;{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello]
+
+0 "1\n00:00:01, -- > 00:00:04,848\n\n&#-1;&#;you&#-1;</u>Hello\nyou\n\n2\n00:00:01,000 --> 1 X1:1\n' \n&#x;\n youyou Hello&#13; HelloHelloyouHelloyou\n 7 \n19:60,1 --> 17\n \n</>{\\an8}&#x110000;\n \n+3:46 --> 00:20:00,306 align:start\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#x110000;　 </b>7 \n "
+0 cues
+
+2 5 9 "42<fon color=\"#fff\">\n</c>\nyou\ni>😀&quot;\nHello{&"
+5 9 / 000[42] / 000[you] / 000[i>😀"] / 000[Hello{&]
+
+2 0 9 "<ib>Hello\u000b</c><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>"
+0 9 / 000[Hello]
+
+2 5 9 "you&#99999999;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r<\u0000'\r <font color=\"#fff\">&lrm;\r&lrm;HelloHello\r&lt;Hello you &AMP;"
+5 9 / 000[you&#99999999;] / 000[<'] / 000[‎] / 000[‎HelloHello] / 000[<Hello you &AMP;]
+
+2 0 9 "youHello"
+0 9 / 000[youHello]
+
+2 0 9 "Hello<i.x>>"
+0 9 / 000[Hello] 100[>]
+
+2 0 9 "&nbsp;you"
+0 9 / 000[you]
+
+2 0 9 " </i>\rHello<c.red>\r\rNOTEHello'Hello&#x; \r&#99999999;you "
+0 9 / 000[Hello] / 000[NOTEHello'Hello&#x;] / 000[&#99999999;you]
+
+2 5 9 "\t}"
+5 9 / 000[}]
+
+2 0 9 "<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-->xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxXxxxxxxxxxxxxxxxxxx>&#99999999;</i>\rHello&amp;youHelloHello '}youHello42{\\an8}"
+0 9 / 000[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxXxxxxxxxxxxxxxxxxxx>&#99999999;] / 000[Hello&youHelloHello '}youHello42]
+
+1 "WMBVTT"
+NotWebVtt
+
+2 0 9 "<i>you\u001bHello　&#4294967361;\r&quot;youHello&#x;youyou"
+0 9 / 100[youHello　&#4294967361;] / 100["youHello&#x;youyou]
+
+2 0 5 "Hello&quot;\r\n&#99999999;😀Hello日本{an8}😀you\fHello&#000000065;>you\r\n"
+0 5 / 000[Hello"] / 000[&#99999999;😀Hello日本{an8}😀youHelloA>you]
+
+0 "1\r00:00:01,000 -- > 00:60,1 align:start\r {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#x+41;\r&nbsp; Hello&#133;Hello \r you　 &&apos;\r\tyou42\r\r\r٣\r54:28 --> --> 00:00:09,878 X1:1\r&rlm;&nbsp;'youyou<v Bob>\r\r<\t\r\r٣\r00:00:03,391 --> 00:01.000　y\rNOTE&#-1;\r&#13;&#000000065;7 &Hello \rHelloyou \r&#99999999;\r<i.x>you{an8}\r\u0000\r4\r 58:19,73 -- > 0:48:24.393　y\r< i>&rlm;\r "
+0 cues
+
+2 0 9 "\r}7 \r Hell8}\\ Hello\\you you\r\r \f"
+0 9 / 000[}7] / 000[Hell8}\ Hello\you you]
+
+2 0 5 "youyou \r\nyou\r\n\r\n   &gt; <c.red>&AMP;HelloyouyouHello&#-1;{\\\r\n&#+65;  "
+0 5 / 000[youyou] / 000[you] / 000[> &AMP;HelloyouyouHello&#-1;{\] / 000[A]
+
+1 "WEBVTTX\r\n0:000:1 -- > 00:00:01,000\r\nHello \r\n&#;youyou&lrm;&#00000065;<><ib>youyou</c>HelloHello\r\nHello{an8}Hello{\\</> \r\n\r\n\r\n \r\nNOTE\r\n<c.red><font color=\"#fff\"> Hello&#xd800;&#x+41;\r\n\r\nname\r\n13:-33 --> 00:04.829\r\n&#x110000;</u>&#x;\r\n \r\n 7 \r\n00:06.595 --> 1:0:0:0\r\nHelloyou&#99999999;Hello<font color=\"#fff\">you&#x+41;Hello&#;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello \r\nyou& </> HelloHello Hello&#000000065;Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\n<font color=\"#fff\">&apos;\r\nHello{\\an8}\r\nyou\r\n\r\n00:00:05,689-->0\r\n';Hello"
+NotWebVtt
+
+2 0 9 "Hello&#133;<I>7    &bogus;<i.x>\t Hello\r&#xd800;&#x110000; \r</><b>"
+0 9 / 000[Hello] 100[7    &bogus;  Hello] / 100[&#xd800;&#x110000;] / 100[</>]
+
+2 0 9 "&#99999999;&#000000065;\r you\r </c>Hello NOTEyou</>-->&bogus;&Hello\u0000\r\r<c.red> you\rHello&amp;\u0000\u0000<v Bob>Hello\r <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\r<c.red>< i>&gt;<>\t\r&nbsp;&rlm;<font color=\"#fff\">you日本\u0000</><ib>{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#000000065;Hello\u001b\r\r\ryou\r\r&#65;<> 😀you \rHelloHello\r<c.red>&#-1;<>\rHello&#x110000;you\r&rlm;\u000b\r"
+0 9 / 000[&#99999999;A] / 000[you] / 000[Hello NOTEyou</>-->&bogus;&Hello] / 000[you] / 000[Hello&Hello] / 000[< i>><>] / 000[‏you日本</>AHello] / 000[you] / 000[A<> 😀you] / 000[HelloHello] / 000[&#-1;<>] / 000[Hello&#x110000;you] / 000[‏]
+
+1 "WEBVTT"
+0 cues
+
+2 0 5 "you<font color=\"#fff\">you <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello&AMP;Hello&#65;&#-1;Helloyou\nyouyou \nHello \n&#X1F600;😀&#0;\nHello&#x+41;\n\nHello&nbsp;\n\u001b< \n\n'</i x>\u000b Hello{an8}you&#X1F600;&#000000065;42Hello< i>\n &#65; </u></i>&\n\n 7 Hello you&#9;\nyou&#x110000;\nHello&nbsp;you\nyou \n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#X1F600;HelloHello &#x42;\n Hello\n &#133;Hello <b>you&#x; HelloHello&#13;<00:01.000>\n&lt;"
+0 5 / 000[youyou <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello&AMP;HelloA&#-1;Helloyou] / 000[youyou] / 000[Hello] / 000[😀😀] / 000[HelloA] / 000[Hello] / 000[<] / 000[' Hello{an8}you😀A42Hello< i>] / 000[A &] / 000[7 Hello you] / 000[you&#x110000;] / 000[Hello you] / 000[you] / 000[😀HelloHello B] / 000[Hello] / 000[Hello ] 010[you&#x; HelloHello]
+
+2 5 9 "</i>7   &#9;</u> &#x+41;Hello <v Bob>-->\r\nHello"
+5 9 / 000[7     AHello -->] / 000[Hello]
+
+2 0 0 "&amp;youHello\r\n'"
+none
+
+2 0 0 "&#-1;</></b>"
+none
+
+2 0 5 "&#00000065;<b>\rHello you<b>Hello \r{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#-1;Hello  \rHello\u001b\rHello\u000b&lrm;;'Hello{\\&nbsp;\\&#9;you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\r \r&gt;HelloHello\r&#-1;\rHello😀you&#;<&#;é&apos;&#99999999; ->&#;\r\r<00:01.000>you<i.x> </c>Hello\r\r日本\ryouyouyouyou<i.x><v Bob>&#0;you&bogus;</i x><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxzxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> \r&rlm;&#X1F600; }you<00:01.000>\r&gt;\t&apos;\r&#x+41;  </> &#99999999;\r{\\an8}42Hello\rHello"
+0 5 / 000[A] / 010[Hello youHello] / 010[&#-1;Hello] / 010[Hello] / 010[Hello‎;'Hello{\ \ you] / 010[>HelloHello] / 010[&#-1;] / 010[Hello😀you&#;<&#;é'&#99999999; ->&#;] / 010[you] 110[ Hello] / 110[日本] / 110[youyouyouyouyou&bogus;] / 110[‏😀 }you] / 110[> '] / 110[A  </> &#99999999;] / 110[42Hello] / 110[Hello]
+
+2 0 5 "&#xd800;Hello\f&apos;&#65; you&#99999999; youyou7 "
+0 5 / 000[&#xd800;Hello'A you&#99999999; youyou7]
+
+0 "1\n0 --> 02:07:27,334　y\nHello</b>you\nyouyou \\&bogus;&#xd800;&amp;    &apos;\n \n2\n00:00:00,000-->1:0:0:0 X1:1\n\n\nname\n20 -->  00:00:00, align:start\n ><b>&#x;you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n\n 7 \n02:14:33,506 --> --> 00:16:41,\n\n&\n&#000000065;\nyou&bogus;\n you \n "
+0 cues
+
+2 0 9 "NOTE42\u001b  &gt;\f<ib>;&rlm; "
+0 9 / 000[NOTE42  >;‏]
+
+2 0 9 "\n</>&quot;\n \n</i x> you&apos;&#x+41;\nyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>}"
+0 9 / 000[</>"] / 000[you'A] / 000[you}]
+
+1 "WEBVTTX\n\n1\n 60:28 --> 00:00:00,000\n{\\an8}{an8}you  you&#4294967361;\n\u000b٣\n00:00:01, -->  00:00:09,759 X1:1\n -->00:08:00,000　y\n\n&amp;}Hello\nHel;}Hello\nHel"
+NotWebVtt
+
+2 0 5 "&quot;<></i>\f Hello you you\\you\n<00:01.000>{\\an8}\n&#x42;&#-1;\nHello  >< i>Hello\n<b><ib><00:01.000>"
+0 5 / 000["<> Hello you you\you] / 000[B&#-1;] / 000[Hello  >< i>Hello]
+
+2 0 9 "<v Bob>&#10;\r&7 you\r&nbsp;<> 42Helloyou\r\r"
+0 9 / 000[&7 you] / 000[<> 42Helloyou]
+
+0 "1\n38:-51 -->  0:1,0x\n you42\nHello&#10;Hello{an8}Hello\n\n \n 7 \n1:0:0:8 --> 08:60,1\n\n&#x110000;<i></>\u000b<i.x><Hello Hello} &#x;\nNOTE<>Hello\n"
+0 cues
+
+2 0 9 "</>you\ryou"
+0 9 / 000[</>you] / 000[you]
+
+2 0 5 "😀 \r < i>youNOTE you\ryouyouyou\ryou\r<i.x> "
+0 5 / 000[😀] / 000[< i>youNOTE you] / 000[youyouyou] / 000[you]
+
+2 0 5 "xux5"
+0 5 / 000[xux5]
+
+2 0 9 "Hello"
+0 9 / 000[Hello]
+
+1 "_EB\u0016T\u0014\t \n\u0014\t \n\t \n\u0014\t \n"
+NotWebVtt
+
+2 0 9 "<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> \t\r\n&AMP;&#+65;<v Bob></c>&#+65;&nbsp;\r\n Helloyou\r\n\r\nHello\r\n\r\n &#00000065;\r\n&#13;\r\n</>you <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&lt;Hello\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloHello\r\n\r\nHello&#65;youHello{\\ \r\n \r\n😀\r\nHello <i.x>&#99999999;\\</>é->Hello<b>  \r\n\r\n</c> &#X1F600;&#x;\u0000<>&#99999999;&#-1;Hello}Hello \r\n</u>you\r\n\r\n&lrm;"
+0 9 / 000[&AMP;AA] / 000[Helloyou] / 000[Hello] / 000[A] / 000[</>you <Hello] / 000[HelloHello] / 000[HelloAyouHello{\] / 000[😀] / 000[Hello ] 100[&#99999999;\</>é->Hello] / 110[😀&#x;<>&#99999999;&#-1;Hello}Hello] / 110[you] / 110[‎]
+
+2 0 9 "you&bogus;<i>HelloHello    Hello&quot;you"
+0 9 / 000[you&bogus;] 100[HelloHello    Hello"you]
+
+1 "WEBVTT\n1\n0:0 --> 00:00:06,724 align:start\n   you&rlm; \nyou<font color=\"#fff\">\n<b>}\n &rlm;>< i>Hello</u> Hello <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you&#x+41;\n&#+65;&#X1F600;\n\nNOTES\n\n\n٣\n000000:00:00,0009 -->  37:1,132xx\n<u>< i>Hello\n 日本\nyou</i x> <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> Hello"
+1 cues
+0 6724 / 000[you‏] / 000[you] / 010[}] / 010[‏>< i>Hello Hello youA] / 010[A😀]
+0: 0
+6723: 0
+6724: 
+
+2 0 9 "you\u001b youyou&#x+41;you&#+65;}{\\pppppppppppppp+65;{\\ppppppppppppppppppppppppppppppppppPppppppppppppppppp}</i><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+0 9 / 000[you youyouAyouA}{\pppppppppppppp+65;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+
+2 0 9 "\r\n  \r\n&#65;"
+0 9 / 000[A]
+
+2 5 5 "you"
+none
+
+2 5 0 "7 {\\\n&#x42; &#x42; Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>'&#99999999;you　Hello\\\nyou &#x42; you&#X1F600;\n\n Hello&nbsp;{\\an8}Hello<I>&#9;42you <>"
+none
+
+2 0 9 "&\"0;\r\n&"
+0 9 / 000[&"0;] / 000[&]
+
+0 "name\n00:00:01,000\t--> 0\n\n&#x42; \n&apos;7 <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<I>\nyou\nyou&Hello&#-1;\\you\n \n00:00:00,000 --> 02:43:31,468 align:start\n\u001bHello&#x+41;\nHello\n</u>"
+1 cues
+0 9811468 / 000[HelloA] / 000[Hello]
+0: 0
+9811467: 0
+9811468: 
+
+0 "name\n00:00:01,000\t--> 0\n\n&#x42; \n&apos;7 <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<I>\nyou\nyou&Hello&#-1;\\you\n \n00:00:00,000 --> 02:43:31,468 align:start\n\u001bHello&#x+41;\nHello\n</u>"
+1 cues
+0 9811468 / 000[HelloA] / 000[Hello]
+0: 0
+9811467: 0
+9811468: 
+
+2 0 9 "   \n</c> &#x42;Hello}"
+0 9 / 000[BHello}]
+
+2 0 9 "\r &#99999999;you Hello \u000b7 ';< i>Hello\ryou   \r&#x+41;\r\r<font color=\"#fff\">&lrm;Helloyou\tNOTE' éNOTE}you\r<v Bob>Hello\r\r&#10;Helloyou\ryou&#0;\r&apos;&amp;&gt;; you  you &#x42;you\r &#-1;'\r<ib>you \r&#9;{\\<ib>\r&#x+41;\u001b \r&lrm;</i x>youyou  \r7 {\f&#x42;&#;Hello 'Hello&apos; you\r<I> Hello{an8}&#000000065;you\r\ryou Hello&#x;you&#10;{an8}Hello&#xd800;youHello "
+0 9 / 000[&#99999999;you Hello 7 ';< i>Hello] / 000[you] / 000[A] / 000[‎Helloyou NOTE' éNOTE}you] / 000[Hello] / 000[Helloyou] / 000[you] / 000['&>; you  you Byou] / 000[&#-1;'] / 000[you] / 000[{\] / 000[A] / 000[‎youyou] / 000[7 {B&#;Hello 'Hello' you] / 100[Hello{an8}Ayou] / 100[you Hello&#x;you{an8}Hello&#xd800;youHello]
+
+2 0 9 "NOTE<00:01.000><font color=\"#fff\">&quot; {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}  &#+65; &#x;you"
+0 9 / 000[NOTE"   A &#x;you]
+
+2 0 9 "   <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Helloé{an8}\u001b  "
+0 9 / 000[HelloHelloé{an8}]
+
+2 0 9 "Hello"
+0 9 / 000[Hello]
+
+2 0 5 "\r&rlm; {\\an8}Hello</b>}"
+0 5 / 000[‏ Hello}]
+
+2 5 9 ";42"
+5 9 / 000[;42]
+
+2 0 9 "\n\u0000&"
+0 9 / 000[&]
+
+2 0 9 "\n&#133;you"
+0 9 / 000[you]
+
+0 "00:00:05,862 --> 23:60,1 X1:1\n\n \n٣\n00:00:01,000 --> --> 00:00:07,867 align:start\n &#0; \u000b&#13;<ib>Hello&#13;HelloHello-->you\nHello\\&lrm;you you\nHello\n Hello&bogus;\n&#99999999;\n\n \n<>\n\u001b&lrm;\n42&bogus;you\n >&#xd800;\n &#65;\n<->\u0000\nyou&#0;\n&#65;you \n &#x+41;Hello&rlm;&quot;&lt;\n\n</i>Hello\n you<v Bob>\n&#0;you&#4294967361;you&AMP;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n"
+0 cues
+
+2 0 5 "Hello&#13;<i.x>\r\nHello}\r\nyou\r\nyou<u>Hello\r\nHelloyou"
+0 5 / 000[Hello] / 100[Hello}] / 100[you] / 100[you] 101[Hello] / 101[Helloyou]
+
+2 0 9 "\tyou\r\nyou"
+0 9 / 000[you] / 000[you]
+
+2 0 9 "\r 42\ryou Hello<i.x> &#+65; <ib></u> <v Bob>&apos;\r&#x42;\r&nbsp;Hello"
+0 9 / 000[42] / 000[you Hello] 100[ A  '] / 100[B] / 100[Hello]
+
+2 0 9 "{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}'&#X1F600;-->you  --> &#x+41;you "
+0 9 / 000[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}'😀-->you  --> Ayou]
+
+2 0 9 "\n<c.red>Hello<> HelloyouHelloyou&#x110000;youHello<c.red>\nyou"
+0 9 / 000[Hello<> HelloyouHelloyou&#x110000;youHello] / 000[you]
+
+2 0 5 "Hello&lt;Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&nbsp;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>  {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#;&#x42; &rlm;"
+0 5 / 000[Hello<Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>  &#;B ‏]
+
+2 0 0 "</b>you"
+none
+
+2 0 5 "  <ib>\nyou　"
+0 5 / 000[you]
+
+0 "٣\n0:-1 --> 00:00:00,\nHello\f😀HelloHello<i.x>&#133; Hello\\&&amp;\nyou&#-1;\n\t\nname\n0:000:0 --> :0:0x\n\n\n\u0000 \n\n</i x>you\n\n3\n00:05.766 --> 1:0:0:3 X1:1\n-->Hello</i> {\\\nHello&rlm;Hello&#9;&#+65;&bogus;you</i x> &#+65;é&#133;\n4\n 0:1,0 --> 0:-2\n\nHello you&#x110000;&nbsp;< i>&#4294967361;&#000000065;Helloyou&#9;you\n\n'&#xd800; &#000000065;7 \u0000 &AMP;&#;\u0000<u>&#x42;\n&#65;<b>\n"
+0 cues
+
+2 0 5 "Hello "
+0 5 / 000[Hello]
+
+2 0 5 "you\r\\</i x>\f youHelloyou<i>&#x42; you<>\ryouyou　you&#000000065;&#4294967361;\rHelloyou\r<i>&#133;<u><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloHello\r&#x110000;\r&AMP;Hello<v Bob>\r😀&lt;you\r\r&nbsp; \r&lt;\r&#99999999;&#0;&#9;\r{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp} 😀\r\r\r<font color=\"#fff\">&#9; \r{\\\\&#10; <c.red>Hello\r\r\r></c> <><>&#99999999;&lrm;&gt;;&AMP; you"
+0 5 / 000[you] / 000[\ youHelloyou] 100[B you<>] / 100[youyou　youA&#4294967361;] / 100[Helloyou] / 101[HelloHello] / 101[&#x110000;] / 101[&AMP;Hello] / 101[😀<you] / 101[<] / 101[&#99999999;] / 101[😀] / 101[{\\ Hello] / 101[> <><>&#99999999;‎>;&AMP; you]
+
+2 0 9 "Hello\n</i x> \n&#00000065;</i>&nbsp;--></b> &#-1;Hello{\\&#x;{\\an8}&#xd800;\n&amp;youyou\n< i>&#65;"
+0 9 / 000[Hello] / 000[A --> &#-1;Hello&#xd800;] / 000[&youyou] / 000[< i>A]
+
+2 0 9 " &#;"
+0 9 / 000[&#;]
+
+2 5 9 "\nyou }😀　&amp;"
+5 9 / 000[you }😀　&]
+
+2 0 9 "\f  \r\n{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}you\r\n\r\nHello <</u></c> Hello{\\ youyou\r\n"
+0 9 / 000[you] / 000[Hello < Hello{\ youyou]
+
+2 0 9 "&nbsp;</i x>you&#+65; \tHello;<xxxxxxxxxxxxxxxxxpxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> &#000000065;you\r\n\r\nyou&apos;you"
+0 9 / 000[youA  Hello; Ayou] / 000[you'you]
+
+2 0 9 "&rlm;you"
+0 9 / 000[‏you]
+
+2 0 9 "youNOTEHello\r\nyou you\r\nHello  you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#13;<i>Hello  you Hello\r\n\r\n&#x+41;&#;"
+0 9 / 000[youNOTEHello] / 000[you you] / 000[Hello  you{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] 100[Hello  you Hello] / 100[A&#;]
+
+2 0 5 "{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}you  &quot;é\n{\\&#4294967361;\n&bogus;\u000b<b><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><u>Hello  &#x+41;<v Bob>Hello　\n　Hello\nHello&#-1;}&amp;you&#9;\t &#+65;{\\you}"
+0 5 / 000[you  "é] / 000[{\&#4294967361;] / 000[&bogus;] 010[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] 011[Hello  AHello] / 011[Hello] / 011[Hello&#-1;}&you   A]
+
+2 5 9 "&bogus;<i.x>you{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}youHello\r Helloyou\r　&amp;<-->&#X1F600;&#x42;\rHello{an8}\r \r&#00000065;\ryouHello &#0;&quot; \r<ib>\rHello \r</>&#000000065;you\u0000Hello \r\u001b{an8}\r\r　->\u001b\r<font color=\"#fff\">Helloyouyou42\r<ib>&apos; <i.x>&#0;   &amp;</u>&lt;Hello\ryou\r &#+65;\u000byouHelloé&#;Hello\u001b \u000b{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r&lt;&bogus;&amp; &#X1F600;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>-->;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#99999999;</i>\r&nbsp;\r &#x110000;HelloHello Hello"
+5 9 / 000[&bogus;] 100[youyouHello] / 100[Helloyou] / 100[&<-->😀B] / 100[Hello{an8}] / 100[A] / 100[youHello "] / 100[Hello] / 100[</>AyouHello] / 100[{an8}] / 100[->] / 100[Helloyouyou42] / 100['    &<Hello] / 100[you] / 100[AyouHelloé&#;Hello] / 100[<&bogus;& 😀<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>-->;&#99999999;] / 100[&#x110000;HelloHello Hello]
+
+2 0 9 "&#x+41;\r\n<>&#xd800; &#133;&quot;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you&#000000065;7 &#;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx></u>\r\n</i>{\\an8}<I> {\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#133;\r\n&amp;>\r\n<ib> \r\n<font color=\"#fff\"></i>Hello\r\n'&amp;\\\r\n&gt; </b>\r\n you&#;\r\n&quot; 　Hello&#4294967361;&#00000065;\r\nHello\r\n\r\n&#9;Hello</i x>\r\nyouyou\r\nyou\r\nHello\r\nyou</i> &#x;Hello</u>&#+65;Hello}you&#4294967361;&amp;\r\n\t\r\n>\r\n-->youHello"
+0 9 / 000[A] / 000[<>&#xd800; "youA7 &#;] / 100[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 100[&>] / 000[Hello] / 000['&\] / 000[>] / 000[you&#;] / 000[" 　Hello&#4294967361;A] / 000[Hello] / 000[Hello] / 000[youyou] / 000[you] / 000[Hello] / 000[you &#x;HelloAHello}you&#4294967361;&] / 000[>]
+
+2 0 9 "&lt;&bogus;</c>\r\nHello &#00000065;&gt;&#x;you\r\n&quot;\r\n>you</i>you7 you\r\n"
+0 9 / 000[<&bogus;] / 000[Hello A>&#x;you] / 000["] / 000[>youyou7 you]
+
+2 0 9 "{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<xxxxxxxxxxxxxp}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxm;<b>you{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}you you   \r\nHelloHelloHelloHelloHello</><b> you  Hello\r\n "
+0 9 / 000[<xxxxxxxxxxxxxp}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxm;] 010[youyou you] / 010[HelloHelloHelloHelloHello</> you  Hello]
+
+2 0 9 "youyou<ib></u>youHello"
+0 9 / 000[youyouyouHello]
+
+1 "WEBVTT\r\n\r\n"
+0 cues
+
+2 0 9 "&>you\n&#x;you;</c>{\\ppppp pppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\n😀you\t Hello\u0000;&AMP;Hello&#00000065;&#0;Hello\nyouHello<font color=\"#fff\">Hello&#133;  　<I>&#;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&AMP;\n<c.red> &rlm;</i x>😀 "
+0 9 / 000[&>you] / 000[&#x;you;{\ppppp pppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 000[😀you  Hello;&AMP;HelloAHello] / 000[youHelloHello  　] 100[&#;&AMP;] / 100[‏] 000[😀]
+
+2 0 9 "</i x>&#000000065;&#xd800;\r\r Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<HelloHello\u001b&#99999999;\\{\r</u>\r &#10;"
+0 9 / 000[A&#xd800;] / 000[Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> <HelloHello&#99999999;\{]
+
+2 0 9 "42you\r&#133;<00:01.000>{\\an8}  \u0000&#133;you &AMP;</b>&#x;😀"
+0 9 / 000[42you] / 000[you &AMP;&#x;😀]
+
+2 0 0 "Hello<b>&#00000065;&#xd800;you \t &#00000065;Hello\u001b&#00000065;\n}{\\an8}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>youHelloHello\n; Hello"
+none
+
+0 "1\r1:0:0:2\t--> 1:0:0:1\r &bogus;you\r{\\an8}<I>&lt;Hello<> \r&lrm;you<i.x>&#+65;< \ryou {\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r>&#x42;Hello&#X1F600;&#xd800;<c.red>\r "
+0 cues
+
+2 0 9 "Hello-><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\ryou \u001b  Helloyouyou&rlm;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#65;you\ryouyou{\\\rHello&apos;you42</i>　you </>&lrm;}Hello\r&lt;\u0000"
+0 9 / 000[Hello-><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000[you   Helloyouyou‏Ayou] / 000[youyouHello] / 000[<]
+
+1 "WEBVTTX\r\r٣\r27:22,660x --> 43:58.404\r<i.x>Hello</u>&#00000065;Hello{an8}\\ you&#000000065;é \r {&#X1F600;you</>\\\r\r2\r1:0:0:1 --> 0000000:00:00\rNOTE\u000b&gt;&#4294967361;<00:01.000> \rHelloyouyou&#x42;{\\an8}&gt;\r&#00000065;&#+65;&amp;{&gt;Hello\r"
+NotWebVtt
+
+2 5 9 "HelloHello&#xd800;&#4294967361;&#x110000; \nHelloé&#x42; '\n&#9;&lt;\n \n you"
+5 9 / 000[HelloHello&#xd800;&#4294967361;&#x110000;] / 000[HelloéB '] / 000[<] / 000[you]
+
+2 0 5 "\u0000!"
+0 5 / 000[!]
+
+0 "0:0:0.0 --> 00:00:01,000 align:start\n\n\n <v Bob>you\n}&#0;youHello&&quot;\n\n\nname\n00:00:01,000 -- > 00:00:01,\nHelloHelloHello </u> \n42\n\nyou&lt;\n&#133;youHello\n\nNOTE x\n{\n&#;&quot;<I>Hello😀&apos;'youHello&#+65;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello\n&#13;</i x>\n\n\nname\n000000:00:01,0009 --> 00:60,1 X1:1\nHelloHello\u0000\n<i></u>;\nyou<00:01.000>Hello&gt;\u001b&#x+41;\nyou&nbsp;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Helloyou&a}p;\nHello '\n\t\n4\n00:00:04,064 -- > 0:8　y\nHello\n\t"
+0 cues
+
+2 0 5 "é&apos;\r< i><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#+65; >Hello'Helloyou;😀&lt;\r"
+0 5 / 000[é'] / 000[< i>A >Hello'Helloyou;😀<]
+
+2 0 9 "you&#;"
+0 9 / 000[you&#;]
+
+1 "WEBVTT\tx\r\n"
+0 cues
+
+1 "WEBVTT\rx\r\n"
+0 cues
+
+2 0 9 "you \r\n\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello\r\n\r\n <c.red>"
+0 9 / 000[you] / 000[Hello]
+
+2 0 5 "<I> \f\r\nyou\r\n<u>\\you"
+0 5 / 100[you] / 101[\you]
+
+0 " 7 \n00:60,1 --> :52:31 align:start\n<you}"
+0 cues
+
+2 5 9 "("
+5 9 / 000[(]
+
+2 5 9 " &#133;&bogus; &rlm;Hello&#x; you<i>;&#65;\n{\\pppppppppppppppppppppppppppppppppppppppppppppppppppp}</><>\nHello<Hello &lt;&#133;</>\n\n{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&quot;&#;&lrm;you&lt;you<u>&#X1F600;you</b>Hello\n\n\n&#0;</i>\n \u0000\n 😀you&#X1F600;Hello \nyou  \nHello&#x110000;\n&#xd800;Hello\n<00:01.000></u>\n\n&#99999999;Hello   <i.x>　<u>&#+65;{&#;;\n42</i x></>\n\nyou\n</b>you"
+5 9 / 000[&bogus; ‏Hello&#x; you] 100[;A] / 100[</><>] / 100[Hello<Hello <</>] / 100[{\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}"&#;‎you<you] 101[😀youHello] / 001[😀you😀Hello] / 001[you] / 001[Hello&#x110000;] / 001[&#xd800;Hello] / 000[&#99999999;Hello   ] 100[　] 101[A{&#;;] / 101[42] 001[</>] / 001[you] / 001[you]
+
+2 5 9 "&#99999999;Hello"
+5 9 / 000[&#99999999;Hello]
+
+1 "WEBVTT\rX: y\r"
+0 cues
+
+2 5 5 "  <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>"
+none
+
+2 0 9 "  \rHello<xxxxxxxxxxxxxxxxxxxxxxxxxxo<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\ryou&#9;Hello\r<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you \r&#-1; <c.red>\r\r&#00000065; \r<ib>youyou&#;<  \u0000</c>Hello&#x110000; \ryou\r</b>-->\r <font color=\"#fff\">Hello\rHello　you\r&#133;Helloyou\r\r \r {\\an8}Hello\ryouyouHello&#4294967361;youyouyouHello&quot;<font color=\"#fff\">&#X1F600;</b>\r&you\r\r; you'</b> <00:01.000><00:01.000>&#133;}Hello<i.x>"
+0 9 / 000[Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxo<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000[you Hello] / 000[you] / 000[&#-1;] / 000[A] / 000[youyou&#;<  Hello&#x110000;] / 000[you] / 000[-->] / 000[Hello] / 000[Hello　you] / 000[Helloyou] / 000[Hello] / 000[youyouHello&#4294967361;youyouyouHello"😀] / 000[&you] / 000[; you' }Hello]
+
+2 5 9 "&#x110000;#65; </b>yué"
+5 9 / 000[&#x110000;#65; yué]
+
+2 0 0 "Hello you }Hello\f&#0;HelloNOTE-></i x>"
+none
+
+2 0 9 "you\n&nbsp;Hello&#13;Hello\f "
+0 9 / 000[you] / 000[HelloHello]
+
+2 5 9 "\r\n&#65;Hello&#+65;&#x110000;Hello--></i>&#65;&#X1F600;Hello Hello\r\nHello'\r\n😀; \r\n{\\an8}</u>  you&#x; <c.red>you&#x42;< i><font color=\"#fff\">\r\n&#-1;youHelloHello&#9;Hello\r\nHello<b>Hello　<u>  HelloHello< i>Hello{\\an8}\r\nyou&amp;\r\n\\\r\n&lrm; < i>\r\n\\\r\n\u001b Hello<}é<00:01.000>&#;<ib>you42;\r\n&amp;😀&#+65;\r\n&#;HelloyouHello&#000000065;Hello\r\nHello&#x110000;\r\nHello\r\n&#0;\r\nyou\r\n<</i x>\r\nyou}&#000000065;youyouyou Hello HelloyouHello"
+5 9 / 000[AHelloA&#x110000;Hello-->A😀Hello Hello] / 000[Hello'] / 000[😀;] / 000[you&#x; youB< i>] / 000[&#-1;youHelloHello Hello] / 000[Hello] 010[Hello　] 011[  HelloHello< i>Hello] / 011[you&] / 011[\] / 011[‎ < i>] / 011[\] / 011[Hello<}é&#;you42;] / 011[&😀A] / 011[&#;HelloyouHelloAHello] / 011[Hello&#x110000;] / 011[Hello] / 011[you]
+
+2 0 9 " &#x+41;{an8}&#x110000;{an8}&youHello日本&AMP;42  "
+0 9 / 000[A{an8}&#x110000;{an8}&youHello日本&AMP;42]
+
+2 0 5 "&AMP;you&#+65;< i> "
+0 5 / 000[&AMP;youA< i>]
+
+0 "name\n00:00:01,000-->00:36:44,615　y\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> &#133;<i>&#;<v Bob>\n "
+1 cues
+1000 2204615 / 100[&#;]
+1000: 1000
+2204614: 1000
+2204615: 
+
+0 "name\n00:00:01,000-->00:36:45,615　y\n<xxxxxpxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx}xxxxxxxxx> &#133;<i>&#;<v Bob>\n "
+1 cues
+1000 2205615 / 000[<xxxxxpxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx}xxxxxxxxx> ] 100[&#;]
+1000: 1000
+2205614: 1000
+2205615: 
+
+2 0 9 "\n\nHel lo-->"
+0 9 / 000[Hel lo-->]
+
+0 "name\r --> 0:0,0x X1:1\r< i>you&#0;\r　\r \rnote\r\r\r&#4294967361;\r\r0 --> 01:53:02,016 align:start\r&apos;<c.red>><font color=\"#fff\"> }\r \r &#x;é you--> &#4294967361;&#4294967361;you\u001byou\r\r \r\t"
+0 cues
+
+2 0 9 "\n\n{&#x+41;Helloyouéyouyouyou& &#;"
+0 9 / 000[{AHelloyouéyouyouyou& &#;]
+
+2 0 9 "youHello\rHelloyouHello <v Bob>you\ryou'youHello{you\rHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r&rlm;\r&#X1F600;{\\{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\rHello{\\an8}&apos;\r<u>\r {HelloHello you\r  \u000b&#x110000;{you&gt; you \t\r7 \r-->\r&gt;you&#+65;\r\r\\Hello\r\rHello<v Bob><i.x>\r😀you{an8}\r< {\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}7 {\\</>\r "
+0 9 / 000[youHello] / 000[HelloyouHello you] / 000[you'youHello{you] / 000[Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000[‏] / 000[😀{\{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 000[Hello'] / 001[{HelloHello you] / 001[&#x110000;{you> you] / 001[7] / 001[-->] / 001[>youA] / 001[\Hello] / 001[Hello] / 101[😀you{an8}] / 101[< {\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}7 {\</>]
+
+2 0 9 "< Hello\n &apos;é youHelloHello <b>-->HelloHello\n&#X1F600;"
+0 9 / 000[< Hello] / 000['é youHelloHello ] 010[-->HelloHello] / 010[😀]
+
+2 5 9 "'#X1F600"
+5 9 / 000['#X1F600]
+
+1 "webvtt\rX: y\r\rREGION\tx\r&lt; Helloyou Hello\r\r \r&#10;\rHello you&#000000065;&#00000065; Hello<b>   ->\r\r1\r00:04.429 --> 0:-1\r&#99999999;  \r \r01:31:18,379 --> 0000000:00:00　y\r{&rlm;Hello\r"
+NotWebVtt
+
+2 0 9 "Hello<<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#0;&#9;&#0;"
+0 9 / 000[Hello<]
+
+2 0 9 "HelloHello42\nyouHello 日本éHello&#10; <c.red>youyou \nHello&#;\n <ib>\n{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}->\f'you 😀you  you&#9;"
+0 9 / 000[HelloHello42] / 000[youHello 日本éHello youyou] / 000[Hello&#;] / 000[->'you 😀you  you]
+
+2 0 5 "<ib>{\\an8}   &bogus;youyou<00:01.000>{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&quot;&nbsp;\r\nHello &#-1;\r\n&#-1;you"
+0 5 / 000[&bogus;youyou{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}"] / 000[Hello &#-1;] / 000[&#-1;you]
+
+2 0 5 "Hello Hello{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#x110000;Hello&gt;42<c.red>&#133;&#99999999;</>"
+0 5 / 000[Hello Hello{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#x110000;Hello>42&#99999999;</>]
+
+2 5 9 "you&0#x+41;"
+5 9 / 000[you&0#x+41;]
+
+1 "WEBVTT\tx\r\nX: y\r\n\r\n1\r\n:0:0 -->  +20:37 align:start\r\n😀\\&#99999999;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}</i>&#+65;&#9;日本&#x11000x110000; &#x42;&\r\n&#+65;\r\n \r\nSTYLES\r\n&#x;HelloHello\r\nyouyou\r\nHello\r\n\r\n٣\r\n000000:00:00,4879 --> +15:53\r\n Helloyou\r\n "
+0 cues
+
+2 0 5 " }\r\n7  Hello\r\n  {an8}</i>\t&apos;Hello&#13; Hello<I> \r\n <>  &gt;{\\\r\n😀&#99999999; Hello-->Hello{you>Hello&lrm;"
+0 5 / 000[}] / 000[7  Hello] / 000[{an8} 'Hello Hello] / 100[<>  >{\] / 100[😀&#99999999; Hello-->Hello{you>Hello‎]
+
+2 0 9 "<I>\n>&nbsp;&#65;\n"
+0 9 / 100[> A]
+
+2 0 9 "you &rlm;\r\n \r\n Hello42  &apos;< i>"
+0 9 / 000[you ‏] / 000[Hello42  '< i>]
+
+2 0 9 "\tyou&#9;"
+0 9 / 000[you]
+
+2 0 5 "Helloyouyou&quot;\\Hello7 <v Bob><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>日本\n& <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>"
+0 5 / 000[Helloyouyou"\Hello7 日本] / 000[&]
+
+2 0 9 " \r\n\r\nHelloyou-->youyou &#x42;{youyou&quot;</>"
+0 9 / 000[Helloyou-->youyou B{youyou"</>]
+
+2 0 9 "you&#0;Hello\r \ryouHelloHello"
+0 9 / 000[youHello] / 000[youHelloHello]
+
+2 0 5 "{\\ppppptppppppppppppppp{ppppppppppppppppppppppppppppprppppppppppppppprpppppppppp}0<I>you"
+0 5 / 000[{\ppppptppppppppppppppp{ppppppppppppppppppppppppppppprppppppppppppppprpppppppppp}0] 100[you]
+
+2 0 5 "<v Bob"
+0 5 / 000[<v Bob]
+
+2 0 5 "Hello&#x42;<I>\nHello"
+0 5 / 000[HelloB] / 100[Hello]
+
+2 0 5 " <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&quot;  </i x>\t&#9;&lt;　<}\n\n<i.x>you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you&#133;&#00000065;"
+0 5 / 000["    <　<}] / 100[youyouA]
+
+2 0 9 "{{an8}you"
+0 9 / 000[{{an8}you]
+
+2 5 0 " &bogus;&#99999999;<c"
+none
+
+2 0 9 "Hel\r\n&amp;\u001b&#xlo  &#0;\u001byou\r\nyou {an8}&nbSp; HllonbSp; Hllo"
+0 9 / 000[Hel] / 000[&&#xlo  you] / 000[you {an8}&nbSp; HllonbSp; Hllo]
+
+1 "WEBVTTX\r\r 7 \r 16:57,630 -- > 0:-1 align:start\ryou\r\r&bogus;</u><i> Helloyou<I>youyou<i.x>&#-1;</>"
+NotWebVtt
+
+2 0 9 "  &#00000065;-->Hello&#99999999;&#x110000;&#10;-->you<b>{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}"
+0 9 / 000[A-->Hello&#99999999;&#x110000;-->you]
+
+1 "WEBVTTX\rX: y\r\r00:00:01,000-->:0:0　y\rHello\r  {\\an8}</>-->\u0000\r<b>\r\t\r&#000000065;HelloHelloyouHello;\r\t"
+NotWebVtt
+
+2 0 9 "Hello</b> \r</u>"
+0 9 / 000[Hello]
+
+2 0 9 "{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r\n\f->\r\n&lrm;"
+0 9 / 000[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 000[->] / 000[‎]
+
+2 0 9 "&#65;youyou\r\r {you\r {\\\ryouyouyou <i.x>you&quot; &#-1;&apos;<>Hello"
+0 9 / 000[Ayouyou] / 000[{you] / 000[{\] / 000[youyouyou ] 100[you" &#-1;'<>Hello]
+
+2 0 9 "\\<>you&amp;&#+65;&#x110000;</b>youHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#4294967361;"
+0 9 / 000[\<>you&A&#x110000;youHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#4294967361;]
+
+2 5 9 "&#9;&#4294967361;{ <c.red>&apos;&#9; \\  "
+5 9 / 000[&#4294967361;{ '  \]
+
+2 0 5 "you <font color=\"#fff\">"
+0 5 / 000[you]
+
+2 5 9 "&#10; \r</>日本you"
+5 9 / 000[</>日本you]
+
+2 0 5 "\n<v Bob>  &#xd800; you\n  7 \n\n "
+0 5 / 000[&#xd800; you] / 000[7]
+
+2 0 9 "&#13;\u001byou\r\n\u001bHello\r\n "
+0 9 / 000[you] / 000[Hello]
+
+2 5 9 "&nbsp;\u001b&lt;< i>Hello&quot;\n  &lrm;&#00000065;\n<00:01.000>&apos;"
+5 9 / 000[<< i>Hello"] / 000[‎A] / 000[']
+
+2 5 9 "\n&#00000065;</i x>\n</b>\n-->&rlm; \u0000</>é\n</c> \fyouyouyou\n 　\n&rlm;&#xd800;\n\nyou&#;\n &rlm;&#9;　 Hello　you&#4294967361;&#xd800;Hello\n  youHello-->Hello\n\n->you youHello&#10;\nyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><font color=\"#fff\">youHello&rlm;&#9;>&#00000065;you日本you\n<u>\n<c.red><font color=\"#fff\">you &#+65;\nHello\n\n &lt;😀<><i.x>&amp;you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}youyou &nbsp;\n&#00000065;youyou"
+5 9 / 000[A] / 000[-->‏ </>é] / 000[youyouyou] / 000[‏&#xd800;] / 000[you&#;] / 000[‏ 　 Hello　you&#4294967361;&#xd800;Hello] / 000[youHello-->Hello] / 000[->you youHello] / 000[you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>youHello‏ >Ayou日本you] / 001[you A] / 001[Hello] / 001[<😀<>] 101[&you{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}youyou] / 101[Ayouyou]
+
+1 "﻿WVTTVTT"
+NotWebVtt
+
+2 0 9 "&#x+41;\n&#v5;éHelloHello&rlm;Hello&apos;u\tyouyou "
+0 9 / 000[A] / 000[&#v5;éHelloHello‏Hello'u youyou]
+
+2 0 9 "<I><u>&lrm;&#0;{\r\nyou{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\nHelloyouHello &<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\nHello&#-1;&#000000065;\r\n &#-1;you Hello&amp;"
+0 9 / 101[‎{] / 101[you] / 101[HelloyouHello &] / 101[Hello&#-1;A] / 101[&#-1;you Hello&]
+
+1 "﻿WEBVTTX\n\n1\n:8:42--> X1:1\n&#65EBVTTX\n\n1\n:8:42--> X1:1\n&#65;&lrm; \n"
+NotWebVtt
+
+2 0 9 "HelloHello&amp;\r\nyou\r\n\u001byou\r\n&apos;<>\r\nHello \r\n&éyou\r\n&AMP;>you\f&quot;<b>\r\nyou&#x110000;\r\n \r\nyou\\&#133;\r\n\r\n \r\nyouHelloyouyouHelloyou　{\\an8}&lt;Hello日本 \r\n&#x110000;\r\n{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}42</i> </b><  &gt;\u001b;{\\an8}\r\n\r\n\r\n&#x110000;</i x> &#x;{</>\r\n<00:01.000>&#x42;Hello\r\n&quot;<c.red>"
+0 9 / 000[HelloHello&] / 000[you] / 000[you] / 000['<>] / 000[Hello] / 000[&éyou] / 000[&AMP;>you"] / 010[you&#x110000;] / 010[you\] / 010[youHelloyouyouHelloyou　<Hello日本] / 010[&#x110000;] / 010[{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}42 ] 000[<  >;] / 000[&#x110000; &#x;{</>] / 000[BHello] / 000["]
+
+2 0 9 "\\Hello"
+0 9 / 000[\Hello]
+
+1 "WEBVTT\nX: y\n\n1\n --> -->  50:30,55 align:start\n <font color=\"#fff\">&#xd800;\n&AMP;you\\\n{\\an8}\nyou\nyou&apos;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n\u0000"
+0 cues
+
+2 0 9 "\u001a<I>{"
+0 9 / 100[{]
+
+2 0 9 "&AMP;Hello\rHelloHelloyou\r&#4294967361;HelloHelloHello you->&#-1;</b>you </i>\r\r &#;Hello"
+0 9 / 000[&AMP;Hello] / 000[HelloHelloyou] / 000[&#4294967361;HelloHelloHello you->&#-1;you] / 000[&#;Hello]
+
+0 "STYLE\r>youHello\rHello&#x+41;</i x>\ryouyou<font color=\"#fff\">{\\&#x42;Hello\r</i x>\u001b\r&#-1;Hello&#+65;&#10;<u> HelloHello{\\an8}youyou\r\r٣\r00:00:01,000\t--> 6:38　y\r\r2\r60:03 --> --> 00:01.766x\r<u>{an8}&lt;Helloyou>\r\t\r\r 7 \r0:000:1 --> +0:0\ryou&bogus;Hello\r<i.x>\r&#X1F600;\r\r٣\r00:00:02,931 --> 01:51:24,995 X1:1\r {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}  \r< i>{\\ \r&#x;\r\u0000"
+1 cues
+2931 6684995 / 000[< i>{\] / 000[&#x;]
+2931: 2931
+6684994: 2931
+6684995: 
+
+0 "STYLE\r>youHello\rHello&#x+41;</i x>\ryouyou<font color=\"#fff\">{\\&#x42;Hello\r</i x>\u001b\r&#-1;Hello&#+65;&#10;<u> HelloHello{\\an8}youyou\r\r٣\r00:00:01,000\t--> 6:38　y\r\r2\r60:03 --> --> 00:01.766x\r<u>{an8}&lt;Helloyou>\r\t\r\r 7 \r0:000:1 --> +0:0\ryou&bogus;Hello\r<i.x>\r&#X1F600;\r\r٣\r00:00:02,931 --> 01:51:24,995 X1:1\r {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}  \r< i>{L \r&#x;\r\u0000"
+1 cues
+2931 6684995 / 000[< i>{L] / 000[&#x;]
+2931: 2931
+6684994: 2931
+6684995: 
+
+2 5 9 "&bos;"
+5 9 / 000[&bos;]
+
+1 "WEBVTT\rX: y\r"
+0 cues
+
+1 "WEBVTT\rX: y\r"
+0 cues
+
+2 0 9 "< i>\r\n</i>{\\an8}"
+0 9 / 000[< i>]
+
+0 "﻿"
+0 cues
+
+2 0 9 "<00:01.000>you"
+0 9 / 000[you]
+
+2 0 5 " 42\r42\r &#9; < <i.x>&&#x110000;\u0000<u>&bogus;"
+0 5 / 000[42] / 000[42] / 000[< ] 100[&&#x110000;] 101[&bogus;]
+
+2 5 9 "< i>"
+5 9 / 000[< i>]
+
+2 0 9 "\nyouyou\\HelloyuHello"
+0 9 / 000[youyou\HelloyuHello]
+
+0 "1\r\n 0:0,0 -->  0:1,0 align:start\r\nHello<b>\t</b>&amp;日本\r\n{an8} &gt;\r\nHelloHello\r\nyou\r\n< i><<><you\t<00:01.000></u> &#133;<c.red>\\\r\n"
+1 cues
+0 1000 / 000[Hello] 010[ ] 000[&日本] / 000[{an8} >] / 000[HelloHello] / 000[you] / 000[< i><<><you  \]
+0: 0
+999: 0
+1000: 
+
+0 "1\r\n 0:0,0 -->  0:1,0 align:start\r\nHello<b>\t</b>&amp;日本\r\n{an8} &gt;\r\nHelloHello\r\u0000\nyou\r\n< i><<><you\t<00:01.000></u> &#133;<c.red>\\\r\n"
+1 cues
+0 1000 / 000[Hello] 010[ ] 000[&日本] / 000[{an8} >] / 000[HelloHello] / 000[you] / 000[< i><<><you  \]
+0: 0
+999: 0
+1000: 
+
+0 "0:0\t--> 59:44 align:start\r\nHello\r\n"
+1 cues
+0 3584000 / 000[Hello]
+0: 0
+3583999: 0
+3584000: 
+
+0 "0:0\t--> 59:44 align:start\r\nHello\r\n"
+1 cues
+0 3584000 / 000[Hello]
+0: 0
+3583999: 0
+3584000: 
+
+2 0 9 "you&gt;<c.red>\u000b;  <i>&#-1;  &#99999999;\r\r<u<u>&bos;<i>you&#X1F600;</i>&AMP;<b>"
+0 9 / 000[you>;  ] 100[&#-1;  &#99999999;] / 100[<u] 101[&bos;you😀&AMP;]
+
+2 5 9 "\r<i.x>Hell o</u> &#x42;you\rHelloHell o HelloHelloyou\r\r&bogu\rHeoHello HelloHelloyou\r\r&bogus;Hlloy\r&bggus;HelloyouHello  "
+5 9 / 100[Hell o Byou] / 100[HelloHell o HelloHelloyou] / 100[&bogu] / 100[HeoHello HelloHelloyou] / 100[&bogus;Hlloy] / 100[&bggus;HelloyouHello]
+
+0 "﻿٣\n0:0,0x --> +0:1\n\n \n --> 60:00 X1:1\n&#X1F600;&lrm;\n \n3\n000000:00:00,0009 --> 00:00:07,031　y\n Hello&#+65;<i.x> you　{an8} Helloyouyou\n \nname\n 33:5,739 --> 00:00:00,000 align:start\n <font color=\"#fff\"> \n\n\u0000</u>&#x+41;\n\n < i>&#x+41;  ;\u001b<&#13;{youHello\n\n\u000b&apos;\n&#x;\n</i>Hello\f{\\an8}\f Hello&#13;Hello&#65;Hello&rlm;\n <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><>\n\n  &gt;\n &apos;\n&#133;\n   &#;\nHello\n&nbsp;&#x110000;&amp;42you<i.x>'  &gt;😀\nyou&#10;&#133;\n\n&lt;you \n"
+1 cues
+0 7031 / 000[HelloA] 100[ you　{an8} Helloyouyou]
+0: 0
+7030: 0
+7031: 
+
+0 "﻿٣\n0:0,0x --> +0:1\n\n \n --> 60:00 X1:1\n&#X1F600;&lrm;\n \n3\n000000:00:00,0009 --> 00:00:07,031　y\n Hello&#+65;<i.x> you　{an8} Helloyouyou\n \nname\n 33:5,739 --> 00:00:00,000 align:start\n <font color=\"#fff\"> \n\n\u0000</u>&#x+41;\n\n < i>&#x+41;  ;\u001b<&#13;{youHello\n\n\u000b&apos;\n&#x;\n</i>Hello\f{\\an8}\f Hello&#13;Hello&#65;Hello&rlm;\n <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx8xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><>\n\n  &gt;\n &apos;\n&#133;\n   &#;\nHello\n&nbsp;&#x110000;&amp;42you<i.x>'  &gt;😀\nyou&#10;&#133;\n\n&lt;you \n"
+1 cues
+0 7031 / 000[HelloA] 100[ you　{an8} Helloyouyou]
+0: 0
+7030: 0
+7031: 
+
+2 0 9 "Hello </i x>  </i> \u0000 {an8}<ib>&#x110000;\n\n&#9;you\nyou\n7   you&#000000065;&#;&#133;Hello < i>you&#13;\n&rlm; you\nyouHello&#-1;&#xd800;Hello<i.x>HelloHelloyou \\\f\n&#13;NOTE{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\n42youHello\nyouHello&#9;}Hello&apos;Hello  Hello &#65;\nyou&#000000065;you&#x+41; </>\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>   <u>&#0;HelloHello&#;</b><&gt; \nHello\n &#00000065;&#x; &rlm;Hello\n}\nyou</>you\n</c> Hello\nyou&AMP;\n->} \nHello  \f &#x42;Hello&amp;<00:01.000>}é&quot;"
+0 9 / 000[Hello     {an8}&#x110000;] / 000[you] / 000[you] / 000[7   youA&#;Hello < i>you] / 000[‏ you] / 000[youHello&#-1;&#xd800;Hello] 100[HelloHelloyou \] / 100[NOTE{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 100[42youHello] / 100[youHello }Hello'Hello  Hello A] / 100[youAyouA </>] / 101[HelloHello&#;<>] / 101[Hello] / 101[A&#x; ‏Hello] / 101[}] / 101[you</>you] / 101[Hello]
+
+1 " WEBVTT\n\n1\n02:28:55, -->  00:00:01,000\né\nHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n&nbsp;you\n \u001b<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n\n&bogus;&bogus;</i>you&#65;<ib>< i>NOTE&#00000065;&lrm;   \n日本\nHelloyou\n </> \nHello'\n\n<00:01.000>\\\n\u0000\n&lt;\n\n\n<I><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\n&#10;\nyouyou\n{"
+NotWebVtt
+
+2 0 5 "you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r&#x110000;< i> &#xd800;you\r'"
+0 5 / 000[you] / 000[&#x110000;< i> &#xd800;you] / 000[']
+
+2 5 9 "<00:01.000>\n\fHelloHello&#x42;&nbsp;< i>\n Hello;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#0;&#xd800;  &AMP;\u000bHelloyouyou\n\n<b></b><I>"
+5 9 / 000[HelloHelloB < i>] / 000[Hello;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#xd800;  &AMP;Helloyouyou]
+
+1 "WEBVTT\r\nname\r\n+47:7 --> --> :0:4　y\r\n<I>&#13;youHello'　&#9;\u0000 you日本Hello\r\n7 &\r\n{an8}you&#9;youyou&quot;you&#x;{&lrm;</i> \r\n\r\nyouHello Helloyouyou\r\n\t\r\nname\r\n0:000:1 --> --> 00:00:01,581\r\n;\r\nHello&#-1;<ib>\r\n'\\{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r\n&#0;Hello you&#;you\r\nyou< i></></u> \\\r\n"
+0 cues
+
+2 0 9 "you-->"
+0 9 / 000[you-->]
+
+2 0 9 " NOTE&}you&lrm;you&#x+41;HelloHello you\nyou \n<u>you\n<00:01.000>Hello\n{an8} \\"
+0 9 / 000[NOTE&}you‎youAHelloHello you] / 000[you] / 001[you] / 001[Hello] / 001[{an8} \]
+
+2 0 5 "日本\r\nyou\r\n&quot;&#4294967361;\r\n\r\n"
+0 5 / 000[日本] / 000[you] / 000["&#4294967361;]
+
+2 0 5 "&#xd800;youHello\r</i x>you&lrm;Hello &#xd800;\r\r< i><c.red>  \r&amp;</c>"
+0 5 / 000[&#xd800;youHello] / 000[you‎Hello &#xd800;] / 000[< i>] / 000[&]
+
+2 0 9 "-->42 Hello< \nHello\n4242 "
+0 9 / 000[-->42 Hello<] / 000[Hello] / 000[4242]
+
+0 "STYLES\r\n\r\n\r\n1\r\n00:00:08,526 --> 1\r\n&lrm;you{an8} &#x42;you\r\n&#00000065;<ib>Hello{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello　  &#133;42<c.red>you\r\n\\<b>< i>\r\nHello{\\&lrm;\r\n\r\n &#13;Hello-></></u>\r\nyou&#000000065;&apos;NOTE&quot;you&rlm;&#0000000v5;&quot;é&#0;&#x42;\r\nHello&#x42;\r\n&#xd800;&lrm;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\t Hello&#9; &NOTEyouHello\r\n\r\n<>Hello😀you  &Hello&#x42; <&#x+41;\r\n日本&#000000065;\r\n&#xd800;\r\n';\r\n\r\n\u0000\t\r\n>\r\n&lt;\r\n</c>\r\n\r\n "
+0 cues
+
+2 0 9 "\\"
+0 9 / 000[\]
+
+0 "﻿ 7 \n2:28,911x --> 00:00:01,000\n<I>\n<c.red>\n"
+0 cues
+
+2 0 9 " &#99999999;you"
+0 9 / 000[&#99999999;you]
+
+2 0 9 "{\\&#xd800;\r\nyou \r\nHello "
+0 9 / 000[{\&#xd800;] / 000[you] / 000[Hello]
+
+2 0 9 "you "
+0 9 / 000[you]
+
+2 0 9 "you"
+0 9 / 000[you]
+
+2 0 9 "Hello\r\nyou7 \u000b&#133;&#-1;HelloHello;< i>Hello42you"
+0 9 / 000[Hello] / 000[you7 &#-1;HelloHello;< i>Hello42you]
+
+1 "﻿\n1\n00:60,1 --> --> 0:0　y\nHello\t HelloHelloHello\n\t"
+NotWebVtt
+
+2 0 9 "you\r\u0000Hello\r; Hello"
+0 9 / 000[you] / 000[Hello] / 000[; Hello]
+
+2 0 9 "&amp;\ryou<c.red>\t{\\youyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&gt;</c><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> </i x>\r\r&#10;  \r<　&#13;\ryou<c.red>\r</i>&youyouyouyou\r  you\r\r日本you\r&#133;you\r\r \r&#0;youHelloHello<i> \ryou\r&lrm;&quot;{\\an8}\rHello you\r &#13;&#x+41;\r<00:01.000>you<i.x>Hello you\rHello"
+0 9 / 000[&] / 000[you {\youyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000[<] / 000[you] / 000[&youyouyouyou] / 000[you] / 000[日本you] / 000[you] / 000[youHelloHello] / 100[you] / 100[‎"] / 100[Hello you] / 100[A] / 100[youHello you] / 100[Hello]
+
+2 0 5 "\r\n\r\né&#x; é<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello\r\n\\you\r\nHello"
+0 5 / 000[é&#x; éHello] / 000[\you] / 000[Hello]
+
+2 0 9 "Helloé \r&#4294967361;</b>  Helloyou &&#x;&bogus;Hello\r7 you\r \r <I>&#-1;<i>Hello"
+0 9 / 000[Helloé] / 000[&#4294967361;  Helloyou &&#x;&bogus;Hello] / 000[7 you] / 100[&#-1;Hello]
+
+2 5 9 "<&lrm;you{\\you&amp;\r\n  <i.x>you\u001byou&#x110000;-><c.red>&gt; Hello\r\n</c>&#10;Hello</u>&#xd800;<00:01.000>\r\nyou Hello&#10;you{\\\r\nHello"
+5 9 / 000[<‎you{\you&] / 100[youyou&#x110000;->> Hello] / 100[Hello&#xd800;] / 100[you Helloyou{\] / 100[Hello]
+
+2 0 5 "&rlm;Hello"
+0 5 / 000[‏Hello]
+
+2 0 9 "\f  </i x>Hello&#xd800;   you<<i>\n&#;　\nHello日本"
+0 9 / 000[Hello&#xd800;   you<] / 100[&#;] / 100[Hello日本]
+
+2 0 9 "\nyou&apos;{\\an8}&bogus;&#99999999; "
+0 9 / 000[you'&bogus;&#99999999;]
+
+2 0 9 "&gt;you \\&#xd800;42&apos;}Hello</b>{{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r&#99999999;&lt;\rHello\r&#x+41;Hello \r Hello \u001b&rlm;you\ryou&lrm;\u000b\r\ré<<\r<c.red>\r you&nbsp;&#000000065;&#;\u0000you&#0;Hello&rlm;  \ryouyou\ryou\r<font color=\"#fff\"> \rHello&#x42;Hello\rHelloyou &#x+41;Hello<ib>\r &#000000065;&lrm;\r-->\r<v Bob>Helloyou< i>{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp} \rHelloyou\r"
+0 9 / 000[>you \&#xd800;42'}Hello{] / 000[&#99999999;<] / 000[Hello] / 000[AHello] / 000[Hello ‏you] / 000[you‎] / 000[é<<] / 000[you A&#;youHello‏] / 000[youyou] / 000[you] / 000[HelloBHello] / 000[Helloyou AHello] / 000[A‎] / 000[-->] / 000[Helloyou< i>{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}] / 000[Helloyou]
+
+2 0 9 "\r &#x; <i>&#x110000;you <   \r\ryou&#9;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>   &#+65;&#000000065;you</i x> é \r<c.red>&gt;"
+0 9 / 000[&#x; ] 100[&#x110000;you <] / 100[you    AAyou] 000[ é] / 000[>]
+
+2 0 5 "</>&#x;\u000b{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}日本<u>&amp;Helloyou😀Hello\f\r you;Hello　<I>\ryou&#x42;</c>&#x110000;Hello   {\\you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello"
+0 5 / 000[</>&#x;{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}日本] 001[&Helloyou😀Hello] / 001[you;Hello] / 101[youB&#x110000;Hello   {\you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello]
+
+1 "WEBV"
+NotWebVtt
+
+2 0 9 "Hello&rlm;"
+0 9 / 000[Hello‏]
+
+2 0 5 "&#x+41; "
+0 5 / 000[A]
+
+0 "﻿ 7 \r00:00:00,000 -->  0:1,0　y\ryou&#x+41;youHello <ib>Hello{　&gt;Hello \r<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello\r"
+1 cues
+0 1000 / 000[youAyouHello Hello{　>Hello] / 000[Hello]
+0: 0
+999: 0
+1000: 
+
+2 0 5 "&#9;>&#133:Hello&<lt;&#133;\n"
+0 5 / 000[>&#133:Hello&<lt;]
+
+2 0 5 "&#-1;Helloyou&#133;;Hello\r\u0000{ \r  42\rHello&#x42;\r{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello\r\r\r\f&#+65;Hello\fHello  you&rlm; \\&nbsp;\r<u>&bogus;&#-1;\rHello\r {an8}\r&#x42;you\r\ryou\r\ryou<v Bob>->you {\\\r\r  &#10;&nbsp;\r&#-1;you\ryou you"
+0 5 / 000[&#-1;Helloyou;Hello] / 000[{] / 000[42] / 000[HelloB] / 000[Hello] / 000[AHelloHello  you‏ \] / 001[&bogus;&#-1;] / 001[Hello] / 001[{an8}] / 001[Byou] / 001[you] / 001[you->you {\] / 001[&#-1;you] / 001[you you]
+
+2 0 9 "Hello <></u>&#x;Hello\nyou&#4294967361;Hello</u>&#xd800;Hello\nyou\n\nyou<"
+0 9 / 000[Hello <>&#x;Hello] / 000[you&#4294967361;Hello&#xd800;Hello] / 000[you] / 000[you<]
+
+2 0 5 "&gt;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<v Bob>\r\n"
+0 5 / 000[>{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}]
+
+2 5 9 " Hello\r\n&nbsp; \r\n"
+5 9 / 000[Hello]
+
+0 "﻽"
+0 cues
+
+2 0 9 "&gt;Hello&lt;> }\rHelloyou&#+65;&#xd800;NOTE\t</u>&#4294967361;  <I>Hello\r\r\r&#0;<00:01.000>&nbsp;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#x110000;Hello\fyouyouyou\fyou"
+0 9 / 000[>Hello<> }] / 000[HelloyouA&#xd800;NOTE &#4294967361;  ] 100[Hello] / 100[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#x110000;Helloyouyouyouyou]
+
+2 0 9 "yoHelloHelloyouHelloloHelloyo"
+0 9 / 000[yoHelloHelloyouHelloloHelloyo]
+
+2 0 9 " you\u001byouyouyou\rHelloHello\r< i> you  </i>"
+0 9 / 000[youyouyouyou] / 000[HelloHello] / 000[< i> you]
+
+2 0 9 "< i>&lt;<b><00:01.000> >\r\nyou<00:01.000>HelloHelloyouyou"
+0 9 / 000[< i><] 010[ >] / 010[youHelloHelloyouyou]
+
+2 5 9 "{an8} you\\Hello<I>HelloNOTEHello;&#10;>\r </b>&#x42;"
+5 9 / 000[{an8} you\Hello] 100[HelloNOTEHello;>] / 100[B]
+
+2 0 9 "Hello\t"
+0 9 / 000[Hello]
+
+2 0 5 ">\r\n"
+0 5 / 000[>]
+
+2 0 9 "&#x+41; &#x42;\r\n\u000b<u><I></></i x>{an8}\r\nHelloyou&bogus;&#4294967361;\\&#4294967361;-->Helloyou  H361;-->Helloyou  Hello"
+0 9 / 000[A B] / 101[</>] 001[{an8}] / 001[Helloyou&bogus;&#4294967361;\&#4294967361;-->Helloyou  H361;-->Helloyou  Hello]
+
+0 "NOTES\n\n\nname\n00:60,1 -- > 00:00:08,617\nNOTE&bogus;you<c.red><00:01.000>Hello you &gt;&#x11000&0; \n1:048:21 --> 000000{:00:00\nyou&gt;Hello<u>日本　\nyou</><0;Hello<u>日本　\nyou</><00:01.000>&#000000065;&#-1;HelloHello&#00000065;you  &#;\n</>7  Henlo<i.x>Hello\n\n3\n00:60,1 --> 00:00.000\n\n\t\nname\n:0:1 --> 00:00:01,000x\nHelloHello \n \n 7 \n000000:00:01,0009 --> 00:00:00,000x\nyou \n&#x42; &apos; Hello&#xd800;  <you{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\nyou&boggus;< <i>&amp;you you{\\"
+0 cues
+
+0 "1\r00:00:01,000 --> 01:08:47,752\rHello\r</i x>Hello\r{\\ \r\t"
+1 cues
+1000 4127752 / 000[Hello] / 000[Hello] / 000[{\]
+1000: 1000
+4127751: 1000
+4127752: 
+
+2 0 5 "you"
+0 5 / 000[you]
+
+2 0 9 "&quot;Hello{an8}\r\r&#9;&#x42;Hello<00:01.000><i> "
+0 9 / 000["Hello{an8}] / 000[BHello]
+
+2 0 5 "&lrm;Hello</i x>&bogus;\fyou<font color=\"#fff\"> &#000000065; {NOTE\ryou&#xd800;"
+0 5 / 000[‎Hello&bogus;you A {NOTE] / 000[you&#xd800;]
+
+0 "00:00:01,000 --> 0{0:00:08,188　y\r\n\r\n\r\n+0:1 -- > 00:00:01,000x\r\n</> &#13;&lrm;Hello \r\nHello\r\n\r\nHello}\r\n&#13;\t&#0;\r\n\r\n7 &#X1F600;\r\n&#x;<00:01.000>\r\n<c.red> &nbsp;éyou&#10;\r\n7   &#10;\u001b< i>\r\n&#xd800;you&bogus;<u"
+0 cues
+
+1 "﻿WEBVTT\r\n\r\n0:-6 -- > 60:01\r\néHello\r\nyou&#000000065;{\r\n"
+0 cues
+
+2 0 5 "\r\n\r\nyou&#-1;  HelloHelloHello ;Hello>"
+0 5 / 000[you&#-1;  HelloHelloHello ;Hello>]
+
+1 "WEBVTT00:00:01,000 -->  00:06.793\n\nHello &#0;you&#;\n"
+NotWebVtt
+
+2 0 5 "</i x><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>< i>\r"
+0 5 / 000[< i>]
+
+2 0 5 "Hello you !&#10;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Helloyou\u0000<Hello"
+0 5 / 000[Hello you !{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Helloyou<Hello]
+
+0 " 7 \n\t--> 8:-49x\n\u001bHello&lrm;Hello <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><you é<v Bob>Hello\n7 \nHello\n\u0000\n00:44:43,647\t--> 00:00:00,000 align:start\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>{\\\t\n</b>&#65;\n\n3\n00:01.029 --> :22:10\nHello\f&lrm;\n&quot;\nyou \n \nNOTE\n<<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello&AMP;</b>\nHello &#x42;&#13; <>\n\n0:000:8 -->  0:1,0　y\n&apos;Hello\n\u0000"
+0 cues
+
+2 0 9 "&#65;<>you"
+0 9 / 000[A<>you]
+
+2 5 0 "&lrm;42  Hello>"
+none
+
+2 0 5 "Hello\n日本é\n"
+0 5 / 000[Hello] / 000[日本é]
+
+2 0 9 "}&#99}99999;\r"
+0 9 / 000[}&#99}99999;]
+
+2 0 5 "\r\n\u000bHello '&AMP; </b> &#x42; &rlm;&\r\nyouHello</>< i>you\r\nyouyou <ib>\\Hello\r\n\r\nyou}\r\n< i>\r\n&#0;you42&#65;&#13;&#x110000;\r\n&#-1;<b>you\r\n\r\n&#x42; \r\n&gt;😀&amp;\r\n <I> &#9;you \r\n&amp;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&lt;\r\n&#+65; \r\nHelloHello\r\n日本&#;&#10;&#xd800; you\r\n&AMP;&#x;&#9;\r\n  &#; >&#000000065; Hello\u000bHelloyou7 \r\n&#x;youHello</c>&#x110000;</u>&rlm;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello<ib><font color=\"#fff\">日本"
+0 5 / 000[Hello '&AMP;  B ‏&] / 000[youHello</>< i>you] / 000[youyou \Hello] / 000[you}] / 000[< i>] / 000[you42A&#x110000;] / 000[&#-1;] 010[you] / 010[B] / 010[>😀&] / 110[  you] / 110[&<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx><] / 110[A] / 110[HelloHello] / 110[日本&#;&#xd800; you] / 110[&AMP;&#x;] / 110[&#; >A HelloHelloyou7]
+
+2 0 9 "you{\\\n\nyou\n-->} \n Hello\u000b&#99999999; &#xd800;"
+0 9 / 000[you] / 000[Hello&#99999999; &#xd800;]
+
+2 5 9 "&#x110000;'"
+5 9 / 000[&#x110000;']
+
+0 "1\n0000000:00:01 --> --> 1:0:0:0　y\n{you&gt;42you &rlm;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you</i x>Hello'\nHello\n\n00:00:01,000 --> 00:00:06,285　y\n</i x><b>Hello<00:01.000><v Bob>日本\n"
+1 cues
+1000 6285 / 010[Hello日本]
+1000: 1000
+6284: 1000
+6285: 
+
+0 "1\n0000000:00:01 --> --> 1:0:0:0　y\n{you&gt;42you &rlm;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you</i x>Hello'\nHello\n\n00:00:01,000 --> 00:00:06,285　y\n</i x><b>Hello<00:01.000><v Bob>日本\n"
+1 cues
+1000 6285 / 010[Hello日本]
+1000: 1000
+6284: 1000
+6285: 
+
+2 0 9 "Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#11;youHellxxx>&#13;youHello'"
+0 9 / 000[Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx] / 000[xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>youHellxxx>youHello']
+
+2 0 9 "\r&#;7 &#0;éHello&#9;\rHelloHello<youHello \r&#133;\\ &lt;-> \r <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>youHello{an8}Hello"
+0 9 / 000[&#;7 éHello] / 000[HelloHello<youHello] / 000[\ <->] / 000[youHello{an8}Hello]
+
+2 0 5 " \n<ib>&apos;->\n"
+0 5 / 000['->]
+
+2 5 9 "youyou7 \r &#10;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}{\\an8}<b>\ryou&#xd800;  \u001bHello\r{\\<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> &#xd800;7 <c.red>\rHello{</c>\rHello&#+65;youyou\u000b \r&#0;{HelloHello\f&#133;\r\u0000\r<00:01.000>&#00000065;<\r\tyou\r\u001b<b>\rHello \\< i><b>you\rNOTEHelloyou42&#00000065;\té7 日本&#9;you \r you\r\r</i x>< i>you you \ryou&#0;  Hello you<00:01.000></c>\t  Hello\r</u>&bogus;&nbsp; {\\&apos;<'é  \rHello&#x;&#x+41;\r"
+5 9 / 000[youyou7] / 010[you&#xd800;  Hello] / 010[{\<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> &#xd800;7] / 010[Hello{] / 010[HelloAyouyou] / 010[{HelloHello] / 010[A<] / 010[you] / 010[Hello \< i>you] / 010[NOTEHelloyou42A é7 日本 you] / 010[you] / 010[< i>you you] / 010[you  Hello you   Hello] / 010[&bogus;  {\'<'é] / 010[Hello&#x;A]
+
+2 0 9 "&#13;\u0000<i>&#9;Hello&#65;&#133;&#10;you</i> you\ryou\r\rHello\r&AMP;<v Bob></u>Hello-->you"
+0 9 / 100[HelloAyou] 000[ you] / 000[you] / 000[Hello] / 000[&AMP;Hello-->you]
+
+2 5 9 "&#+65;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#x+41;\\you&#99999999;\r  Hello\t\r&#13;Hello{\\{\\an8}{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#X1F600;"
+5 9 / 000[A{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}A\you&#99999999;] / 000[Hello] / 000[Hello😀]
+
+1 "WEBVTT - x\nX: y\n"
+0 cues
+
+2 0 9 "<v Bob>\\"
+0 9 / 000[\]
+
+2 0 9 "you&nbsp;<I>  HelloHello\r\n </>you"
+0 9 / 000[you ] 100[  HelloHello] / 100[</>you]
+
+2 0 9 "you\r-->\r&AMP;&bogus;\r&lrm;\r->youHello&#13;&#xd800;日本{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#4294967361;-->->&#4294967361;you\r&#99999999;HelloyouHello< i>Hello\r&gt;\ryouyou&#65; Hello&#0;\r\r\r</i>HelloHello<font color=\"#fff\">&lt;{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}->Hello<i>&#133;Helloyou\r</u>HelloHello\r&AMP;\r<c.red>< i>you&#99999999;{an8}you\tyou->you &rlm;\ryouyou</b>\r<c.red>Hello&#9;\r' Hello😀  you　&#x110000;\u0000&#9;you\r&#X1F600; Hello\rHelloHello Hello you\r&#133;&apos;you &#00000065;you&bogus; &#133;</i x>&quot;&gt;"
+0 9 / 000[you] / 000[-->] / 000[&AMP;&bogus;] / 000[‎] / 000[->youHello&#xd800;日本&#4294967361;-->->&#4294967361;you] / 000[&#99999999;HelloyouHello< i>Hello] / 000[>] / 000[youyouA Hello] / 000[HelloHello<{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}->Hello] 100[Helloyou] / 100[HelloHello] / 100[&AMP;] / 100[< i>you&#99999999;{an8}you you->you ‏] / 100[youyou] / 100[Hello] / 100[' Hello😀  you　&#x110000; you] / 100[😀 Hello]
+
+2 0 9 "\r\nyou<v Bob>&#-1;&#-1;😀<i>Hello<ib>Helloyou\u000b\r\nHello&#133;Hello'Hello 日本\u000b<</i>"
+0 9 / 000[you&#-1;&#-1;😀] 100[HelloHelloyou] / 100[HelloHello'Hello 日本<]
+
+2 0 9 " \r\n&rlm;<font color=\"#fff\"> &#4294967361;Hello&bogus;<u>{\\an8}<ib>you; \r\n\u000b\r\n&#99999999;日本éyou&#99999999;you&#x110000;&#X1F600;Hello <I> \r\nyou&#X1F600;"
+0 9 / 000[‏ &#4294967361;Hello&bogus;] 001[you;] / 001[&#99999999;日本éyou&#99999999;you&#x110000;😀Hello ] / 101[you😀]
+
+0 "0-->1:1:48:6\r\ryou{an8}&#+65; you&#00000065;\r \r2\r+0:4 --> 0:000:1 align:start\r&#0;>&#x+41;\r \rREGION\tx\r Hello&quot;\rHelloHello　\rHello\r\rname\r000000:00:01,0009 --> 0:0:0.0x\r<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxXxxxxxxxxxx"
+0 cues
+
+2 0 9 "HelloHel"
+0 9 / 000[HelloHel]
+
+2 0 9 "\u0000<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+0 9 / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx]
+
+2 5 9 "\r &#00000065; "
+5 9 / 000[A]
+
+1 "\n\n1\n 0:0,0 -->   0:0,479x\n\n>you&#9;\n\n2\n36 -->  60:49 X1:1\nHello\n\u0000  \nyou&#x+41;  HelloHello\u000b&nbsp;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&apos; \n\n>&lt; you  Hello&gt;😀<00:01.000>&#10;  \n \n00:00:04,231-->1:0:0:0　y\n&#;&nbsp;\u001byou{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<ib>\u000b<i.x>{\\you </i>\n\n4\n00:00:01,000 --> 00:00:04,\nHello\f&#x110000;\n\n&#00000065;->\t\nyou\n é  \n "
+NotWebVtt
+
+2 0 9 " -->Hello\r\n<i.x>\r\nHello&#00000065;</u>&lrm; 😀&#;Hello<v Bob> Hello&apos;"
+0 9 / 000[-->Hello] / 100[HelloA‎ 😀&#;Hello Hello']
+
+0 "﻿STYLES\r\r\r0000000:00:01 --> \r&#65;&you&amp;you}\r\r\r\r>&#x+41;HelloHello you&#X1F600;&#x42; \u0000 &amp;\r\t\r --> 01:54:27,033　y\r->\r\u0000\r3\r00:00:00, --> 0:000:10\r\r&amp;\r\t\r000000:00:00,0009 -->  17:0,948\rHello "
+1 cues
+0 1020948 / 000[Hello]
+0: 0
+1020947: 0
+1020948: 
+
+0 "﻿STYLES\r\r\r0000000:00:01 --> \r&#65;&you&amp;you}\r\r\r\r>&#x+41;HelloHello you&#X1F600;&#x42; \u0000 &amp;\r\t\r --> 01:54:27,033　y\r->\r\u0000\r3\r00:00:00, --> 0:000:10\r\r&amp;\r\t\r000000:00:00,0009 -->  17:0,948\rHello "
+1 cues
+0 1020948 / 000[Hello]
+0: 0
+1020947: 0
+1020948: 
+
+2 0 5 "\r\n日本&rlm;you\r\n&#99999999;\r\nHello</c><u>\t{\\ppppppppppppPpppppppppppppppppppppppppppppppppppppppppppppppp} \u000b <i.x>\\&#xd800;you\r\n Hello\r\nyou&#4294967361;you&#0;Hello&#;\r\n <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>{\\an8}&#65;é \r\n\r\n\r\nHello\r\n\\<v Bob><u>you<font color=\"#fff\">&#65;&#+65;youyouyou😀Hello\r\n&#00000065;you&#4294967361; &#0;&#-1;　 <>　&#65;&#X1F600;\r\n<u>you\r\nyou</b>you {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#65;<00:01.000>&#x110000;&#4294967361;HelloHello \r\nyou&#4294967361;<c.red>\r\n \\\r\n&AMP;\r\n\r\n&gt;}>　 you7 <i>&bogus;</>you&#99999999;\r\nyouHelloHello"
+0 5 / 000[日本‏you] / 000[&#99999999;] / 000[Hello] 001[   ] 101[\&#xd800;you] / 101[Hello] / 101[you&#4294967361;youHello&#;] / 101[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Aé] / 101[Hello] / 101[\youAAyouyouyou😀Hello] / 101[Ayou&#4294967361; &#-1;　 <>　A😀] / 101[you] / 101[youyou A&#x110000;&#4294967361;HelloHello] / 101[you&#4294967361;] / 101[\] / 101[&AMP;] / 101[>}>　 you7 &bogus;</>you&#99999999;] / 101[youHelloHello]
+
+2 0 9 "\r\n</i> <>&#x42;\f&lt;\r\n \r\nHello\r\n"
+0 9 / 000[<>B<] / 000[Hello]
+
+2 5 9 "youHello-> &#65;Hello\r\n< i>&bogus;Hello&apos;you \r\n < i>&AMP;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\u000b😀\r\n&#13;Hello<i.x>youHello \r\n&nbsp; youHello&gt;<v Bob></u>&#0;you{an8}　　\r\n{\\</i> <i.x>you <ib>&#13;youyou&#4294967361;you\r\n&quot;\r\n&#-1;you&you&nbsp;\r\n-->\r\n&amp;Helloyou&#0;you<>\r\n &amp; &lt;<v Bob>\t &#9;< i>youHello&amp;\r\n\r\n\r\nHello&#10;\r\n\r\n\r\n\tyou&#0;\r\n\u0000<c.red>\r\n&#10; \r\nyouHello&lrm;youHello&#;&#-1; éHello </>"
+5 9 / 000[youHello-> AHello] / 000[< i>&bogus;Hello'you] / 000[< i>&AMP;😀] / 000[Hello] 100[youHello] / 100[youHello>you{an8}] / 100[{\] 000[ ] 100[you youyou&#4294967361;you] / 100["] / 100[&#-1;you&you] / 100[-->] / 100[&Helloyouyou<>] / 100[& <   < i>youHello&] / 100[Hello] / 100[you] / 100[youHello‎youHello&#;&#-1; éHello </>]
+
+2 0 9 "Lell0o"
+0 9 / 000[Lell0o]
+
+2 0 9 "}  "
+0 9 / 000[}]
+
+2 0 9 "you\r\r<b>&#99999999;<v Bob><i.x>&gt;<u>\r\r{\\> "
+0 9 / 000[you] / 010[&#99999999;] 110[>] / 111[{\>]
+
+2 0 5 "you <00:01.000>  youHello<i> <c.red>&lrm;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\n</>Hello'\r\n\r\nyou\u0000you\r\n&#00000065;{ 　Hello&amp;é</i x>&#;youHelloHello\r\n \r\n\r\n&#4294967361;you\r\n<00:01.000>you\r\n</i> \r\n　Hello\tHello&quot;NOTE\r\n{youyoué</>youHelloHello;Helloyou\u001b\r\n&#x110000;youHelloHello} you<b> &nbsp;<>&#0;\r\nHello</b>\r\n &#;   \f\r\nHello\r\n\r\n\r\n<00:01.000>\r\n <xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>　"
+0 5 / 000[you   youHello] 100[ ‎] / 100[</>Hello'] / 100[youyou] / 100[A{ 　Hello&é] 000[&#;youHelloHello] / 000[&#4294967361;you] / 000[you] / 000[Hello Hello"NOTE] / 000[{youyoué</>youHelloHello;Helloyou] / 000[&#x110000;youHelloHello} you] 010[  <>] / 010[Hello] / 000[&#;] / 000[Hello] / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>]
+
+2 0 9 "&#10;&#x; {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\fHello"
+0 9 / 000[&#x; Hello]
+
+2 0 9 "&lrm;日本\r\nHelloyou\u0000\fyou<v Bob>you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>7  &#9;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>"
+0 9 / 000[‎日本] / 000[Helloyouyouyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>7]
+
+2 0 9 "\n<>youHello\nHello<you&#X1F600;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>you"
+0 9 / 000[<>youHello] / 000[Hello<you😀you]
+
+2 0 9 "\nyou\n<xxhxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxhxxxxxxxxxxxxxxx0xxxxxxxxxxxxxxxxxxxxxxxxxxxxzxxx>you <v Bob>'&#133;&#494967361;<b></>Hello日本 "
+0 9 / 000[you] / 000[you '&#494967361;] 010[</>Hello日本]
+
+0 "name\n0:000:1 -->  00:33:32,\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>youyou\n\nyou&#x110000;->"
+0 cues
+
+2 0 5 "Hello\r\t &lrm;"
+0 5 / 000[Hello] / 000[‎]
+
+2 0 9 " you&#13;<ib> 日本you&#10;😀　&lrm;Hello\r< i><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r&#-1;HelloHello\r\r\r\r\ryou &rlm; &apos; </c><b>\tHelloHello&\r'&lt;\r\rHelloyou\r&#x42;&nbsp;you\r->HelloHello<00:01.000><font color=\"#fff\">{an8}\r\\\r<>Hello\ryou Hello &#13; \rHello&#13;\r{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#00000065;{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}HelloHello\r&#4294967361; &AMP;\r< i>é"
+0 9 / 000[you 日本you😀　‎Hello] / 000[< i>] / 000[&#-1;HelloHello] / 000[you ‏ ' ] 010[ HelloHello&] / 010['<] / 010[Helloyou] / 010[B you] / 010[->HelloHello{an8}] / 010[\] / 010[<>Hello] / 010[you Hello] / 010[Hello] / 010[A{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}HelloHello] / 010[&#4294967361; &AMP;] / 010[< i>é]
+
+2 0 9 "<00:01.000>日本&#133;"
+0 9 / 000[日本]
+
+2 0 9 "　<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\nHello\\</i x>youHelloyou"
+0 9 / 000[Hello\youHelloyou]
+
+2 5 0 "\r\n{\\an8}{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r\nyou\r\n{\r\n\u000b\r\n \r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx> Hello </>Hello\r\n &#13;&lt;&lt;you{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}youHello&bogus;<I> \u000b\r\n Hello\r\n<I>\r\n&#-1; \r\n\u0000</i x></c>\r\n</i>Hello&<v Bob>&#10;&bogus;\r\n&gt;you\r\n\r\n&#10;youHelloyouyou&#4294967361;&#4294967361;\u0000<u></c>{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\r\n\r\nyou&bogus;&bogus;\r\n&quot;you <i.x>&#00000065;you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}Hello &#000000065;youHello\r\n7 "
+none
+
+2 5 9 "HelloHelloyou 42you\rHelloHello-->you{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}'Hell &#000000065;42 "
+5 9 / 000[HelloHelloyou 42you] / 000[HelloHello-->you{\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}'Hell A42]
+
+1 " WEBVTT\r\n1:21:39.54 -->  0:8,410\r\n\r\n<v Bob><u>Hello&lt;<v Bob>'\r\n "
+NotWebVtt
+
+2 0 0 "&gt; <font color=\"#fff\">you&rlm;</c>日本HelloHelloHelloHello&#000000065;"
+none
+
+2 0 9 "&#10;&#4294967361;\r&#4294967361; </i x>42&#x+41;&gt;   &AMP;you&"
+0 9 / 000[&#4294967361;] / 000[&#4294967361; 42A>   &AMP;you&]
+
+2 5 9 "\n&#00000065;"
+5 9 / 000[A]
+
+2 0 5 "\n&#x110000;\n Hello\nyou\nHello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>é&#;<ib>&rlm;"
+0 5 / 000[&#x110000;] / 000[Hello] / 000[you] / 000[Helloé&#;‏]
+
+2 0 5 "éHello\n->\n"
+0 5 / 000[éHello] / 000[->]
+
+2 5 9 "</i> you<i.x>&#00000065;you {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp} Hello&#+65;<b>\n&#+65; {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<b>😀42\n\nyou&rlm;-->\n}"
+5 9 / 000[you] 100[Ayou  HelloA] / 110[A {\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}😀42] / 110[you‏-->] / 110[}]
+
+2 0 9 " \nHello{ &#133;NOTE-->&#000000065;you&amp;{\\an8}Hello \n"
+0 9 / 000[Hello{ NOTE-->Ayou&Hello]
+
+2 0 9 "you&#000000065;you\n\n youHello\n</b>  &#x42;youHello&#13;7 you&#x42;youHello \nyou\n{\\\t &#9;you  \nyou&bogus;\u000b HelloHello&#x;{you{\\{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#x110000;\n\n<I>  &#0;&#4294967361;  😀&#99999999;<00:01.000></b>you\n\n&amp;\t  &apos;\n\n \n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&nbsp; \n\n\n　<00:01.000>you you</c>Hello</i><u>\t\\Hello\nHelloNOTE\nHello you\nyouHello&#4294967361;<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>  &#x;"
+0 9 / 000[youAyou] / 000[youHello] / 000[ByouHello7 youByouHello] / 000[you] / 000[{\   you] / 000[you&bogus; HelloHello&#x;{you{\&#x110000;] / 100[&#4294967361;  😀&#99999999;you] / 100[&   '] / 100[you youHello] 001[ \Hello] / 001[HelloNOTE] / 001[Hello you] / 001[youHello&#4294967361;  &#x;]
+
+1 "WEBVTT\nX: y\n\n1\n60:00 --> 00:00:06,x\nHello\n \n2\n00:00.000 -->  0:-0　y\nHelloHello\n&amp;mp;Hello<b>HelloNOTE{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}{  \tHello&quot;\n"
+0 cues
+
+2 5 9 "you\r' youyou&amp;  \r  &#;you&#-1;you<v Bob>"
+5 9 / 000[you] / 000[' youyou&] / 000[&#;you&#-1;you]
+
+2 0 9 "&apos;x110000;< i><ib>you&nbsp;</></b>youHello"
+0 9 / 000['x110000;< i>you </>youHello]
+
+2 0 9 "\r <I>&AMP;</u>Hello&#0; &bogus;<00:01.000>Hello日本&#+65;\rHello\r&#;Hello&apos;\rHello&#+65;<ib>"
+0 9 / 100[&AMP;Hello &bogus;Hello日本A] / 100[Hello] / 100[&#;Hello'] / 100[HelloA]
+
+2 5 9 "you&#x42;&#000000065;Hello&nbsp;  Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>HelloHelloyouyou\r"
+5 9 / 000[youBAHello   HelloHelloHelloyouyou]
+
+0 "NOTES\r\n Helloyou Hello<c.red>\r\n\\&lrm;Helloyou&lt;<c.red> &#000000065;\u000b<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>Hello\r\n you<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&gt;😀you\r\n\r\n1\r\n00:00:07,298 -- > +30:58\r\n\r\n\r\n{\\pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}\t &Hello</u>you}<font color=\"#fff\">you <00:01.000>\r\nyou&bogus;<00:01.000>Helloyou \u001b &#X1F600;youyou \r\n  &#;&#-1;&quot;youHello\\ &lrm;\r\nname\r\n:0:0 --> 00:60,1　y\r\n\r\n"
+0 cues
+
+2 0 9 "&4294967361;"
+0 9 / 000[&4294967361;]
+
+2 0 5 "éyouyouyou  Hello"
+0 5 / 000[éyouyouyou  Hello]
+
+2 0 9 "you&#-1;\nHello😀&#x;Hello   <>Helloyou42\n&#133;{\\an8} {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<b><ib>\n<00:01.000>youHello\n\nHello&#x+41;you \u0000&#;\n\\\n<b>\n{\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}&#x42;< i>\f <u>\n&#X1F600;\n\n \nHello youyou&#-1; -><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>　NOTEyou42\nHello&#000000065;\n you&lrm;you<u>&lt; &lrm;  you0\n&#-1; \f youHello<00:01.000>\\&#9;NOTEHello&#13;\nHello</>you\nHello </i>\fHello<b> </c>Hello&#4294967361;youyou\n &#9;\n</c>"
+0 9 / 000[you&#-1;] / 000[Hello😀&#x;Hello   <>Helloyou42] / 010[youHello] / 010[HelloAyou &#;] / 010[\] / 010[B< i>] / 011[😀] / 011[Hello youyou&#-1; -><xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>　NOTEyou42] / 011[HelloA] / 011[you‎you< ‎  you0] / 011[&#-1;  youHello\ NOTEHello] / 011[Hello</>you] / 011[Hello Hello Hello&#4294967361;youyou]
+
+2 0 9 "you&#xd800; "
+0 9 / 000[you&#xd800;]
+
+2 5 9 "Hello<xxxxxxxxxxxxxxxxxxxxxxxxxxx8xxxxxxxxxpxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx&xxxxxxxXxxxx>"
+5 9 / 000[Hello]
+
+2 0 9 "</c>"
+none
+
+2 0 5 "<u}><  </i x>\u000e"
+0 5 / 001[<]
+
+2 0 9 "\u000b you> \u000b\r\n{\\an8}&#10;\r\n you\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\nyouHello <c.red>{ youyou <ib> &#X1F600;"
+0 9 / 000[you>] / 000[you] / 000[<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>] / 000[youHello { youyou  😀]
+
+2 0 5 "&#-1;42\fHelloHello \r\n\t\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>&#00000065;<00:01.000>\r\n&#x110000; <00:01.000>you&#4294967361; &#9;<c.red>　 < \r\n &#000000065;<00:01.000>"
+0 5 / 000[&#-1;42HelloHello] / 000[A] / 000[&#x110000; you&#4294967361;  　 <] / 000[A]
+
+2 5 9 "&#+65;&\nyouyou&quot;  \nyou&quot;you</u>Hello\n<><i>&quot;Hello \f 42</i></b>youyou\n&apos;Hello you42　"
+5 9 / 000[A&] / 000[youyou"] / 000[you"youHello] / 000[<>] 100["Hello  42] 000[youyou] / 000['Hello you42]
+
+2 0 9 " \ryouHelloHello{an8}you&#99999999;\r&lrm;&#10;日本&#-1;youHello\r</b>you\r&lrm;"
+0 9 / 000[youHelloHello{an8}you&#99999999;] / 000[‎日本&#-1;youHello] / 000[you] / 000[‎]
+
+2 0 9 "&#65;&#9;Hello\r\rHelloHello</i>youyou<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\rHello</i>Hello<00:01.000>youHello\r &#10; &#99999999;Hello'\r\\Hello&AMP; &gt;\f\r<v Bob>\r{&bogus;you<c.red> <b>\f  you &#65;&#X1F600;\r&#13;\rHello\r&#000000065;\r&#99999999;HelloHello you {\\ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp}<I> 42&#X1F600;you\r<I> you &#000000065;&lrm;\t\f<>{you \ryou\t\ryou \rHello\r\t&amp;\r\r\r &AMP;&lt;&apos;&#-1; 42&amp; &lt;<i> "
+0 9 / 000[A Hello] / 000[HelloHelloyouyou] / 000[HelloHelloyouHello] / 000[&#99999999;Hello'] / 000[\Hello&AMP; >] / 000[{&bogus;you ] 010[  you A😀] / 010[Hello] / 010[A] / 010[&#99999999;HelloHello you ] 110[ 42😀you] / 110[you A‎ <>{you] / 110[you] / 110[you] / 110[Hello] / 110[&] / 110[&AMP;<'&#-1; 42& <]
+
+0 "1\r\n01:22:10,697-->:0:0\r\n\r\n\t"
+0 cues
+
+2 0 5 " </>you\r\nHello&nbsp;> 日本  "
+0 5 / 000[</>you] / 000[Hello > 日本]
+
+2 5 9 "\r\n<xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx>\r\n\r\n<v Bob><00:01.000>you<u>you&#x+41;\r\nHello&amp;"
+5 9 / 000[you] 001[youA] / 001[Hello&]
+
+2 0 9 " &#x110000;&"
+0 9 / 000[&#x110000;&]
+

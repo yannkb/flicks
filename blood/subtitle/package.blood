@@ -1,0 +1,6 @@
+/// SRT and WebVTT as texts with times. Ported from `crates/subtitle`, whose rights stay with Anomaly.
+Package {
+    name: "subtitle"
+    caps: []
+    test_caps: [.Fs]
+}

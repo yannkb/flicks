@@ -1,0 +1,142 @@
+namespace subtitle
+
+fn one(b: bool) -> str { if b { "1" } else { "0" } }
+
+fn shown(c: Cue) -> str {
+    let o = "${c.start_ms} ${c.end_ms}"
+    for line in c.lines {
+        o.push(" /")
+        for s in line { o.push(" ${one(s.italic)}${one(s.bold)}${one(s.underline)}[${s.text}]") }
+    }
+    o
+}
+
+/// `cases.txt` has made-up files (0 for SRT, 1 for WebVTT) and texts of containers (2, with their times) as JSON, and what
+/// Rust makes of them.
+test "subtitles as Rust reads them" {
+    provide { std.sys.SystemFs } {
+        let lines = std.sys.Fs.read_text("subtitle/cases.txt")?.split("\n")
+        let (i, count) = (0u64, 0u64)
+        let wrong: Vec<str> = []
+        while i + 1 < lines.len() {
+            let at = lines[i].find("\"")?
+            let data = std.bytes.of_str(std.json.decode<str>(lines[i][at..])?)
+            let head = lines[i][0..at].clone()
+            let got = ""
+            if head.starts_with("2") {
+                let times = head.split(" ")
+                got = if Cue.from_payload(std.text.parse_u64(times[1])?, std.text.parse_u64(times[2])?, data) is .Some(c) { "${shown(c)}\n" } else { "none\n" }
+            } else {
+                match try { if head.starts_with("0") { parse_srt(data)? } else { parse_webvtt(data)? } } {
+                    .Err(e) => got = if e == .TooLarge { "TooLarge\n" } else { "NotWebVtt\n" }
+                    .Ok(t) => {
+                        got = "${t.cues.len()} cues\n"
+                        for c in t.cues { got.push("${shown(c)}\n") }
+                        for c in t.cues { for ms in [c.start_ms, c.end_ms - 1, c.end_ms] { got.push("$ms: ${std.text.join([std.text.show(t.cues[k].start_ms) for k in t.active_at(ms)], " ")}\n") } }
+                    }
+                }
+            }
+            let want = ""
+            let from = i
+            i += 1
+            while !lines[i].is_empty() {
+                want.push("${lines[i]}\n")
+                i += 1
+            }
+            i += 1
+            if got != want { wrong.push("${lines[from]}\n$got") }
+            count += 1
+        }
+        assert wrong == [] && count == 420
+    }
+}
+
+fn plain(t: Track) -> Vec<(u64, u64, str)> { [(c.start_ms, c.end_ms, c.text()) for c in t.cues] }
+
+test "the samples, in every encoding" {
+    provide { std.sys.SystemFs } {
+        let srt = std.sys.Fs.read_text("subtitle/basic.srt")?
+        let want = [
+            (1000u64, 3500u64, "Good morning, everyone."), (4000, 6000, "The kettle is on\nand the toast is burning."), (5500, 8000, "Overlaps the cue above."), (12_000, 14_000, "Seven o'clock.")
+            (14_500, 15_000, "No blank line before this cue's index."), (20_000, 21_000, "42"), (3_723_004, 3_724_500, "Tom & Jerry <3")
+        ].to_vec()
+        let crlf = srt.replace("\n", "\r\n")
+        let (marked, le, be): (Vec<u8>, Vec<u8>, Vec<u8>) = ([0xef, 0xbb, 0xbf], [0xff, 0xfe], [0xfe, 0xff])
+        marked.push_bytes(std.bytes.of_str(crlf))
+        for b in std.bytes.of_str(srt) {
+            le.push_bytes([b, 0])
+            be.push_bytes([0, b])
+        }
+        for data in [std.bytes.of_str(srt), std.bytes.of_str(crlf), std.bytes.of_str(srt.replace("\n", "\r")), marked, le, be] { assert plain(parse_srt(data)?) == want }
+
+        let t = parse_webvtt(std.sys.Fs.read("subtitle/basic.vtt")?)?
+        assert plain(t) == [
+            (1000u64, 3500u64, "Hello there."), (4000, 6000, "Soft and loud\nsecond line coloured"), (6000, 7000, "Overlapping start"), (6500, 8000, "No blank line before this cue.")
+            (300_000, 302_000, "Five minutes in, with a timestamp tag."), (3_600_000, 3_601_000, "Hour form & entity\u{a0}ok.")
+        ].to_vec()
+        assert t.cues[1].lines[0] == [Span { text: "Soft ", italic: true }, Span { text: "and loud", italic: true, bold: true }].to_vec()
+    }
+}
+
+test "pairs, halves and bytes that are no text" {
+    let head = "00:01.0 --> 00:02.0\n"
+    for (tail, want) in [([0xd83du16, 0xde00].to_vec(), "😀"), ([0xd83du16].to_vec(), "\u{fffd}"), ([0xd83du16, 65].to_vec(), "\u{fffd}A"), ([0xde00u16, 65].to_vec(), "\u{fffd}A"), ([0xd83du16, 0xd83d, 0xde00].to_vec(), "\u{fffd}😀"), ([0xdc00u16, 0xdc00].to_vec(), "\u{fffd}\u{fffd}"), ([0xd83du16, 0xe000].to_vec(), "\u{fffd}\u{e000}"), ([0xdbffu16, 0xdfff, 0xe000, 0xd7ff].to_vec(), "\u{10ffff}\u{e000}\u{d7ff}")] {
+        let (le, be): (Vec<u8>, Vec<u8>) = ([0xff, 0xfe], [0xfe, 0xff])
+        for b in std.bytes.of_str(head) {
+            le.push_bytes([b, 0])
+            be.push_bytes([0, b])
+        }
+        for u in tail {
+            le.push_bytes([(u & 255).to_u8(), (u >> 8).to_u8()])
+            be.push_bytes([(u >> 8).to_u8(), (u & 255).to_u8()])
+        }
+        // Half a unit at the end is nothing.
+        be.push(65)
+        assert parse_srt(le)?.cues[0].text() == want && parse_srt(be)?.cues[0].text() == want
+    }
+    assert Cue.from_payload(0, 1, [65, 0xff, 66, 0xe2, 0x82]) is .Some(c) && c.text() == "A\u{fffd}B\u{fffd}"
+    let nothing: [Vec<u8>] = [[], [0xff], [0xff, 0xfe], [0xfe, 0xff, 0], [0xef, 0xbb], [0xef, 0xbb, 0xbf]]
+    for data in nothing {
+        assert parse_srt(data)?.cues.is_empty()
+        assert (try parse_webvtt(data)) is .Err(.NotWebVtt)
+    }
+}
+
+test "the most of everything" {
+    let big: Vec<u8> = Vec.filled(MAX_INPUT + 1, 'a')
+    assert (try parse_srt(big)) is .Err(.TooLarge) && (try parse_webvtt(big)) is .Err(.TooLarge)
+    assert parse_srt(big[0..MAX_INPUT])?.cues.is_empty()
+    let head = "00:00:00,000 --> 00:00:01,000\n"
+    assert parse_srt(std.bytes.of_str("$head${std.text.repeat("line\n", 500_000)}"))?.cues[0].lines.len() == 16
+    let deep = parse_srt(std.bytes.of_str("$head${std.text.repeat("<i><b><u>", 900)}x\n"))?
+    assert deep.cues[0].lines == [[Span { text: "x", italic: true, bold: true, underline: true }].to_vec()].to_vec()
+    assert parse_srt(std.bytes.of_str(std.text.repeat("<", 1_000_000)))?.cues.is_empty()
+    assert parse_srt(std.bytes.of_str(std.text.repeat("00:59 --> 01:00\nx\n", 100_002)))?.cues.len() == MAX_CUES
+    // What comes after is left out before the cues are sorted.
+    let late = parse_srt(std.bytes.of_str("${std.text.repeat("00:59 --> 01:00\nx\n\n", 100_000)}00:01 --> 00:02\nx\n"))?
+    assert late.cues.len() == MAX_CUES && late.cues[0].start_ms == 59_000
+    // 8 KiB of text: the line that goes over it and those after it are left out.
+    for (size, lines) in [(8190u64, 2u64), (8191, 1)] { assert parse_srt(std.bytes.of_str("$head${std.text.repeat("a", size)}\nbc\nd\n"))?.cues[0].lines.len() == lines }
+    assert Cue.from_payload(0, 1, std.bytes.of_str(std.text.repeat("a", 8193))) is .Some(c) && c.text().len() == 8192
+}
+
+fn cue(start_ms: u64, end_ms: u64) -> Cue { Cue { start_ms, end_ms, lines: [[Span { text: "x" }].to_vec()] } }
+
+test "what isn't a cue" {
+    for line in ["WEBVTT 00:01.000 --> 00:02.000", "WEBVTT\t00:01.000 --> 00:02.000"] { assert parse_webvtt(std.bytes.of_str("$line\nhi\n"))?.cues.is_empty() }
+    // Longer than an entity can be.
+    assert Cue.from_payload(0, 1, std.bytes.of_str("&#000000065;&#0000000065;")) is .Some(c) && c.text() == "A&#0000000065;"
+    for time in ["1:2:3:4", "::1", "1::2", "1:2:", ":1", "1:", "1", ":"] { assert parse_timestamp(time) is .None }
+    assert parse_timestamp(std.text.repeat(":", 1_000_000)) is .None
+    assert parse_timestamp("1:2:3") == .Some(3_723_000) && parse_timestamp("2:3.0049") == .Some(123_004)
+}
+
+test "a track from cues" {
+    let t = Track.new([cue(30, 40), cue(5, 5), cue(0, 10_000), cue(50, 60), cue(10, 25), cue(10, 20), Cue { start_ms: 1, end_ms: 9, lines: [] }])
+    assert [(c.start_ms, c.end_ms) for c in t.cues] == [(0u64, 10_000u64), (10, 20), (10, 25), (30, 40), (50, 60)].to_vec()
+    let shown: [(u64, Vec<u64>)] = [(9, [0]), (10, [0, 1, 2]), (20, [0, 2]), (25, [0]), (39, [0, 3]), (9999, [0]), (10_000, []), (std.u64.MAX, [])]
+    for (ms, want) in shown { assert t.active_at(ms) == want }
+    let many = Track.new(Vec.filled(MAX_CUES + 1, cue(1, 2)))
+    assert many.cues.len() == MAX_CUES
+    assert Track.new([]).active_at(0).is_empty()
+}

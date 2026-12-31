@@ -1,0 +1,53 @@
+/// The other half is `crates/subtitle/examples/subtitle.rs`.
+namespace compare.subtitle
+
+fn one(b: bool) -> str { if b { "1" } else { "0" } }
+
+fn show(mut o: std.bytes.Bytes, c: subtitle.Cue) {
+    o.push_str("${c.start_ms} ${c.end_ms}")
+    for line in c.lines {
+        o.push_str(" /")
+        for s in line { o.push_str(" ${one(s.italic)}${one(s.bold)}${one(s.underline)}[${s.text}]") }
+    }
+    o.push_str("\n")
+}
+
+/// `text FILE` or `time FILE`.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let list = compare.client.records(std.sys.Fs.read(args[1])?)
+        if args[0] == "time" {
+            let (start, n) = (std.perf.now_ns(), 0u64)
+            for d in list { if d[0] == 0 && (try subtitle.parse_srt(d[1..])) is .Ok(t) { n += t.cues().len() } }
+            std.sys.Stdio.write_out("$n cues in ${(std.perf.now_ns() - start) / 1000} us\n")?
+            return
+        }
+        let o = std.bytes.Bytes.new()
+        for d in list {
+            let kind = d[0]
+            if kind == 2 {
+                if subtitle.Cue.from_payload(d[1].to_u64(), d[2].to_u64(), d[3..]) is .Some(c) { show(mut o, c) } else { o.push_str("none\n") }
+                continue
+            }
+            let t = try { if kind == 0 { subtitle.parse_srt(d[1..])? } else { subtitle.parse_webvtt(d[1..])? } } catch {
+                e => {
+                    o.push_str(if e == .TooLarge { "TooLarge\n" } else { "NotWebVtt\n" })
+                    continue
+                }
+            }
+            let cues = t.cues()
+            let n = cues.len()
+            o.push_str("$n cues\n")
+            for c in cues { show(mut o, c) }
+            let i: u64 = 0
+            while i < n {
+                for ms in [cues[i].start_ms, cues[i].end_ms - 1, cues[i].end_ms] {
+                    o.push_str("$ms: ${std.text.join([std.text.show(cues[k].start_ms) for k in t.active_at(ms)], " ")}\n")
+                }
+                i += n / 40 + 1
+            }
+        }
+        std.sys.Stdio.write_out(o)?
+    }
+}

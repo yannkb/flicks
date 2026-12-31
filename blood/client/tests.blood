@@ -313,6 +313,9 @@ test "certificates of others need a name and an authority" {
             let trust = Trust { server: fake.key.public(), extra: root.clone() }
             assert probe("localhost:$port", trust)? == "Den"
             assert probe("localhost.:$port", trust)? == "Den"
+            // Without a key only the web counts, not this server's own.
+            assert (try probe("localhost:$port", Trust { server: Trust.web().server, extra: root.clone() })) is .Err(_)
+            assert (try probe("localhost:$port", Trust.web())) is .Err(.Tls { .. })
             assert (try probe("no-such-name.invalid:$port", trust)) is .Err(.Io { .. })
             assert (try probe("a_b..c:$port", trust)) is .Err(.BadAddress)
         }?
@@ -950,6 +953,23 @@ test "a body that stands still" {
             let took = now() - start
             assert took >= IDLE_NS && took < IDLE_NS + SECOND
         }?
+    }
+}
+
+test "an answer that may only take so long" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let fake = Fake.new()?
+        defer Fake.close(move fake)
+        // Late with its head, and with a body that never stands still.
+        for slow in [[(3000i64, "HTTP/1.1 200 OK\r\n\r\n")].to_vec(), [(0i64, "HTTP/1.1 200 OK\r\n\r\n"), (400, "a"), (400, "b"), (400, "c"), (400, "d")].to_vec()] {
+            fake.slow = slow.clone()
+            serve(fake) { port =>
+                let start = now()
+                let r = try send("127.0.0.1:$port", Trust { server: fake.key.public() }, Request { method: "GET", path: "/", within_ns: .Some(SECOND) }, 9, CONNECT_NS)
+                assert r is .Err(.Io { why }) && why.kind == .TimedOut
+                assert now() - start >= SECOND && now() - start < SECOND + SECOND / 3
+            }?
+        }
     }
 }
 
