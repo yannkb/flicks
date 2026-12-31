@@ -234,14 +234,14 @@ Different from Rust:
 | A shelf, 1,500 points a second | 721, 721 | 0 | 1.2, 2.0 ms |
 | The pointer over the tiles | 601, 601 | 0 | 1.1, 1.9 ms |
 
-A beat has 8.3 ms. The other run with this film lost 3 frames of 2,042. The film shows 24 pictures a second. At rest without a film nothing is drawn. The app takes 15 to 30% of one core and 375 MB, of which 113 MB are the posters it keeps to send. For comparison, Rust and Rune took 1.2 to 2.8 ms (p95) at 60 Hz on an M5 Max, for other motions (`docs/perf.md`, FLK-48).
+A beat has 8.3 ms. The other run with this film lost 3 frames of 2,041. The film shows 24 pictures a second. At rest without a film nothing is drawn. The app takes 15 to 30% of one core and 375 MB, of which 114 MB are the posters it keeps to send. For comparison, Rust and Rune took 1.2 to 2.8 ms (p95) at 60 Hz on an M5 Max, for other motions (`docs/perf.md`, FLK-48).
 
 Not measured: a real screen of 120 Hz, sound, typing in fields, VoiceOver.
 
-What `pkg/ui` lacks, also in 0.0.29, and what `trial` does instead:
+What `pkg/ui` 0.0.25 lacks, and what `trial` does instead. Only the second point is better in 0.0.29:
 
 - No container scrolls sideways: the app keeps the place of each shelf (`shelf`).
-- A window holds 256 pictures, Flicks in Rust keeps 400: send those near the screen and replace the ones far away. `trial` has 168 and replaces none.
+- A window holds 256 pictures (1,024 in 0.0.29), and Flicks in Rust keeps 400. `trial` has 168.
 - Tasks can't wake the window: while a film plays, the app looks every 4 ms, as the Rust app does.
 - Pictures from outside have 8 bits: HDR is turned into SDR first, as in Rust.
 - `pkg/ui` needs Blood's own package `gpu`, so ours is called `flicks_gpu`. `audio` will need another name too.
