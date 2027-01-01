@@ -29,6 +29,15 @@ test "speakers of ac3" {
     assert ac3_speakers(8, false) is .None
 }
 
+test "speakers of opus" {
+    let known = ["C ", "L R ", "L C R ", "L R Ls Rs ", "L C R Ls Rs ", "L C R Ls Rs Lfe ", "L C R Ls Rs Cb Lfe ", "L C R Ls Rs Lb Rb Lfe "]
+    for i in 0..8u64 {
+        assert names(opus_speakers(1, i + 1)) == known[i]
+        assert names(opus_speakers(0, i + 1)) == (if i < 2 { known[i] } else { "-" })
+    }
+    assert opus_speakers(1, 0) is .None && opus_speakers(1, 9) is .None && opus_speakers(2, 2) is .None && opus_speakers(255, 1) is .None
+}
+
 test "what goes where" {
     let surround: Vec<Speaker> = [.C, .L, .R, .Ls, .Rs, .Lfe]
     let g: f32 = 0.70710677
@@ -41,6 +50,7 @@ test "what goes where" {
     // One alone is never sent to one speaker only.
     assert matrix([.C], 6)[0..3] == [g, g, 0.0]
     assert matrix([.L, .R], 2) == [1.0, 0.0, 0.0, 1.0]
+    assert matrix([.C, .Lfe], 4) == [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
     assert matrix([.Cb, .Lb, .Rb, .Lc, .Rc], 2) == [0.5, g, 0.0, 1.0, 0.0, 0.5, 0.0, g, 0.0, 1.0]
     // The back centre has no speaker in 7.1, so all of it is mixed down.
     let wide = matrix([.C, .L, .R, .Ls, .Rs, .Cb, .Lfe], 8)
@@ -54,4 +64,172 @@ test "a frame is mixed" {
     let channels: Vec<Vec<f32>> = [[0.25, 0.5], [0.125, -0.5], [1.0, 0.0]]
     assert mixed(m, 0, channels, 0) == 0.25f32 + 0.70710677 && mixed(m, 1, channels, 0) == 0.125f32 + 0.70710677
     assert mixed(m, 0, channels, 1) == 0.5 && mixed(m, 1, channels, 1) == -0.5
+}
+
+// Made by `compare/sounds.py output`; the answers are those of Rust.
+test "outputs that Rust had as well" {
+    provide { std.sys.SystemFs, Device } {
+        let o = Output.silent(48000, 2)?
+        defer Output.close(move o)
+        let n = 0u64
+        for line in std.sys.Fs.read_text("sound/answers.txt")?.lines() {
+            let parts = line.split(" = ")
+            let got = o.obey(parts[0])?
+            n += 1
+            if got != parts[1] { assert "line $n: $line, got $got" == "" }
+        }
+        assert n > 500
+    }
+}
+
+/// The time in milliseconds that is heard at `now`.
+fn heard(mut o: Output, now: f64) -> f64 needs { Device } { std.f64.round((o.position_at(now) ?? -1.0) * 1e6) / 1e3 }
+
+test "the clock holds in a gap and at the end" {
+    provide { Device } {
+        let o = Output.silent(1000, 1)?
+        defer Output.close(move o)
+        let buffer: Vec<f32> = Vec.filled(10, 1.0)
+        assert o.position_at(0.0) is .None
+        o.push(5.0, 1000, [.L], [Vec.filled(25, 0.5)])?
+        assert o.queued() == 25_000_000
+        for i in 0..6u64 {
+            o.take(mut buffer, i.to_f64() * 0.01 + 0.005, 0.005)
+            assert o.queued() == 25_000_000 - std.num.min<u64>((i + 1) * 10, 25) * 1_000_000
+            for k in 0..10u64 {
+                let now = (i * 10 + k).to_f64() / 1000.0
+                // Until the first frame is heard, its time is given.
+                if now >= 0.005 { assert heard(mut o, now) == std.num.min<f64>(5000.0 + now * 1000.0 - 5.0, 5025.0) }
+            }
+        }
+        assert o.latency() == 5_000_000 && buffer[9] == 0.0
+        // What comes after a gap is heard a latency later, and the clock waits for it.
+        o.push(5.025, 1000, [.L], [Vec.filled(20, 0.5)])?
+        o.take(mut buffer, 0.065, 0.005)
+        assert heard(mut o, 0.061) == 5025.0 && heard(mut o, 0.065) == 5025.0 && heard(mut o, 0.07) == 5030.0
+        // Never back, even if the Mac's clock is.
+        assert heard(mut o, 0.067) == 5030.0
+    }
+}
+
+test "a pause holds the clock, and a jump in it too" {
+    provide { Device } {
+        let o = Output.silent(1000, 1)?
+        defer Output.close(move o)
+        let buffer: Vec<f32> = Vec.filled(10, 1.0)
+        o.push(5.0, 1000, [.L], [Vec.filled(100, 0.5)])?
+        o.take(mut buffer, 0.005, 0.005)
+        assert heard(mut o, 0.009) == 5004.0
+        o.pause_at(0.009)
+        for now in [0.010f64, 0.1, 1.0] {
+            // A call of the Mac that was on its way gets silence and leaves the queue.
+            o.take(mut buffer, now + 0.005, 0.005)
+            assert buffer[0] == 0.0 && heard(mut o, now) == 5004.0 && o.queued() == 90_000_000
+            o.pause_at(now)
+        }
+        o.play_at(1.0)
+        assert heard(mut o, 1.0) == 5004.0 && heard(mut o, 1.002) == 5006.0
+        o.play_at(1.5)
+        assert heard(mut o, 1.003) == 5007.0
+        o.pause_at(1.1)
+        o.clear()
+        assert o.position_at(1.1) is .None && o.queued() == 0
+        o.push(3.0, 1000, [.L], [Vec.filled(20, 0.5)])?
+        o.take(mut buffer, 2.005, 0.005)
+        assert o.position_at(2.0) is .None && o.queued() == 20_000_000
+        o.play_at(2.0)
+        o.take(mut buffer, 2.005, 0.005)
+        assert heard(mut o, 2.009) == 3004.0
+    }
+}
+
+test "the queue goes round and grows" {
+    provide { Device } {
+        // Room for 100 samples at first.
+        let o = Output.silent(50, 2)?
+        defer Output.close(move o)
+        let (put, got) = (0u64, 0u64)
+        for (more, less) in [(30u64, 10u64), (20, 25), (35, 17), (0, 5), (22, 40), (60, 7), (1, 0), (90, 100), (300, 20), (5, 400), (40, 33), (50, 60)] {
+            let channels: Vec<Vec<f32>> = [[(put + i).to_f32() for i in 0..more], [0.5 - (put + i).to_f32() for i in 0..more]]
+            o.push(0.0, 50, [.L, .R], channels)?
+            put += more
+            // An odd sample too many is left alone.
+            let out: Vec<f32> = Vec.filled(less * 2 + 1, 9.0)
+            o.take(mut out, 0.0, 0.0)
+            let there = std.num.min<u64>(less, put - got)
+            for i in 0..less { assert out[2 * i] == (if i < there { (got + i).to_f32() } else { 0.0 }) && out[2 * i + 1] == (if i < there { 0.5 - (got + i).to_f32() } else { 0.0 }) }
+            assert out[less * 2] == 0.0
+            got += there
+            assert o.queued() == (put - got) * 20_000_000
+        }
+    }
+}
+
+/// A tone of `hz` at half the full scale.
+fn tone(rate: u32, hz: f64, frames: u64) -> Vec<f32> { [(0.5 * std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / rate.to_f64())).to_f32() for i in 0..frames] }
+
+test "a tone keeps its shape at another rate" {
+    for (from, to, hz, most) in [(44100u32, 48000u32, 1000.0f64, 1e-4f64), (48000, 44100, 1000.0, 1e-4), (44100, 48000, 10000.0, 1e-4), (48000, 44100, 18000.0, 2e-3), (11025, 192000, 1000.0, 1e-4)] {
+        let out: Vec<f32> = []
+        let r = Resampler.new(from, to, 1)?
+        r.process(tone(from, hz, from.to_u64()), mut out)
+        assert out.len() + 32 * to.to_u64() / std.num.min<u32>(from, to).to_u64() + 8 > to.to_u64() && out.len() <= to.to_u64()
+        let off = 0.0f64
+        for i in to.to_u64() / 10..out.len() - to.to_u64() / 10 { off = std.num.max<f64>(off, (out[i].to_f64() - 0.5 * std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / to.to_f64())).abs()) }
+        assert off < most
+    }
+    // No place for 23 kHz in 44.1: nearly nothing is left of it.
+    let out: Vec<f32> = []
+    let r = Resampler.new(48000, 44100, 1)?
+    r.process(tone(48000, 23000.0, 48000), mut out)
+    for v in out[4410..out.len() - 4410] { assert v.abs() < 5e-5 }
+}
+
+test "in pieces, and again from the start" {
+    let input = tone(44100, 997.0, 6000)
+    let (whole, parts, again): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+    let r = Resampler.new(44100, 48000, 2)?
+    r.process(input, mut whole)
+    r.reset()
+    for i in 0..10u64 { r.process(input[i * 600..i * 600 + 600], mut parts) }
+    r.reset()
+    r.process(input, mut again)
+    assert whole.len() > 6000 && parts == whole && again == whole
+}
+
+test "rates that can't be" {
+    for (from, to, channels) in [(0u32, 48000u32, 2u64), (48000, 0, 2), (48000, 48001, 2), (48000, 44100, 9), (48000, 44100, 0)] { assert (try Resampler.new(from, to, channels)) is .Err(_) }
+}
+
+// Silence, so nobody hears it.
+test "the Mac's own output" {
+    provide { Device, std.sys.Clock.Live } {
+        let o = match move try Output.open() {
+            .Ok(o) => move o
+            .Err(e) => {
+                assert e == .NoDevice
+                return
+            }
+        }
+        defer Output.close(move o)
+        assert o.rate() >= 8000 && o.channels() >= 1 && o.position() is .None
+        o.push(10.0, 44100, [.C, .Lfe], [Vec.filled(44100, 0.0), Vec.filled(44100, 0.0)])?
+        let tries = 0u64
+        // The first time is given while the first frames are on their way.
+        while (o.position() ?? 0.0) <= 10.0 && tries < 200 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            tries += 1
+        }
+        let (from, at) = (o.position() ?? 0.0, std.perf.now_ns())
+        std.sys.Clock.sleep(std.time.millis(200))
+        let (now, took) = (o.position() ?? 0.0, (std.perf.now_ns() - at).to_f64() / 1e9)
+        assert from >= 10.0 && (now - from - took).abs() < 0.02 && o.latency() > 0 && o.queued() < 900_000_000
+        o.pause()?
+        let held = o.position()
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert o.position() == held
+        o.play()?
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert (o.position() ?? 0.0) > (held ?? 99.0)
+    }
 }

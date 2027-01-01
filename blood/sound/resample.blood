@@ -1,0 +1,134 @@
+/// Changes the rate of sound with a windowed sinc.
+///
+/// The rates are reduced to `up / down`. Frame `n` of the output is the input at time `n * down / up`, so both stay
+/// aligned, and there is one filter for each place between two input frames that comes up. What is above 0.91 of half
+/// the lower rate is cut off, and a filter spans 64 zeros of the sinc (Kaiser window, beta 9).
+namespace sound
+
+/// Half the length of a filter, in frames of the lower rate.
+priv const HALF: f64 = 32.0
+priv const CUTOFF: f64 = 0.91
+priv const BETA: f64 = 9.0
+/// Every pair of common rates from 8 to 192 kHz needs 2,560 filters at most.
+priv const MOST_FILTERS: u32 = 2560
+const MOST_CHANNELS: u64 = 8
+
+pub struct Resampler {
+    priv channels: u64
+    priv up: u64
+    priv down: u64
+    /// The length of a filter.
+    priv taps: u64
+    /// `up` of them, one after the other.
+    priv filters: Vec<f32>
+    /// The input that is still needed, frame after frame.
+    priv kept: Vec<f32>
+    /// Where the next output frame starts in it, and which filter it takes.
+    priv at: u64
+    priv filter: u64
+}
+
+pub fn Resampler.new(from: u32, to: u32, channels: u64) -> Resampler fails { Error } {
+    if from == 0 || to == 0 || channels == 0 || channels > MOST_CHANNELS { fail .Format { why: "resampler rate or channel count" } }
+    let (a, b) = (from, to)
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    let (up, down) = (to / a, from / a)
+    if up > MOST_FILTERS { fail .Format { why: "resampling ratio needs too many filter phases" } }
+    // Downwards, the filter gets longer.
+    let ratio = std.num.min<f64>(up.to_f64() / down.to_f64(), 1.0)
+    let cutoff = CUTOFF * ratio
+    let half = std.f64.ceil(HALF / ratio)
+    let taps = half.to_u64() * 2
+    let filters: Vec<f32> = Vec.with_capacity(up.to_u64() * taps)
+    let one: Vec<f64> = Vec.filled(taps, 0.0)
+    for p in 0..up {
+        let sum = 0.0f64
+        for k in 0..taps {
+            // From the time of the output frame to this input frame.
+            let u = p.to_f64() / up.to_f64() + (half - 1.0) - k.to_f64()
+            one[k] = cutoff * sinc(cutoff * u) * kaiser(u / half)
+            sum += one[k]
+        }
+        // A constant stays as it is.
+        for h in one { filters.push((h / sum).to_f32()) }
+    }
+    let r = Resampler { channels, up: up.to_u64(), down: down.to_u64(), taps, filters, kept: [], at: 0, filter: 0 }
+    r.reset()
+    r
+}
+
+/// Forgets what came before: the next frame is the first one.
+pub fn Resampler.reset(mut r: Resampler) {
+    // Silence, so that the first output frame lies on the first input frame.
+    r.kept = Vec.filled((r.taps / 2 - 1) * r.channels, 0.0)
+    r.at = 0
+    r.filter = 0
+}
+
+/// Adds to `out` the frames that `input` completes. They come 32 frames of the lower rate late.
+pub fn Resampler.process(mut r: Resampler, input: [f32], mut out: Vec<f32>) {
+    let n = r.channels
+    for v in input[..input.len() - input.len() % n] { r.kept.push(v) }
+    let frames = r.kept.len() / n
+    while r.at + r.taps <= frames {
+        let h = r.filters[r.filter * r.taps..(r.filter + 1) * r.taps]
+        let window = r.kept[r.at * n..(r.at + r.taps) * n]
+        if n == 2 {
+            let (left, right) = pair(window, h)
+            out.push(left)
+            out.push(right)
+        } else {
+            for c in 0..n {
+                let sum: f32 = 0.0
+                for k in 0..h.len() { sum += h[k] * window[k * n + c] }
+                out.push(sum)
+            }
+        }
+        r.filter += r.down
+        r.at += r.filter / r.up
+        r.filter %= r.up
+    }
+    let used = std.num.min<u64>(r.at, frames)
+    let left = r.kept.len() - used * n
+    std.slice.copy_within(mut r.kept, 0, used * n, left)
+    r.kept.truncate(left)
+    r.at -= used
+}
+
+@inline
+priv fn pair(window: [f32], h: [f32]) -> (f32, f32) {
+    let (left, right): (f32, f32) = (0.0, 0.0)
+    for k in 0..h.len() {
+        left += h[k] * window[2 * k]
+        right += h[k] * window[2 * k + 1]
+    }
+    (left, right)
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-12 { return 1.0 }
+    let y = std.f64.PI * x
+    std.f64.sin(y) / y
+}
+
+/// The window at `x`, from -1 to 1.
+priv fn kaiser(x: f64) -> f64 {
+    if x.abs() > 1.0 { return 0.0 }
+    bessel(BETA * std.f64.sqrt(1.0 - x * x)) / bessel(BETA)
+}
+
+/// The modified Bessel function of order 0.
+priv fn bessel(x: f64) -> f64 {
+    let (sum, term) = (1.0f64, 1.0f64)
+    for k in 1..50u64 {
+        let y = x / (2.0 * k.to_f64())
+        term *= y * y
+        sum += term
+        if term < sum * 1e-17 { break }
+    }
+    sum
+}

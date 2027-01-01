@@ -64,6 +64,22 @@ pub fn ac3_speakers(mode: u8, has_lfe: bool) -> Option<Vec<Speaker>> {
     .Some(front)
 }
 
+/// The order in which `opus` gives the channels, for the mapping family of a head (RFC 7845, 5.1.1).
+pub fn opus_speakers(family: u8, channels: u64) -> Option<Vec<Speaker>> {
+    if family > 1 || family == 0 && channels > 2 { return .None }
+    .Some(match channels {
+        1 => [.C]
+        2 => [.L, .R]
+        3 => [.L, .C, .R]
+        4 => [.L, .R, .Ls, .Rs]
+        5 => [.L, .C, .R, .Ls, .Rs]
+        6 => [.L, .C, .R, .Ls, .Rs, .Lfe]
+        7 => [.L, .C, .R, .Ls, .Rs, .Cb, .Lfe]
+        8 => [.L, .C, .R, .Ls, .Rs, .Lb, .Rb, .Lfe]
+        _ => return .None
+    })
+}
+
 /// -3 dB.
 priv const HALF_POWER: f32 = 0.70710677
 

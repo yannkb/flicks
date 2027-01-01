@@ -1,0 +1,210 @@
+/// Plays sound on the Mac's output, and says which moment of it is heard, so that a film can follow it. The queue and
+/// the clock that the Mac's own thread uses are in `native/output.c`.
+namespace sound
+
+@derive(Eq, Show)
+pub enum Error {
+    NoDevice
+    Device { why: str }
+    Format { why: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoDevice => "no output device"
+        .Device { why } => "audio device: $why"
+        .Format { why } => "unsupported audio format: $why"
+    }
+}
+
+/// Where a call failed, as a place in `STEPS`, and the number the Mac gave.
+@repr(C) @derive(Copy)
+struct Fail { step: i32 = 0, status: i32 = 0 }
+
+@repr(C) @derive(Copy)
+struct State {
+    queued: u64 = 0
+    played: u64 = 0
+    clock_frame: u64 = 0
+    clock_at: f64 = 0.0
+    paused_at: f64 = 0.0
+    latency: f64 = 0.0
+    has_clock: i32 = 0
+    paused: i32 = 0
+}
+
+pub shareable extern service Device {
+    fn now() -> f64 = "sd_now"
+    fn open(mut rate: u32, mut channels: u32, mut fail_at: Fail) -> u64 = "sd_open"
+    fn queue(rate: u32, channels: u32) -> u64 = "sd_queue"
+    fn fill(output: u64, mut out: [f32], playback: f64, latency: f64) = "sd_fill"
+    fn push(output: u64, samples: [f32]) -> i32 = "sd_push"
+    fn state(output: u64, mut out: State) = "sd_state"
+    fn clear(output: u64) = "sd_clear"
+    fn run(output: u64, on: i32) -> i32 = "sd_run"
+    fn pause(output: u64, now: f64) = "sd_pause"
+    fn play(output: u64, now: f64) = "sd_play"
+    fn close(output: u64) = "sd_close"
+}
+
+priv const STEPS: [str; 7] = ["no default device", "the device's format", "no output unit", "setting the format", "setting the callback", "initializing", "starting"]
+
+pub linear struct Output {
+    priv handle: u64
+    priv rate: u32
+    priv channels: u64
+    /// What the sound that comes is like, none at first and after `clear`.
+    priv source: Option<Source>
+    /// Where each push starts: the frame of the device, and the time it was given.
+    priv starts: std.VecDeque<(f64, f64)>
+    /// The last frame that was said to be heard. After a gap, new frames are heard a latency after they were handed
+    /// over, and the clock must not step back.
+    priv heard: f64
+    priv mixed: Vec<f32>
+    priv resampled: Vec<f32>
+}
+
+priv struct Source {
+    rate: u32
+    speakers: Vec<Speaker>
+    matrix: Vec<f32>
+    /// None when the device has the same rate.
+    resampler: Option<Resampler>
+    /// The device's frame for the first one, and how many came since.
+    base: f64
+    frames: u64
+}
+
+/// Opens the output chosen in the system's settings, at its own rate and with its own channels, and starts it. It plays
+/// silence until something comes.
+pub fn Output.open() -> Output needs { Device } fails { Error } {
+    let (rate, channels, at) = (0u32, 0u32, Fail {})
+    let handle = Device.open(mut rate, mut channels, mut at)
+    if handle == 0 {
+        if at.step == 0 { fail .NoDevice }
+        if at.step == 1 && at.status == 0 { fail .Format { why: "device reports no channels or rate" } }
+        fail .Device { why: "${STEPS[at.step.to_u64()]} (${at.status})" }
+    }
+    Output.around(handle, rate, channels)
+}
+
+/// Without a device: a test takes the sound out with `take`.
+pub fn Output.silent(rate: u32, channels: u32) -> Output needs { Device } fails { Error } {
+    let handle = Device.queue(rate, channels)
+    if handle == 0 { fail .Device { why: "no memory" } }
+    Output.around(handle, rate, channels)
+}
+
+priv fn Output.around(handle: u64, rate: u32, channels: u32) -> Output {
+    Output { handle, rate, channels: channels.to_u64(), source: .None, starts: std.VecDeque.new(), heard: 0.0, mixed: [], resampled: [] }
+}
+
+/// As the Mac's thread does: fills `out`, which is heard at `playback`, `latency` seconds from now.
+pub fn Output.take(o: Output, mut out: [f32], playback: f64, latency: f64) needs { Device } { Device.fill(o.handle, mut out, playback, latency) }
+
+pub fn Output.close(move o: Output) needs { Device } {
+    let Output { handle, .. } = move o
+    Device.close(handle)
+}
+
+pub fn Output.rate(o: Output) -> u32 { o.rate }
+
+pub fn Output.channels(o: Output) -> u64 { o.channels }
+
+priv fn Output.state(o: Output) -> State needs { Device } {
+    let s = State {}
+    Device.state(o.handle, mut s)
+    s
+}
+
+/// Queues `channels`, which are those of `speakers`, for the time `pts` in seconds. They are mixed for the device and
+/// get its rate. With another rate or other speakers a new conversion starts, and the last 0.7 ms before it are lost.
+pub fn Output.push(mut o: Output, pts: f64, rate: u32, speakers: [Speaker], channels: [Vec<f32>]) needs { Device } fails { Error } {
+    let n = speakers.len()
+    if n == 0 || n > MOST_CHANNELS || channels.len() != n || !std.f64.is_finite(pts) || (channels.any { c => c.len() != channels[0].len() }) { fail .Format { why: "push: bad layout or sample count" } }
+    let to = std.num.min<u64>(o.channels, MOST_CHANNELS)
+    let s = o.state()
+    let same = o.source is .Some(now) && now.rate == rate && now.speakers[..] == speakers
+    if !same {
+        let resampler: Option<Resampler> = if rate == o.rate { .None } else { .Some(Resampler.new(rate, o.rate, to)?) }
+        o.source = .Some(Source { rate, speakers: speakers.to_vec(), matrix: matrix(speakers, to), resampler, base: s.played.to_f64() + (s.queued / o.channels).to_f64(), frames: 0 })
+    }
+    let Option.Some(from) = std.mem.take(mut o.source) else { return }
+    let frames = channels[0].len()
+    o.mixed.clear()
+    for i in 0..frames { for row in 0..to { o.mixed.push(mixed(from.matrix, row, channels, i)) } }
+    let start = from.base + from.frames.to_f64() * (o.rate.to_f64() / rate.to_f64())
+    from.frames += frames
+    if std.mem.take(mut from.resampler) is .Some(r) {
+        o.resampled.clear()
+        r.process(o.mixed, mut o.resampled)
+        std.mem.swap(mut o.mixed, mut o.resampled)
+        from.resampler = .Some(r)
+    }
+    o.source = .Some(from)
+    if o.channels > to {
+        let wide: Vec<f32> = Vec.filled(o.mixed.len() / to * o.channels, 0.0)
+        for i in 0..o.mixed.len() { wide[i / to * o.channels + i % to] = o.mixed[i] }
+        o.mixed = wide
+    }
+    if Device.push(o.handle, o.mixed) == 0 { fail .Device { why: "no memory" } }
+    o.starts.push_back((start, pts))
+    // A second of what was played is kept.
+    let behind = s.played.to_f64() - o.rate.to_f64()
+    while (o.starts.get(1) is .Some(next) && next.0 < behind) { let _ = o.starts.pop_front() }
+}
+
+/// The time, in seconds, of the sound that leaves the device now. None before the first of it, also after `clear`. Until
+/// then it never goes back, and it stops at the last frame.
+pub fn Output.position(mut o: Output) -> Option<f64> needs { Device } { o.position_at(Device.now()) }
+
+/// The same when the Mac's clock says `now`.
+pub fn Output.position_at(mut o: Output, now: f64) -> Option<f64> needs { Device } {
+    let s = o.state()
+    if s.has_clock == 0 { return .None }
+    let at = if s.paused != 0 { s.paused_at } else { now }
+    let rate = o.rate.to_f64()
+    // Between two calls of the Mac the frames go by at their rate, up to the last one handed over.
+    let frame = s.clock_frame.to_f64() + (at - s.clock_at) * rate
+    frame = std.num.max<f64>(std.num.min<f64>(frame, s.played.to_f64()), o.heard)
+    o.heard = frame
+    let i = o.starts.len()
+    while i > 0 {
+        i -= 1
+        if o.starts.get(i) is .Some(s) && s.0 <= frame { return .Some(s.1 + (frame - s.0) / rate) }
+    }
+    .None
+}
+
+/// How long the sound takes that the device doesn't have yet, in nanoseconds. Keep it at about 0.3 s: that is how long a
+/// change takes to be heard.
+pub fn Output.queued(o: Output) -> u64 needs { Device } { (o.state().queued / o.channels).saturating_mul(1_000_000_000) / o.rate.to_u64() }
+
+/// From the moment the device gets a frame until it is heard, in nanoseconds, as the Mac says.
+pub fn Output.latency(o: Output) -> u64 needs { Device } { std.f64.round(o.state().latency * 1e9).to_u64() }
+
+/// Stops the device. The queue and the clock stay as they are until `play`.
+pub fn Output.pause(o: Output) needs { Device } fails { Error } {
+    let status = Device.run(o.handle, 0)
+    if status != 0 { fail .Device { why: "stopping ($status)" } }
+    o.pause_at(Device.now())
+}
+
+/// The clock stands still from `now` on, whatever the device does.
+pub fn Output.pause_at(o: Output, now: f64) needs { Device } { Device.pause(o.handle, now) }
+
+pub fn Output.play(o: Output) needs { Device } fails { Error } {
+    let status = Device.run(o.handle, 1)
+    if status != 0 { fail .Device { why: "starting ($status)" } }
+    o.play_at(Device.now())
+}
+
+pub fn Output.play_at(o: Output, now: f64) needs { Device } { Device.play(o.handle, now) }
+
+/// Forgets the queue, the clock and the conversion, as after a jump in the film. A pause goes on.
+pub fn Output.clear(mut o: Output) needs { Device } {
+    Device.clear(o.handle)
+    o.source = .None
+    o.starts.clear()
+    o.heard = 0.0
+}

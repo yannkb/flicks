@@ -972,5 +972,29 @@ def opus(out, seed, count, files):
             o.write(record(2, box if r.randrange(2) else damage(r, box)))
 
 
+# What to do with an output: pushes of all kinds, and the Mac taking buffers meanwhile.
+def output(out, seed, count, most=3000):
+    r = random.Random(seed); f = open(out, "w"); rates = [8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000]
+    for _ in range(count):
+        rate = r.choice(rates + [44100, 48000] * 4 + [48001, 700]); wide = r.choice([1, 2, 2, 2, 4, 6, 8, 10]); f.write(f"open {rate} {wide}\n")
+        now = r.choice([0.0, r.uniform(0, 1e5)]); pts = r.choice([0.0, r.uniform(0, 9000)]); delay = r.uniform(0, .1); layout, source = "LR", 48000; buffer = r.choice([64, 480, 512, 1024])
+        for _ in range(r.randrange(5, 60)):
+            k = r.random()
+            if r.random() < .08: layout = "".join(r.sample("LRCFlrbBcyz", r.randrange(1, 9))) if r.random() < .7 else r.choice(["", "LRCFlrbBc", "LRCFlr", "C"])
+            if r.random() < .08: source = r.choice(rates + [rate] * 6 + [0, 44099, 1000000])
+            if k < .35:
+                n = r.choice([0, 1, 31, 32, 33, 1024, 1536, r.randrange(most)])
+                f.write(f"push {r.choice(['nan', 'inf']) if r.random() < .01 else repr(pts)} {source} {layout} {n} {r.getrandbits(32)}\n"); pts += n / max(source, 1)
+                if r.random() < .05: pts = r.uniform(0, 9000)
+            elif k < .65:
+                n = buffer * wide if r.random() < .95 else r.randrange(5000)
+                f.write(f"fill {n} {now + delay!r} {delay!r}\n"); now += n / wide / rate
+            elif k < .9: f.write(f"at {now + r.uniform(-.01, .05)!r}\n")
+            elif k < .93: f.write(f"pause {now!r}\n"); now += r.choice([0, r.uniform(0, 3)])
+            elif k < .98: f.write(f"play {now!r}\n")
+            else: f.write("clear\n")
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "output": output(sys.argv[2], *map(int, sys.argv[3:])); sys.exit()
     {"aac": aac, "ac3": ac3, "opus": opus}[sys.argv[1]](sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])

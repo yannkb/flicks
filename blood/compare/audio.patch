@@ -1,0 +1,128 @@
+diff --git a/crates/audio/examples/audio.rs b/crates/audio/examples/audio.rs
+new file mode 100644
+index 0000000..34c0692
+--- /dev/null
++++ b/crates/audio/examples/audio.rs
+@@ -0,0 +1,48 @@
++//! The other half of `blood/compare/sound.blood`. Needs `Output::silent` of `blood/compare/audio.patch`.
++use flicks_audio::{Channel, Output};
++use std::fmt::Write;
++
++fn main() {
++    use Channel::*;
++    const SPEAKERS: [Channel; 11] = [L, R, C, Lfe, Ls, Rs, Lb, Rb, Cb, Lc, Rc];
++    let text = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
++    let mut out = String::new();
++    let mut o = Output::silent(48000, 2);
++    for line in text.lines() {
++        let w: Vec<&str> = line.split(' ').collect();
++        let n = |i: usize| w[i].parse::<f64>().unwrap_or(0.0);
++        match w[0] {
++            "open" => o = Output::silent(n(1) as u32, n(2) as usize),
++            "push" => {
++                let layout: Vec<Channel> =
++                    w[3].chars().filter_map(|c| "LRCFlrbBcyz".find(c)).map(|i| SPEAKERS[i]).collect();
++                let mut seed = n(5) as u32;
++                let samples: Vec<f32> = (0..n(4) as usize * layout.len())
++                    .map(|_| {
++                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++                        (seed >> 8) as f32 / 8388608.0 - 1.0
++                    })
++                    .collect();
++                match o.push(n(1), n(2) as u32, &layout, &samples) {
++                    Ok(()) => out.push_str("ok"),
++                    Err(e) => write!(out, "{e}").unwrap(),
++                }
++            }
++            "fill" => {
++                let mut d = vec![1.0; n(1) as usize];
++                o.take(&mut d, n(2), n(3));
++                let h = d.iter().fold(7u32, |h, v: &f32| h.wrapping_mul(31).wrapping_add(v.to_bits()));
++                write!(out, "{h}").unwrap();
++            }
++            "at" => match o.position_at(n(1)) {
++                Some(t) => write!(out, "{}", t.to_bits()).unwrap(),
++                None => out.push('-'),
++            },
++            "pause" => o.pause_at(n(1)),
++            "play" => o.play_at(n(1)),
++            _ => o.clear(),
++        }
++        writeln!(out, " {} {}", o.queued().as_nanos(), o.latency().as_nanos()).unwrap();
++    }
++    print!("{out}");
++}
+diff --git a/crates/audio/src/output.rs b/crates/audio/src/output.rs
+index 3f01545..6bd207d 100644
+--- a/crates/audio/src/output.rs
++++ b/crates/audio/src/output.rs
+@@ -139,6 +139,33 @@ impl Output {
+         Ok(Output { stream, shared, rate, channels, source: None, scratch: Vec::new(), resampled: Vec::new() })
+     }
+ 
++    /// Without a device, for the comparison with Blood (`blood/compare/sound.blood`).
++    #[cfg(target_os = "macos")]
++    pub fn silent(rate: u32, channels: usize) -> Output {
++        let shared = Arc::new(Mutex::new(Queue::default()));
++        Output {
++            stream: Stream(None),
++            shared,
++            rate,
++            channels,
++            source: None,
++            scratch: Vec::new(),
++            resampled: Vec::new(),
++        }
++    }
++    pub fn take(&self, data: &mut [f32], playback: f64, latency: f64) {
++        self.shared.lock().unwrap().fill(data, self.channels, playback, Duration::from_secs_f64(latency));
++    }
++    pub fn position_at(&self, now: f64) -> Option<f64> {
++        self.shared.lock().unwrap().position(now, self.rate)
++    }
++    pub fn pause_at(&self, now: f64) {
++        self.shared.lock().unwrap().pause(now);
++    }
++    pub fn play_at(&self, now: f64) {
++        self.shared.lock().unwrap().play(now);
++    }
++
+     /// Device sample rate.
+     pub fn rate(&self) -> u32 {
+         self.rate
+@@ -241,7 +268,7 @@ impl Output {
+ }
+ 
+ #[cfg(target_os = "macos")]
+-struct Stream(cpal::Stream);
++struct Stream(Option<cpal::Stream>);
+ 
+ #[cfg(target_os = "macos")]
+ impl Stream {
+@@ -272,22 +299,22 @@ impl Stream {
+         // CoreAudio converts f32 to whatever the hardware takes.
+         let stream = device.build_output_stream::<f32, _, _>(config, callback, |_| {}, None).map_err(Error::device)?;
+         stream.play().map_err(Error::device)?;
+-        Ok((Stream(stream), rate, channels))
++        Ok((Stream(Some(stream)), rate, channels))
+     }
+ 
+     fn now(&self) -> f64 {
+         use cpal::traits::StreamTrait;
+-        seconds(self.0.now())
++        self.0.as_ref().map_or(0.0, |s| seconds(s.now()))
+     }
+ 
+     fn pause(&self) -> Result<(), Error> {
+         use cpal::traits::StreamTrait;
+-        self.0.pause().map_err(Error::device)
++        self.0.as_ref().map_or(Ok(()), |s| s.pause().map_err(Error::device))
+     }
+ 
+     fn play(&self) -> Result<(), Error> {
+         use cpal::traits::StreamTrait;
+-        self.0.play().map_err(Error::device)
++        self.0.as_ref().map_or(Ok(()), |s| s.play().map_err(Error::device))
+     }
+ }
+ 

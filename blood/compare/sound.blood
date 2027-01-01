@@ -1,0 +1,13 @@
+/// `FILE`: one line for each thing to do with an output. The other half is in `compare/audio.patch`, which opens
+/// `crates/audio` for it and adds `examples/audio.rs`.
+namespace compare.sound
+
+pub fn main() fails { std.sys.IoError, std.Malformed, sound.Error } {
+    provide { std.sys.Host, sound.Device } {
+        let out = std.bytes.Bytes.new()
+        let o = sound.Output.silent(48000, 2)?
+        defer sound.Output.close(move o)
+        for line in std.sys.Fs.read_text(std.os.args()[0])?.lines() { out.push_str("${o.obey(line)?}\n") }
+        std.sys.Stdio.write_out(out)?
+    }
+}

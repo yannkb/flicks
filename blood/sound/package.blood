@@ -1,6 +1,15 @@
-/// Where the speakers are in each decoder's output, and how they are mixed for a device. Ported from `crates/audio`, whose
-/// rights stay with Anomaly.
+/// Where the speakers are in each decoder's output, how they are mixed for a device, and the Mac's output. Ported from
+/// `crates/audio`, whose rights stay with Anomaly.
 Package {
     name: "sound"
     caps: []
+    test_caps: [.Clock, .Env, .Fs]
+    ffi: Ffi {
+        symbols: ["sd_*"]
+        macos: Link {
+            c_sources: ["native/output.c"]
+            c_flags: ["-O2", "-Wall", "-Wextra", "-Wno-multichar"]
+            frameworks: ["AudioToolbox", "CoreAudio"]
+        }
+    }
 }

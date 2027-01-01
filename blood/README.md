@@ -27,7 +27,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`flicks.main`), tested on macOS. On Linux, `server` can't encode yet |
-| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface". Of `audio`, the speakers and the mix are done (`sound`) |
+| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface". `audio` is done (`sound`) |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
 
 ## Measured
@@ -286,7 +286,16 @@ Different from Rust:
 
 `compare/requests.py` runs both servers, and `compare/record.py` writes down what Rust answers.
 
-The speakers and the mix (`sound`): the tests notice all breaks that change the output.
+Sound output (`sound`, 01/01/2027), against the same functions in Rust, with a made-up device in place of the Mac's:
+
+- 9,000 outputs of 1 to 10 channels and 8 to 192 kHz, with pushes, buffers taken, pauses and jumps in any order, give the same samples, bit for bit, and the same times.
+- 10 minutes of stereo at 44.1 kHz for a device of 48 kHz take 1.7 s (Rust 9.6).
+- On the Mac's own output both say the same rate, channels and latency. The tests play silence there and check that the clock follows.
+- Of 450 breaks on purpose, the tests miss those that change nothing and those that only show when a device fails or is changed.
+
+Differences on purpose: the format of the device itself isn't set, only asked for, and its latency is asked for again once a second instead of when the device changes. Rust stops the sound when there is no device left; here the Mac does, and starts it again (not tried).
+
+Kept from Rust: a file that gives a rate such as 16,777,200 Hz makes filters of up to 57 million numbers, which takes seconds.
 
 ## The interface
 `trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):

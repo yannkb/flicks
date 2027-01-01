@@ -12,7 +12,7 @@ Package {
         Dep { name: "av1", source: .Path { path: "../av1" }, caps: [] }
         Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }
         Dep { name: "ac3", source: .Path { path: "../ac3" }, caps: [] }
-        Dep { name: "sound", source: .Path { path: "../sound" }, caps: [] }
+        Dep { name: "sound", source: .Path { path: "../sound" }, caps: [], allow_ffi: true }
         Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }
         Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }
         Dep { name: "metadata", source: .Path { path: "../metadata" }, caps: [], allow_ffi: true }

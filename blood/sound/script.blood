@@ -1,0 +1,48 @@
+/// An output that obeys lines of text, so that the tests and `compare` can ask it the same as the one in Rust.
+namespace sound
+
+/// The speakers as letters.
+const LETTERS: str = "LRCFlrbBcyz"
+
+const SPEAKERS: [Speaker; 11] = [.L, .R, .C, .Lfe, .Ls, .Rs, .Lb, .Rb, .Cb, .Lc, .Rc]
+
+@overflow(wrap)
+fn noise(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    (seed >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+fn hash(d: [f32]) -> u32 {
+    let s: u32 = 7
+    for v in d { s = s.wrapping_mul(31).wrapping_add(v.to_bits()) }
+    s
+}
+
+fn number(t: str) -> f64 { std.num.parse_f64(t) ?? 0.0 }
+
+/// Does what a line says and gives the result.
+pub fn Output.obey(mut o: Output, line: str) -> str needs { Device } fails { Error } {
+    let w: Vec<str> = [x.clone() for x in line.split(" ")]
+    let out = ""
+    match w[0] {
+        "open" => Output.close(std.mem.replace(mut o, move Output.silent(number(w[1]).to_u32(), number(w[2]).to_u32())?))
+        "push" => {
+            let speakers: Vec<Speaker> = []
+            for i in 0..w[3].len() { if (try LETTERS.find(w[3][i..i + 1])) is .Ok(k) { speakers.push(SPEAKERS[k]) } }
+            let (frames, seed) = (number(w[4]).to_u64(), number(w[5]).to_u32())
+            let channels: Vec<Vec<f32>> = [Vec.filled(frames, 0.0f32) for _ in speakers]
+            for i in 0..frames { for c in 0..channels.len() { channels[c][i] = noise(mut seed) } }
+            out = match try o.push(number(w[1]), number(w[2]).to_u32(), speakers, channels) { .Ok(_) => "ok", .Err(e) => e.message() }
+        }
+        "fill" => {
+            let d: Vec<f32> = Vec.filled(number(w[1]).to_u64(), 1.0)
+            o.take(mut d, number(w[2]), number(w[3]))
+            out = "${hash(d)}"
+        }
+        "at" => if o.position_at(number(w[1])) is .Some(t) { out = "${t.to_bits()}" } else { out = "-" }
+        "pause" => o.pause_at(number(w[1]))
+        "play" => o.play_at(number(w[1]))
+        _ => o.clear()
+    }
+    "$out ${o.queued()} ${o.latency()}"
+}
