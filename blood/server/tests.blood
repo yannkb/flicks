@@ -972,7 +972,7 @@ test "old pictures and uploads go" {
                 std.sys.Fs.write("$dir/lib/${d.path}", std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard)?)?
             }
             // Takes what it is asked, and answers for two of the three films.
-            std.sys.Fs.write("$dir/worker", std.bytes.of_str("#!/bin/sh\nread -r job\necho \"$$FLICKS_TMDB_KEY $$1 $$(ps -o nice= -p $$$$) $$job\" >> $dir/asked\nout=$${job##*output\\\":\\\"}; out=$${out%%\\\"*}\ntouch $${out%.jpg}.part\ncase \"$$job\" in *b.mp4*) exit 1;; esac\necho picture > $$out\n"))?
+            std.sys.Fs.write("$dir/worker", std.bytes.of_str("#!/bin/sh\nread -r job\necho \"$$FLICKS_TMDB_KEY $$1 $$([ $$(ps -o nice= -p $$$$) -ge 19 ] && echo low) $$job\" >> $dir/asked\nout=$${job##*output\\\":\\\"}; out=$${out%%\\\"*}\ntouch $${out%.jpg}.part\ncase \"$$job\" in *b.mp4*) exit 1;; esac\necho picture > $$out\n"))?
             let _ = std.sys.Process.run_status(std.sys.Command { program: "/bin/chmod", args: ["755", "$dir/worker"], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10 * SECOND })?
             std.sys.Fs.make_dir_all("$dir/data/artwork")?
             let art = "$dir/data/artwork"
@@ -1000,7 +1000,7 @@ test "old pictures and uploads go" {
             let films = std.text.split(asked, "\n")
             assert films.len() == 4
             for (i, name, times) in [(0u64, "a.mkv", "2000,2400,1000,2600"), (1, "b.mp4", "0,0,0,0"), (2, "c.mp4", "0,0,0,0")] {
-                assert films[i].starts_with(" --still-worker 19 {\"root\":\"$dir/lib\",\"path\":\"$dir/lib/$name\",\"size\":")
+                assert films[i].starts_with(" --still-worker low {\"root\":\"$dir/lib\",\"path\":\"$dir/lib/$name\",\"size\":")
                 assert films[i].contains(",\"times\":[$times],\"output\":\"$art/still-v2-")
             }
             let all = std.sys.Fs.list(art)?
