@@ -28,7 +28,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`flicks.main`), tested on macOS. On Linux, `server` can't encode yet |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | done for macOS: `audio` is `sound`, `ui` is `screens`. What only eyes and ears can judge is left, see "The app" |
-| 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
+| 9 | `core`, `net`, `store`: the heart of a password manager, which nothing in Flicks uses | 9,121 | no | not ported (01/01/2027). They go with the rest of Rust and stay in the history of git. `net` speaks iroh, which `anomalyco/blood-p2p` replaces with another protocol |
 
 ## Measured
 Apple silicon, 60 MB of random bytes, median of 5 runs, Blood against Rust (28/12/2026):
