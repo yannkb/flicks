@@ -27,7 +27,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
 | 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`flicks.main`), tested on macOS. On Linux, `server` can't encode yet |
-| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface". `audio` is done (`sound`) |
+| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | done for macOS: `audio` is `sound`, `ui` is `screens`. What only eyes and ears can judge is left, see "The app" |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
 
 ## Measured
@@ -297,6 +297,27 @@ Differences on purpose: the format of the device itself isn't set, only asked fo
 
 Kept from Rust: a file that gives a rate such as 16,777,200 Hz makes filters of up to 57 million numbers, which takes seconds.
 
+Playing films (`player`, 01/01/2027), against the same functions in Rust. A script plays, pauses, seeks and chooses tracks at made-up times, and both tell the sound that waits, the picture to show, its samples, the position and the subtitles of each step:
+
+- 1,500 plays of 35 films as they are and 11,500 of damaged ones, decoded here: the same answers.
+- 500 plays decoded by the Mac, which answers when it wants: 27 differ, by a picture that comes one step earlier or later. Rust against itself differs in 23 and Blood against itself in 13.
+- 1,320 plays from a server that refuses, cuts off, swaps or damages parts: the same. An earlier run found that the port waited 60 seconds after a part had failed.
+- 80,000 playlists, good and damaged, and the sizes chosen for 80,000 made-up moments of a network: the same.
+- 200 seconds of 1080p by the clock, over a network that gives 20, 8, 3, 8 and 20 Mbit/s: both change the size of the picture at the same times, never wait and leave nothing out. `next` takes 8 us at most in 99 of 100 calls (Rust 6), and never more than 0.06 ms (Rust 0.09).
+- 29 seconds of 1080p: 1.3 s by the Mac in both, 19.6 s with one thread (Rust 19.4), HEVC with 10 bits 50 s (Rust 56, while other programs ran). Memory: 31 MB by the Mac in both.
+- Of 339 different breaks on purpose that compile, the tests notice 286. As far as reading tells, 40 of the others change nothing: limits, start values, counts for the log. 9 do, among them: a whole film that isn't closed or ends too early in the one but last part, a subtitle that is looked for in an MP4 after a seek, and sound with another number of channels than its header says. 4 weren't tried again after the last tests were added.
+
+A reviewer found that a server could end the program with a size near 2^64. That is fixed and tested.
+
+Different from Rust:
+
+- A film in 4:4:4 fails with other words, and so does a connection that is cut off.
+- The caller gives the time of each step, and runs the decoder in a task of its own (`Link.run`).
+
+Kept from Rust, to fix once the Rust half is gone: when the sound ends before the pictures and has another rate than the device (44.1 kHz on 48 kHz), the last picture stays and the film never ends. The resampler keeps its last 32 frames, so the clock stops 0.7 ms before the end of the sound, and the end is only seen within 0.001 ms. In `Player.tick`, 5 ms would do. Rust's code says the same, which wasn't run.
+
+`compare/plays.py`, `compare/streams.py` and `compare/lists.py` make the films, the server and the lists, and write down what Rust answers.
+
 ## The interface
 `trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):
 
@@ -314,7 +335,7 @@ What `pkg/ui` 0.0.25 lacks, and what `trial` does instead. Only the second point
 
 - No container scrolls sideways: the app keeps the place of each shelf (`shelf`).
 - A window holds 256 pictures (1,024 in 0.0.29), and Flicks in Rust keeps 400. `trial` has 168.
-- Tasks can't wake the window: while a film plays, the app looks every 4 ms, as the Rust app does.
+- Tasks can't wake the window: while a film plays, the trial looks every 4 ms, as the Rust app does. `desktop` has a bell for it.
 - Pictures from outside have 8 bits: HDR is turned into SDR first, as in Rust.
 - `pkg/ui` needs Blood's own package `gpu`, so ours is called `flicks_gpu`. `audio` will need another name too.
 
@@ -322,4 +343,31 @@ What `pkg/ui` 0.0.25 lacks, and what `trial` does instead. Only the second point
 blood build trial.main -o OUT --release   # OUT [film.mp4], Escape or a click leaves the film
 clang -dynamiclib -fobjc-arc -O2 -framework Cocoa -framework Metal -framework QuartzCore -o meter.dylib trial/meter.m
 FREE=1 HZ=120 METER=FOLDER DYLD_INSERT_LIBRARIES=./meter.dylib OUT film.mp4   # FOLDER gets pictures of the window
+```
+
+## The app
+`screens` is every screen of the app as a state, messages and a drawing, without a window. Against `crates/ui`: 7,500 made-up people who each click, type, press keys and get news from servers 60 times see the same texts and ask for the same things, and 2,532 QR codes are the same.
+
+`desktop` is the window, the network and the films (01/01/2027). It was driven by a script of clicks and keys against a real server on the same Mac: pairing, Home, a title, search, the four tabs of a server, a folder added, a film streamed and one played from its copy, pause, seek, subtitles of the film and of a dropped file, another size of the window, the end of a film, no server at all, and a server that stops while a film plays.
+
+- A film of 1920 x 800 with 60 pictures a second: 867 shown, none left out, each 1.2 ms after its time, 2.1 ms in 95 of 100 and 4 ms at most.
+- At rest it takes no time of the processor, with a film of 24 pictures a second 16% of one core of an M1 and with 60 about 30%. Memory: 160 to 220 MB.
+
+Different from Rust to the eye, as `pkg/ui` has it:
+
+- No space between letters, weights of 550, 650 and 800 are semibold, semibold and bold, and text is 1 to 3% narrower.
+- Screens fade without growing, buttons don't shrink when pressed. A screen with tabs and the search leave at once.
+- Dimmed tiles are a little darker (13 against 16 of 255).
+- QR codes hold the link as bytes. Rust's may pack its digits.
+
+Kept from Rust: a film waits for the library's refresh before it starts, up to 5 seconds when a server doesn't answer. The place in a film is lost when the app is closed while it plays, but for what was saved every 3 minutes. Subtitles inside a film aren't offered when the server streams it in several sizes. When a server stops and comes back, the film still ends once its loaded parts are over.
+
+A reviewer found six mistakes, all fixed: a click on what was drawn before the library changed ended the app, a film that was closed while it waited for the one before could play unseen, the pairing link stayed on the clipboard when the app was closed within 5 minutes, the library was refreshed twice at the start, the controls stayed after a choice in a menu, and of several dropped files the last one counted. No test closes a film while it opens.
+
+Three films can be open at once, each in a task of its own. When a server stalls, the third film opened after that one waits until it gives up; Rust has no such limit.
+
+Not judged yet: how it looks and sounds to a person, a screen of 120 Hz, VoiceOver, and its speed beside the Rust app, which draws nothing while the Mac is locked.
+
+```sh
+blood build desktop -o OUT --release   # OUT opens the window, OUT --snap FILE.png SCENE draws one screen
 ```
