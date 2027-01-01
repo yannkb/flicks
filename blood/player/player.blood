@@ -1,0 +1,365 @@
+/// Plays a film. The task that shows pictures asks `Player.next` for one at each refresh of the screen, which never waits
+/// for the disk, the network or a decoder. Opening, seeking and choosing a track do wait.
+///
+/// The sound that the device plays is the clock. Without sound it is the time that the caller gives, in nanoseconds of a
+/// clock that only goes forward (`std.perf.now_ns`).
+namespace player
+
+pub enum Error {
+    Io { why: str }
+    Client { why: client.Error }
+    Container { why: container.Error }
+    Sound { why: sound.Error }
+    /// The film can't be played as it is.
+    Media { what: str }
+    Decode { why: str }
+    Track
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { why } => why.clone()
+        .Client { why } => why.message()
+        .Container { why } => why.message()
+        .Sound { why } => why.message()
+        .Media { what } => "media: $what"
+        .Decode { why } => "decode: $why"
+        .Track => "invalid or unsupported track"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Paused, Buffering, Playing, Ended, Failed }
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Pictures.
+    pub decoded: u64 = 0
+    pub shown: u64 = 0
+    /// Their time was over before they could be shown.
+    pub dropped: u64 = 0
+    /// How much the picture shown last was ahead of the sound, in seconds.
+    pub ahead_of_sound: f64 = 0.0
+    /// How often the Mac couldn't decode the film.
+    pub fallbacks: u64 = 0
+    /// None for a file, and for one that a server sends as it is.
+    pub adaptive: Option<Adaptive> = .None
+}
+
+/// The position is known for this time.
+@derive(Copy)
+priv struct Anchor { now: u64, position: f64 }
+
+/// Has to end with `close`.
+pub linear struct Player {
+    priv link: view Link
+    /// An order is out, and its answer hasn't come.
+    priv pending: bool = true
+    priv tracks: Vec<Track> = []
+    priv audio: Option<u64> = .None
+    priv subtitle: Option<u64> = .None
+    /// One, or none to play without a sound, at the same speed.
+    priv output: Vec<sound.Output>
+    priv pictures: Vec<Picture>
+    priv chunks: std.VecDeque<Chunk>
+    priv subtitles: subtitle.Track = subtitle.Track.new([])
+    /// Of a file beside the film, in place of the film's own.
+    priv beside: Option<subtitle.Track> = .None
+    priv duration: f64 = 0.0
+    priv position: f64 = 0.0
+    priv audio_end: f64 = 0.0
+    priv video_end: f64 = 0.0
+    /// The last picture that came.
+    priv ready: f64 = 0.0
+    priv audio_ended: bool = false
+    priv ended: bool = false
+    priv anchor: Option<Anchor> = .None
+    /// The same after the end of the sound.
+    priv tail: Option<Anchor> = .None
+    priv state: State = .Paused
+    priv running: bool = false
+    priv is_mac: bool = false
+    priv stats: Stats = Stats {}
+    /// That of a stream: of the first picture, and of the one shown last.
+    priv first_tier: Option<Tier> = .None
+    priv tier: Option<Tier> = .None
+}
+
+/// Waits for the film that `Link.run` opens and for its first pictures. It starts paused. `output` can be one that
+/// played another film. It is given back to nobody when this fails, but closed.
+pub fn Player.open(l: Link, move output: Option<sound.Output>) -> Player needs { platform.Mac, sound.Device } fails { Error } {
+    let outputs = Vec.new_linear<sound.Output>()
+    if move output is .Some(o) { outputs.push_linear(move o) }
+    let p = Player { link: l, output: move outputs, pictures: Vec.new_linear<Picture>(), chunks: std.VecDeque.new() }
+    errdefer (move p).close()
+    p.hush()?
+    let b = p.wait()?
+    p.accept(move b)?
+    move p
+}
+
+/// Also ends `Link.run`.
+pub fn Player.close(move p: Player) needs { platform.Mac, sound.Device } {
+    let Player { link, output, pictures, .. } = move p
+    link.stop()
+    Vec.drain_with(move output) { move o => (move o).close() }
+    release_all(move pictures)
+}
+
+pub fn Player.tracks(p: Player) -> [Track] { p.tracks }
+pub fn Player.audio(p: Player) -> Option<u64> { p.audio }
+pub fn Player.subtitle(p: Player) -> Option<u64> { p.subtitle }
+/// In seconds, as `duration`, which is 0 if unknown.
+pub fn Player.position(p: Player) -> f64 { p.position }
+pub fn Player.duration(p: Player) -> f64 { p.duration }
+pub fn Player.state(p: Player) -> State { p.state }
+/// Whether the Mac decodes the pictures.
+pub fn Player.is_mac(p: Player) -> bool { p.is_mac }
+
+pub fn Player.stats(p: Player) -> Stats {
+    let .Some(first) = p.first_tier else { return p.stats }
+    Stats { adaptive: .Some(p.link.cutter.stats(p.tier ?? first, p.position)), ..p.stats }
+}
+
+pub fn Player.play(mut p: Player) {
+    if p.running || p.state == .Failed || p.state == .Ended { return }
+    p.anchor = .None
+    p.tail = .None
+    p.running = true
+    p.state = .Buffering
+}
+
+/// What waits stays, so that `play` goes on without a gap.
+pub fn Player.pause(mut p: Player, now: u64) needs { sound.Device } fails { Error } {
+    p.hush()?
+    p.tick(now)
+    p.running = false
+    p.state = .Paused
+}
+
+/// Goes to `seconds`, or the end if that is earlier. It plays on if it did.
+pub fn Player.seek(mut p: Player, seconds: f64) needs { platform.Mac, sound.Device } fails { Error } {
+    if !seconds.is_finite() || seconds < 0.0 || seconds > std.i64.MAX.to_f64() / 1e9 { fail .Media { what: "invalid seek time" } }
+    let target = if p.duration > 0.0 { std.num.min<f64>(seconds, p.duration) } else { seconds }
+    if (try p.restart(target)) is .Err(why) {
+        p.give_up()
+        fail why
+    }
+}
+
+priv fn Player.restart(mut p: Player, target: f64) needs { platform.Mac, sound.Device } fails { Error } {
+    p.hush()?
+    p.forget_sound()
+    if p.first_tier.is_some() { p.link.cutter.halt() }
+    // What was to be decoded before doesn't matter any more, nor whether it could be.
+    if p.pending && move (try p.wait()) is .Ok(b) { (move b).drop() }
+    p.ask(.Seek { target, audio: p.audio, subtitle: p.subtitle })?
+    release_all(std.mem.replace(mut p.pictures, Vec.new_linear<Picture>()))
+    p.chunks.clear()
+    p.subtitles = subtitle.Track.new([])
+    p.position = target
+    p.tier = .None
+    p.video_end = target
+    p.ready = target
+    p.audio_ended = false
+    p.audio_end = target
+    p.anchor = .None
+    p.tail = .None
+    p.ended = false
+    p.state = if p.running { .Buffering } else { .Paused }
+    let b = p.wait()?
+    p.accept(move b)?
+}
+
+/// Plays this sound track, or none.
+pub fn Player.choose_audio(mut p: Player, id: Option<u64>) needs { platform.Mac, sound.Device } fails { Error } {
+    if id is .Some(i) {
+        if i >= p.tracks.len() || !p.tracks[i].enabled || p.tracks[i].kind != .Audio { fail .Track }
+        let _ = Ears.open(p.tracks[i].codec)?
+    }
+    p.audio = id
+    p.seek(p.position)?
+}
+
+/// Shows this subtitle track of the film, or none. Those from beside the film are gone then.
+pub fn Player.choose_subtitle(mut p: Player, id: Option<u64>) needs { platform.Mac, sound.Device } fails { Error } {
+    if id is .Some(i) && (i >= p.tracks.len() || !p.tracks[i].enabled || p.tracks[i].kind != .Subtitle || !is_text(p.tracks[i])) { fail .Track }
+    p.beside = .None
+    p.subtitle = id
+    p.seek(p.position)?
+}
+
+/// Shows subtitles of a file beside the film, or those of the film again.
+pub fn Player.set_subtitles(mut p: Player, move track: Option<subtitle.Track>) { p.beside = track }
+
+/// What is to be read now.
+pub fn Player.cues(p: Player) -> Vec<subtitle.Cue> {
+    let ms = (std.num.max<f64>(p.position, 0.0) * 1000.0).to_u64()
+    if p.beside is .Some(t) { [t.cues()[i].clone() for i in t.active_at(ms)] } else { [p.subtitles.cues()[i].clone() for i in p.subtitles.active_at(ms)] }
+}
+
+/// The picture to show from now on, if it is another one. While it is paused, the first one after opening or seeking.
+pub fn Player.next(mut p: Player, now: u64) -> Option<Picture> needs { platform.Mac, sound.Device } fails { Error } {
+    if p.state == .Failed || p.state == .Ended { return .None }
+    match move (try p.advance(now)) {
+        .Ok(x) => move x
+        .Err(why) => {
+            p.give_up()
+            fail why
+        }
+    }
+}
+
+priv fn Player.advance(mut p: Player, now: u64) -> Option<Picture> needs { platform.Mac, sound.Device } fails { Error } {
+    p.tick(now)
+    if p.pending {
+        match move p.link.answers.try_recv() {
+            .Ok(b) => {
+                p.pending = false
+                p.accept(move b)?
+            }
+            .Err(.Empty) => {}
+            .Err(.Closed) => fail gone()
+        }
+    }
+    if !p.pending && !p.ended && ((last_pts(p.pictures) ?? -1.0) < p.position + 0.2 || (!p.audio_ended && p.audio_end < p.position + 0.2)) { p.ask(.Fill { position: p.position })? }
+    if p.running {
+        if !p.ended && (p.pictures.is_empty_linear() || (!p.audio_ended && p.position + 0.000_001 >= p.audio_end)) {
+            p.state = .Buffering
+            p.anchor = .None
+            p.tail = .None
+            return .None
+        }
+        p.sing()?
+        if p.anchor.is_none() { p.anchor = .Some(Anchor { now, position: p.position }) }
+        p.state = .Playing
+        p.tick(now)
+    }
+    let due = Vec.new_linear<Picture>()
+    while !p.pictures.is_empty_linear() && p.pictures.view_linear()[0].pts <= p.position + 0.001 { if move (try p.pictures.remove(0)) is .Ok(x) { due.push_linear(move x) } }
+    if !p.running && due.is_empty_linear() && p.anchor.is_none() {
+        if move (try p.pictures.remove(0)) is .Ok(x) { due.push_linear(move x) }
+        p.anchor = .Some(Anchor { now, position: p.position })
+    }
+    // Only the last one counts.
+    let picked: Option<Picture> = if move (try due.pop_linear()) is .Ok(x) { .Some(move x) } else { .None }
+    p.stats.dropped += due.len_linear()
+    release_all(move due)
+    if picked is .Some(x) {
+        p.tier = x.tier
+        p.stats.shown += 1
+        p.stats.ahead_of_sound = x.pts - p.position
+    }
+    if p.ended && p.pictures.is_empty_linear() && p.position + 0.002 >= std.num.max<f64>(p.audio_end, p.video_end) {
+        p.state = .Ended
+        p.running = false
+    }
+    move picked
+}
+
+/// Gives the device sound for the next 0.3 s.
+priv fn Player.sing(mut p: Player) needs { sound.Device } fails { Error } {
+    if p.output.is_empty_linear() {
+        p.chunks.clear()
+        return
+    }
+    try {
+        while p.output[0].queued() < 300_000_000 {
+            let .Some(c) = p.chunks.pop_front() else { break }
+            p.output[0].push(c.pts, c.rate, c.speakers, c.channels)?
+        }
+        if p.state == .Buffering { p.output[0].play()? }
+    } catch { why => fail .Sound { why } }
+}
+
+priv fn gone() -> Error { .Media { what: "decode worker stopped" } }
+
+fn Player.ask(mut p: Player, move order: Order) fails { Error } {
+    if (p.link.orders.try_send(move order)).is_err() { fail .Media { what: "decode worker unavailable" } }
+    p.pending = true
+}
+
+/// The answer, which may have failed.
+fn Player.wait(mut p: Player) -> Batch fails { Error } {
+    let b = p.link.answers.recv() ?? fail gone()
+    p.pending = false
+    move b
+}
+
+fn Player.accept(mut p: Player, move b: Batch) needs { platform.Mac, sound.Device } fails { Error } {
+    let Batch { why, opened, pictures, chunks, subtitles, audio_end, video_end, ended, audio_ended, is_mac, decoded, fallbacks } = move b
+    if why is .Some(why) {
+        release_all(move pictures)
+        fail why
+    }
+    if opened is .Some(o) {
+        p.tracks = o.tracks
+        p.audio = o.audio
+        p.subtitle = o.subtitle
+        p.duration = o.duration
+        p.first_tier = o.tier
+    }
+    if fallbacks != p.stats.fallbacks {
+        // All of it was decoded again.
+        release_all(std.mem.replace(mut p.pictures, Vec.new_linear<Picture>()))
+        p.chunks.clear()
+        p.forget_sound()
+        p.anchor = .None
+        p.tail = .None
+    }
+    let waiting = samples_in(chunks)
+    for i in 0..p.chunks.len() { if p.chunks.get(i) is .Some(c) { waiting += c.size() } }
+    if p.pictures.len_linear() + pictures.len_linear() > MOST_PICTURES || waiting > MOST_SAMPLES {
+        release_all(move pictures)
+        fail .Media { what: "interleaving exceeds playback buffer" }
+    }
+    p.ready = last_pts(pictures) ?? p.ready
+    append(mut p.pictures, move pictures)
+    for c in move chunks { p.chunks.push_back(c) }
+    p.subtitles = subtitles
+    p.audio_end = audio_end
+    p.video_end = video_end
+    p.ended = ended
+    p.audio_ended = audio_ended
+    p.is_mac = is_mac
+    p.stats.decoded = decoded
+    p.stats.fallbacks = fallbacks
+}
+
+/// Moves the position on to `now`. It never goes back, nor past what was decoded.
+priv fn Player.tick(mut p: Player, now: u64) needs { sound.Device } {
+    if !p.running { return }
+    let .Some(a) = p.anchor else { return }
+    let wall = a.position + seconds(now.saturating_sub(a.now))
+    let most = if p.ended { std.num.max<f64>(p.video_end, p.audio_end) } else { p.ready }
+    let (at, by_wall) = (std.num.min<f64>(wall, most), true)
+    if p.audio.is_some() {
+        by_wall = p.output.is_empty_linear()
+        at = if by_wall { std.num.min<f64>(at, p.audio_end) } else { p.output[0].position() ?? p.position }
+    }
+    p.position = std.num.max<f64>(p.position, at)
+    // After a wait for the film it goes on from here, or the pictures of that time would be dropped.
+    if by_wall && wall > p.position { p.anchor = .Some(Anchor { now, position: p.position }) }
+    if p.audio_ended && p.chunks.is_empty() && p.position + 0.000_001 >= p.audio_end {
+        let t = p.tail ?? Anchor { now, position: p.position }
+        p.tail = .Some(t)
+        p.position = std.num.max<f64>(p.position, std.num.min<f64>(t.position + seconds(now.saturating_sub(t.now)), most))
+        if p.position >= most { p.tail = .Some(Anchor { now, position: p.position }) }
+    }
+}
+
+/// The device stops.
+priv fn Player.hush(p: Player) needs { sound.Device } fails { Error } {
+    if !p.output.is_empty_linear() { try { p.output[0].pause()? } catch { why => fail .Sound { why } } }
+}
+
+priv fn Player.forget_sound(mut p: Player) needs { sound.Device } {
+    if !p.output.is_empty_linear() { p.output[0].clear() }
+}
+
+priv fn Player.give_up(mut p: Player) needs { sound.Device } {
+    if p.first_tier.is_some() { p.link.cutter.halt() }
+    p.forget_sound()
+    p.running = false
+    p.state = .Failed
+}

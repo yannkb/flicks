@@ -1,0 +1,65 @@
+/// Sound, decoded.
+namespace player
+
+/// What one packet had. Each channel is for itself.
+struct Chunk {
+    /// Of the first sample, in seconds.
+    pts: f64
+    rate: u32
+    speakers: Vec<sound.Speaker>
+    channels: Vec<Vec<f32>>
+}
+
+fn Chunk.frames(c: Chunk) -> u64 { c.channels[0].len() }
+
+/// Samples of all channels.
+fn Chunk.size(c: Chunk) -> u64 { c.frames() * c.channels.len() }
+
+fn Chunk.end(c: Chunk) -> f64 { c.pts + c.frames().to_f64() / c.rate.to_f64() }
+
+/// Leaves out what is before `start` and after `end`.
+fn Chunk.trim(mut c: Chunk, start: f64, end: f64) {
+    let rate = c.rate.to_f64()
+    let keep = std.num.min<u64>(std.f64.round(std.num.max<f64>(end - c.pts, 0.0) * rate).to_u64(), c.frames())
+    let skip = std.num.min<u64>(std.f64.ceil(std.num.max<f64>(start - c.pts, 0.0) * rate).to_u64(), keep)
+    if skip > 0 || keep < c.frames() { c.channels = [x[skip..keep].to_vec() for x in c.channels] }
+    c.pts += skip.to_f64() / rate
+}
+
+/// One of these.
+struct Ears {
+    priv aac: Vec<aac.Decoder> = []
+    priv ac3: Vec<ac3.Decoder> = []
+    priv opus: Vec<opus.Decoder> = []
+}
+
+fn Ears.open(codec: container.mkv.Codec) -> Ears fails { Error } {
+    match codec {
+        .Aac { config } => {
+            let c = try { aac.Config.read(config)? } catch { why => fail .Decode { why: why.message() } }
+            Ears { aac: [try { aac.Decoder.new(c)? } catch { why => fail .Decode { why: why.message() } }] }
+        }
+        .Ac3 | .Eac3 => Ears { ac3: [ac3.Decoder.new()] }
+        .Opus { head } => Ears { opus: [try { opus.Decoder.new(head)? } catch { why => fail .Decode { why: why.message() } }] }
+        _ => fail .Media { what: "unsupported audio codec" }
+    }
+}
+
+fn Ears.decode(mut e: Ears, p: Packet) -> Chunk fails { Error } {
+    let (channels, rate, speakers): (Vec<Vec<f32>>, u32, Option<Vec<sound.Speaker>>) = if !e.aac.is_empty() {
+        let x = try { e.aac[0].decode(p.data)? } catch { why => fail .Decode { why: why.message() } }
+        let speakers = sound.aac_speakers(e.aac[0].config().channels, x.len())
+        (x, e.aac[0].config().rate, speakers)
+    } else if !e.ac3.is_empty() {
+        let h = try { ac3.Head.read(p.data)? } catch { why => fail .Decode { why: why.message() } }
+        (try { e.ac3[0].decode(p.data)? } catch { why => fail .Decode { why: why.message() } }, h.rate, sound.ac3_speakers(h.mode, h.low))
+    } else {
+        let x = try { e.opus[0].decode(p.data)? } catch { why => fail .Decode { why: why.message() } }
+        let speakers = sound.opus_speakers(e.opus[0].head.family, x.len())
+        (x, 48_000, speakers)
+    }
+    let speakers = speakers ?? fail .Media { what: "unsupported channel layout" }
+    if rate == 0 { fail .Media { what: "zero audio sample rate" } }
+    if channels.is_empty() || channels.len() != speakers.len() { fail .Media { what: "unsupported channel layout" } }
+    Chunk { pts: p.pts.to_f64() / 1e9, rate, speakers, channels }
+}

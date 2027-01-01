@@ -1,0 +1,137 @@
+/// Reads a film from a server in blocks, one ahead of where it is played, so that decoding seldom waits for the network.
+namespace player
+
+priv const BLOCK: u64 = 256 * 1024
+/// How many are kept. The last ones used: pictures and sound can be far apart in the file.
+priv const MOST_BLOCKS: u64 = 32
+
+priv struct Cache {
+    /// Each with its place in the file. What was used last comes last.
+    blocks: Vec<(u64, Vec<u8>)> = []
+    /// What to load: a block that someone waits for, and one to have ready.
+    demand: Option<u64> = .None
+    next: Option<u64> = .Some(0)
+    /// Goes up when the film is played from another place. What was asked for before doesn't count then.
+    turn: u64 = 0
+    /// Why loading stopped, until the next turn.
+    why: Option<str> = .None
+}
+
+/// Between the task that decodes and the one that loads.
+struct Ahead {
+    priv cache: std.sync.Mutex<Cache>
+    /// Rung after a change, for the one who loads and for the one who reads. One ring waits at most.
+    priv asked: std.sync.Channel<u8>
+    priv came: std.sync.Channel<u8>
+}
+
+fn Ahead.new() -> Ahead { Ahead { cache: std.sync.Mutex.new(Cache {}), asked: std.sync.Channel.new<u8>(1), came: std.sync.Channel.new<u8>(1) } }
+
+/// Nobody waits any more.
+fn Ahead.stop(a: Ahead) {
+    a.asked.close()
+    a.came.close()
+}
+
+fn Ahead.close(move a: Ahead) {
+    let Ahead { cache, asked, came } = move a
+    let _ = std.sync.Mutex.into_inner(move cache)
+    std.sync.Channel.release(move asked)
+    std.sync.Channel.release(move came)
+}
+
+/// Loads what is asked for, until `stop`.
+fn Ahead.load(a: Ahead, connection: client.Connection, file: i64, size: u64) needs { Network } {
+    while true {
+        let wanted: Option<(u64, u64)> = a.cache.with { mut c => c.wanted(size) }
+        let .Some((at, turn)) = wanted else {
+            if (try a.asked.recv()).is_err() { return }
+            continue
+        }
+        let end = std.num.min<u64>(at + BLOCK, size)
+        let got = try block(connection, file, at, end)
+        // The server closes connections now and then.
+        if got.is_err() && (a.cache.with { mut c => c.turn == turn }) { got = try block(connection, file, at, end) }
+        a.cache.with { mut c =>
+            if c.turn == turn {
+                match move got {
+                    .Ok(bytes) => {
+                        if c.blocks.len() == MOST_BLOCKS { let _ = try c.blocks.remove(0) }
+                        c.blocks.push((at, move bytes))
+                        if c.demand == .Some(at) { c.demand = .None }
+                    }
+                    .Err(why) => c.why = .Some(why.message())
+                }
+            }
+        }
+        let _ = a.came.try_send(1)
+    }
+}
+
+priv fn block(connection: client.Connection, file: i64, at: u64, end: u64) -> Vec<u8> needs { Network } fails { Error } {
+    let bytes = try { connection.read(file, at, end - 1)? } catch { why => fail .Client { why } }
+    if bytes.len() != end - at { fail .Io { why: "truncated range response" } }
+    bytes
+}
+
+/// The next block to load, and for which turn.
+priv fn Cache.wanted(mut c: Cache, size: u64) -> Option<(u64, u64)> {
+    if c.why.is_some() { return .None }
+    if std.mem.take(mut c.demand) is .Some(at) { return .Some((at, c.turn)) }
+    if std.mem.take(mut c.next) is .Some(at) && at < size && !(c.blocks.any { b => b.0 == at }) { return .Some((at, c.turn)) }
+    .None
+}
+
+/// Forgets what is there and what went wrong: the film goes on elsewhere.
+fn Ahead.forget(a: Ahead) {
+    a.cache.with { mut c => c.forget() }
+    let _ = a.asked.try_send(1)
+}
+
+priv fn Cache.forget(mut c: Cache) {
+    let turn = c.turn + 1
+    c = Cache { next: .None, turn }
+}
+
+priv enum Found {
+    /// These bytes, the first of those that were asked for.
+    Some { bytes: Vec<u8> }
+    /// It has to be loaded.
+    Wait
+    Failed { why: str }
+}
+
+priv fn Cache.find(mut c: Cache, at: u64, most: u64) -> Found {
+    if c.blocks.find_index({ b => b.0 <= at && at < b.0 + b.1.len() }) is .Some(i) && (try c.blocks.remove(i)) is .Ok(b) {
+        let from = at - b.0
+        let bytes = b.1[from..from + std.num.min<u64>(most, b.1.len() - from)].to_vec()
+        c.blocks.push(b)
+        // One ahead of each track, and no more: others could push out what the other track needs.
+        c.next = .Some(at / BLOCK * BLOCK + BLOCK)
+        return .Some { bytes }
+    }
+    c.demand = .Some(at / BLOCK * BLOCK)
+    if c.why is .Some(why) { return .Failed { why: why.clone() } }
+    .Wait
+}
+
+/// Waits until all of it is there.
+fn Ahead.read(a: Ahead, size: u64, at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+    if at > size || count > size - at { fail container.Error.Io { message: "range past EOF" } }
+    let out: Vec<u8> = []
+    while out.len() < count {
+        let found = a.cache.with { mut c => c.find(at + out.len(), count - out.len()) }
+        let _ = a.asked.try_send(1)
+        match found {
+            .Some { bytes } => out.append_copy(bytes)
+            .Failed { why } => fail container.Error.Io { message: why.clone() }
+            .Wait => if (try a.came.recv()).is_err() { fail container.Error.Io { message: "stopped" } }
+        }
+    }
+    out
+}
+
+layer Ranges(a: Ahead, length: u64): container.Source {
+    fn size() -> u64 { length }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } { a.read(length, at, count)? }
+}

@@ -1,0 +1,471 @@
+/// A film that the server cuts in parts of some seconds, in several sizes. One task loads the parts, each in the size
+/// that the network can do, and the one that decodes takes them in turn.
+namespace player
+
+/// How far ahead parts are loaded, in milliseconds.
+priv const TARGET_MS: u32 = 30_000
+priv const OPEN_WITHIN: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+priv const PART_WITHIN: u64 = 60 * SECOND
+/// The most bytes of parts that are there at once, with the one that is being decoded.
+priv const MOST_HELD: u64 = 72 * 1024 * 1024
+/// The latest the streams can be.
+priv const MOST_DELAY: i64 = 17_000_000_000
+
+priv fn stopped() -> Error { .Media { what: "HLS downloader stopped" } }
+
+priv fn misaligned() -> Error { .Media { what: "invalid or misaligned HLS rendition" } }
+
+/// How the samples of a track are to be read.
+priv struct Format {
+    codec: container.mkv.Codec
+    scale: u32
+    /// Bytes of the length before each NAL unit, 0 for sound.
+    length_size: u64
+}
+
+/// What the server offers of a film.
+struct Offer {
+    master: Master
+    cuts: Vec<u32>
+    /// One for each sound track of `master`.
+    audio: Vec<Format>
+    /// The pictures first, then the sound.
+    tracks: Vec<Track>
+}
+
+/// Where a film is.
+struct Place { connection: client.Connection, file: i64 }
+
+priv fn Place.get(p: Place, name: str) -> client.Response needs { Network } fails { Error } {
+    try { p.connection.hls(p.file, name)? } catch { why => fail .Client { why } }
+}
+
+priv fn Place.parts(p: Place, name: str) -> Vec<u32> needs { Network } fails { Error } { read_parts(p.get("$name.m3u8")?.body, name)? }
+
+/// The track `name`, which becomes number `id`. Pictures have to be of this size, and sound is stereo AAC.
+priv fn Place.format(p: Place, name: str, id: u64, size: Option<(u32, u32)>) -> (Track, Format) needs { Network } fails { Error } {
+    let body = p.get("$name/init.mp4")?.body
+    let start = try { container.mp4.cmaf.read_start(body)? } catch { why => fail .Container { why } }
+    let track = track_of(id, start)?
+    if start.entries.is_empty() { fail misaligned() }
+    let length_size: u64 = match start.entries[0].codec {
+        .Avc(c) => if size.is_some() { c.length_size.to_u64() } else { fail misaligned() }
+        .Hevc(c) => if size.is_some() { c.length_size.to_u64() } else { fail misaligned() }
+        .Aac(c) => {
+            if size.is_some() || c.object_type != 2 || c.channel_config != 2 || c.sample_rate != start.timescale || c.sample_rate < 8000 || c.sample_rate > 48_000 || c.config.len() != 2 || c.config[1] & 7 != 0 { fail misaligned() }
+            0
+        }
+        _ => fail misaligned()
+    }
+    if size is .Some((width, height)) {
+        let .Some(v) = start.entries[0].video else { fail misaligned() }
+        if track.kind != .Video || v.width.to_u32() != width || v.height.to_u32() != height { fail misaligned() }
+    }
+    let format = Format { codec: track.codec.clone(), scale: start.timescale, length_size }
+    (track, format)
+}
+
+/// Whether the server is in the same house, as far as its address tells.
+fn is_near(addr: str) -> bool {
+    let host = client.host_of(addr)
+    if std.text.eq_ignore_ascii_case(host, "localhost") || host.ends_with(".local") { return true }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
+        let o = ip.octets()
+        return o[0] == 10 || o[0] == 127 || (o[0] == 172 && o[1] >= 16 && o[1] < 32) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+    }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(ip) {
+        let o = ip.octets()
+        return o[0] & 0xFE == 0xFC || (o[0] == 0xFE && o[1] & 0xC0 == 0x80) || ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+    false
+}
+
+/// None when the server only has the film as it is, can't cut it, takes too long, or is near and fast enough to send it
+/// whole.
+fn Place.offer(p: Place, size: u64) -> Option<Offer> needs { Network } fails { Error } {
+    let got: Option<Result<Option<Offer>, Error>> = try { .Some(with_timeout(OPEN_WITHIN) { try p.ask(size) }) } catch { std.tasks.Timeout { .. } => .None }
+    match move got {
+        .None => .None
+        .Some(.Ok(o)) => o
+        .Some(.Err(why)) => if refused(why) { .None } else { fail why }
+    }
+}
+
+/// The server answers, but not with this.
+priv fn refused(why: Error) -> bool {
+    match why { .Client { why: .Status { code, .. } } => code == 404 || code == 422 || code == 503, _ => false }
+}
+
+priv fn Place.ask(p: Place, size: u64) -> Option<Offer> needs { Network } fails { Error } {
+    let master = read_master(p.get("master.m3u8")?.body)?
+    if master.video.len() < 2 { return .None }
+    if is_near(p.connection.addr) && size > 0 && p.is_fast(size, master.video[master.video.len() - 1].bps)? { return .None }
+    let cuts = p.parts(master.video[0].name)?
+    let (video, first) = p.format(master.video[0].name, 0, .Some((master.video[0].width, master.video[0].height)))?
+    let (tracks, audio): (Vec<Track>, Vec<Format>) = ([video], [])
+    for s in master.audio {
+        if p.parts(s.name)? != cuts { fail misaligned() }
+        let (track, format) = p.format(s.name, tracks.len(), .None)?
+        tracks.push(Track { default: s.default, name: s.label.clone(), language: s.language.clone(), ..track })
+        audio.push(format)
+    }
+    .Some(Offer { master, cuts, audio, tracks })
+}
+
+/// Whether a first piece of the film comes three times as fast as needed. A near address alone says nothing: there are
+/// tunnels and slow wireless networks.
+priv fn Place.is_fast(p: Place, size: u64, bps: u64) -> bool needs { Network } fails { Error } {
+    let n = std.num.min<u64>(size, 256 << 10)
+    let least = std.num.max<u64>(bps.saturating_mul(3), 50_000_000)
+    let within = std.f64.round(n.to_f64() * 8.0 / least.to_f64() * 1e9).to_i64()
+    // A slow piece doesn't have to come to its end.
+    let got: Option<Result<Vec<u8>, client.Error>> = try { .Some(with_timeout(std.time.Duration { ns: within }) { try p.connection.read(p.file, 0, n - 1) }) } catch { std.tasks.Timeout { .. } => .None }
+    let bytes = match move got { .None => return false, .Some(.Ok(bytes)) => bytes, .Some(.Err(why)) => fail .Client { why } }
+    if bytes.len() != n { fail misaligned() }
+    true
+}
+
+/// The samples of one track in one part of the film.
+struct Part {
+    data: Vec<u8>
+    samples: Vec<container.mp4.Sample>
+    format: Format
+    next: u64 = 0
+}
+
+/// Part `index` of the track `name`, and how long its bytes took.
+priv fn Place.part(p: Place, name: str, index: u64, format: Format) -> (Part, u64) needs { Network } fails { Error } {
+    let r = p.get("$name/$index.m4s")?
+    let samples = try { container.mp4.cmaf.read_segment(r.body, index.to_u32() + 1)? } catch { why => fail .Container { why } }
+    if samples.is_empty() { fail misaligned() }
+    let last = samples[samples.len() - 1]
+    let end = last.dts.checked_add(last.duration.to_i64()) ?? fail misaligned()
+    let span = end.checked_sub(samples[0].dts) ?? fail misaligned()
+    if nanos(span, format.scale) > 33_000_000_000 { fail misaligned() }
+    for s in samples {
+        if s.size > 16 << 20 || (format.length_size == 0 && (s.size > 65536 || s.dts != s.pts || s.duration != 1024)) { fail misaligned() }
+    }
+    (Part { data: r.body, samples, format: format.clone() }, r.body_ns)
+}
+
+/// Bytes of memory.
+priv fn Part.cost(p: Part) -> u64 { p.data.cap() + p.samples.cap() * std.mem.size_of<container.mp4.Sample>() }
+
+priv fn Part.first_pts(p: Part) -> i64 { nanos(p.samples[0].pts, p.format.scale) }
+
+priv fn Part.bytes(p: Part, s: container.mp4.Sample) -> [u8] fails { Error } {
+    if s.offset > p.data.len() || s.size.to_u64() > p.data.len() - s.offset { fail misaligned() }
+    p.data[s.offset..s.offset + s.size.to_u64()]
+}
+
+/// When the next one is decoded.
+priv fn Part.dts(p: Part) -> Option<i64> { if p.next < p.samples.len() { .Some(nanos(p.samples[p.next].dts, p.format.scale)) } else { .None } }
+
+priv fn Part.take(mut p: Part, track: u64, delay: i64) -> Packet fails { Error } {
+    let s = p.samples[p.next]
+    p.next += 1
+    Packet { track, pts: nanos(s.pts, p.format.scale).saturating_sub(delay), duration: nanos(s.duration.to_i64(), p.format.scale).to_u64(), data: p.bytes(s)?.to_vec() }
+}
+
+/// Whether its first picture needs no other and none after it does either (IDR). One that can only be started from may
+/// have pictures that need some of the part before.
+priv fn Part.is_closed(p: Part) -> bool fails { Error } {
+    if !p.samples[0].is_sync { fail misaligned() }
+    let data = p.bytes(p.samples[0])?
+    let n = p.format.length_size
+    let at: u64 = 0
+    for _ in 0..4096u64 {
+        if data.len() - at < n { fail misaligned() }
+        let size: u64 = 0
+        for b in data[at..at + n] { size = size << 8 | b.to_u64() }
+        at += n
+        if size == 0 || size > data.len() - at || data[at] & 0x80 != 0 { fail misaligned() }
+        let b = data[at]
+        match p.format.codec {
+            .Avc { .. } => if b & 31 >= 1 && b & 31 <= 5 { return b & 31 == 5 }
+            .Hevc { .. } => if b >> 1 & 63 < 32 { return b >> 1 & 63 == 19 || b >> 1 & 63 == 20 }
+            _ => {}
+        }
+        at += size
+    }
+    fail misaligned()
+}
+
+/// No time may be far from the part, or the clock would jump, or decoding would go on for ever. A second is for rounding,
+/// and for pictures that come before the first one.
+priv fn Part.check_times(p: Part, delay: i64, start: i64, end: i64) fails { Error } {
+    for s in p.samples {
+        let pts = nanos(s.pts, p.format.scale).saturating_sub(delay)
+        if pts < start - SECOND.to_i64() || pts > end + SECOND.to_i64() { fail misaligned() }
+    }
+}
+
+/// One part of the film: its pictures, and its sound if a track is chosen.
+priv struct Cut {
+    video: Part
+    /// None or one, and its number.
+    audio: Vec<Part>
+    track: u64
+    tier: Tier
+    delay: i64
+    cost: u64
+}
+
+priv fn Cut.take(mut c: Cut, selected: [u64]) -> Option<Packet> fails { Error } {
+    let video = c.video.dts()
+    if !c.audio.is_empty() && has(selected, c.track) && c.audio[0].dts() is .Some(t) && (video ?? std.i64.MAX) > t { return .Some(c.audio[0].take(c.track, c.delay)?) }
+    if video.is_none() { return .None }
+    .Some(c.video.take(0, c.delay)?)
+}
+
+/// What to load: the parts from `index` on, with one of the sound tracks, by its number.
+priv struct Start { ticket: u64, index: u64, audio: Option<u64>, delay: Option<i64> }
+
+priv enum Request { Load { start: Start }, Halt }
+
+priv struct Arrival { ticket: u64, cut: Result<Cut, Error> }
+
+/// Between the task that loads parts, the one that decodes them and the player.
+struct Cutter {
+    priv orders: std.sync.Channel<Request>
+    priv cuts: std.sync.Channel<Arrival>
+    /// Rung when the position or `held` changed. One ring waits at most.
+    priv moved: std.sync.Channel<u8>
+    /// Of the film, in milliseconds: where it plays, and up to where it is loaded.
+    priv position: std.sync.Atomic<u32>
+    priv loaded: std.sync.Atomic<u32>
+    priv throughput: std.sync.Atomic<u64>
+    priv held: std.sync.Atomic<u64>
+    /// Of the sizes that were loaded before.
+    priv formats: std.sync.Mutex<Vec<(u64, Format)>>
+}
+
+fn Cutter.new() -> Cutter {
+    Cutter {
+        orders: std.sync.Channel.unbounded<Request>(), cuts: std.sync.Channel.unbounded<Arrival>(), moved: std.sync.Channel.new<u8>(1)
+        position: std.sync.Atomic.new(0u32), loaded: std.sync.Atomic.new(0u32), throughput: std.sync.Atomic.new(0u64), held: std.sync.Atomic.new(0u64)
+        formats: std.sync.Mutex.new([])
+    }
+}
+
+/// Nobody waits any more, and nothing is loaded.
+fn Cutter.stop(c: Cutter) {
+    c.orders.close()
+    c.cuts.close()
+    c.moved.close()
+}
+
+/// Stops loading until the next `Stream.seek`. Whoever waits for a part gets an error.
+fn Cutter.halt(c: Cutter) { let _ = c.orders.try_send(.Halt) }
+
+fn Cutter.close(move c: Cutter) {
+    let Cutter { orders, cuts, moved, formats, .. } = move c
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move cuts)
+    std.sync.Channel.release(move moved)
+    let _ = std.sync.Mutex.into_inner(move formats)
+}
+
+fn Cutter.stats(c: Cutter, tier: Tier, position: f64) -> Adaptive {
+    Adaptive { tier, throughput: c.throughput.load(.Relaxed), ahead: std.num.max<f64>(c.loaded.load(.Relaxed).to_f64() * 0.001 - position, 0.0), held: c.held.load(.Relaxed) }
+}
+
+priv fn Cutter.release(c: Cutter, cost: u64) {
+    let _ = c.held.fetch_sub(cost, .AcqRel)
+    let _ = c.moved.try_send(1)
+}
+
+/// Loads what it is told to, until `stop`. A new order ends the one before.
+fn Cutter.load(c: Cutter, place: Place, offer: Offer) needs { Network } {
+    let order: Option<Request> = .None
+    while true {
+        let now = match std.mem.take(mut order) { .Some(o) => o, .None => c.orders.recv() ?? return }
+        let .Load { start } = now else { continue }
+        scope {
+            let loading = fork {
+                if (try c.load_from(place, offer, start)) is .Err(why) { let _ = c.cuts.try_send(Arrival { ticket: start.ticket, cut: .Err(why) }) }
+            }
+            order = match try c.orders.recv() { .Ok(o) => .Some(o), .Err(_) => .None }
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move loading)
+        }
+        if order is .Some(.Halt) { let _ = c.cuts.try_send(Arrival { ticket: start.ticket, cut: .Err(stopped()) }) }
+    }
+}
+
+priv fn Cutter.load_from(c: Cutter, place: Place, offer: Offer, start: Start) needs { Network } fails { Error } {
+    let rates = Rates { throughput: c.throughput.load(.Relaxed) }
+    let usable = offer.master.video.len()
+    let delay = start.delay
+    let next_tick: Option<i64> = .None
+    for i in start.index..offer.cuts.len() - 1 {
+        let (from, to) = (offer.cuts[i], offer.cuts[i + 1])
+        let ahead = from.saturating_sub(c.position.load(.Acquire))
+        while ahead >= TARGET_MS {
+            if (try c.moved.recv()).is_err() { fail stopped() }
+            ahead = from.saturating_sub(c.position.load(.Acquire))
+        }
+        let (starts, ends) = (from.to_i64() * 1_000_000, to.to_i64() * 1_000_000)
+        let audio: Vec<Part> = []
+        if start.audio is .Some(id) {
+            if id == 0 || id > offer.audio.len() { fail misaligned() }
+            let (part, _) = place.part(offer.master.audio[id - 1].name, i, offer.audio[id - 1])?
+            // The sound goes on without a gap, whatever the playlist rounds.
+            if next_tick is .Some(t) && t != part.samples[0].dts { fail misaligned() }
+            let last = part.samples[part.samples.len() - 1]
+            next_tick = .Some(last.dts.saturating_add(last.duration.to_i64()))
+            audio.push(part)
+        }
+        let cut: Option<Cut> = .None
+        while cut.is_none() {
+            let choice = rates.choose([v.bps for v in offer.master.video[0..usable]], ahead.to_f64() / 1000.0)
+            let tier = offer.master.video[choice].tier
+            let (video, took) = match try c.pictures(place, offer, choice, i) {
+                .Ok(p) => p
+                .Err(why) => {
+                    if choice == 0 || !refused(why) { fail why }
+                    // The server can't make this size, or not now.
+                    usable = choice
+                    continue
+                }
+            }
+            rates.saw(video.data.len(), took)
+            c.throughput.store(rates.throughput, .Relaxed)
+            // The server starts the sound as late as the pictures.
+            let late = delay ?? if i != 0 { fail misaligned() } else if audio.is_empty() { video.first_pts() } else { audio[0].first_pts() }
+            if late < 0 || late > MOST_DELAY { fail misaligned() }
+            video.check_times(late, starts, ends)?
+            let closed = video.is_closed()?
+            if tier == .Direct {
+                // When the next part starts with pictures that need this one, and one of them would have to be shown before
+                // it, this part ends too early. Another size could not follow.
+                let last = std.i64.MIN
+                for s in video.samples { last = std.num.max<i64>(last, nanos(s.pts.saturating_add(s.duration.to_i64()), video.format.scale)) }
+                if !closed || (i + 2 < offer.cuts.len() && last - late < ends - 1_000_000) {
+                    if usable < 2 { fail misaligned() }
+                    usable -= 1
+                    continue
+                }
+            } else if !closed {
+                fail misaligned()
+            }
+            delay = .Some(late)
+            let cost = video.cost() + if audio.is_empty() { 0 } else { audio[0].cost() }
+            cut = .Some(Cut { video, audio: std.mem.take(mut audio), track: start.audio ?? 0, tier, delay: late, cost })
+        }
+        let .Some(made) = move cut else { fail misaligned() }
+        if !made.audio.is_empty() { made.audio[0].check_times(made.delay, starts, ends)? }
+        let cost = made.cost
+        if cost > MOST_HELD { fail .Media { what: "HLS cut exceeds buffer cap" } }
+        while c.held.load(.Acquire) > MOST_HELD - cost { if (try c.moved.recv()).is_err() { fail stopped() } }
+        let _ = c.held.fetch_add(cost, .AcqRel)
+        if (c.cuts.try_send(Arrival { ticket: start.ticket, cut: .Ok(made) })).is_err() { fail stopped() }
+        c.loaded.store(to, .Relaxed)
+    }
+}
+
+/// The pictures of part `i` in the size `choice`.
+priv fn Cutter.pictures(c: Cutter, place: Place, offer: Offer, choice: u64, i: u64) -> (Part, u64) needs { Network } fails { Error } {
+    let v = offer.master.video[choice]
+    let known: Option<Format> = c.formats.with { mut all =>
+        for f in all { if f.0 == choice { return .Some(f.1.clone()) } }
+        .None
+    }
+    let format = match move known {
+        .Some(f) => f
+        .None => {
+            if place.parts(v.name)? != offer.cuts { fail misaligned() }
+            let (_, f) = place.format(v.name, 0, .Some((v.width, v.height)))?
+            c.formats.with { mut all => all.push((choice, f.clone())) }
+            f
+        }
+    }
+    place.part(v.name, i, format)?
+}
+
+/// The parts, for the one who decodes.
+struct Stream {
+    cuts: Vec<u32>
+    /// None or one.
+    current: Vec<Cut> = []
+    /// How much later than the film the streams are, once it is known.
+    delay: Option<i64>
+    tier: Tier
+    /// Of the pictures from the next packet on, when they are described another way than before.
+    change: Option<container.mkv.Codec> = .None
+    index: u64 = 0
+    ticket: u64 = 0
+    /// Nothing more comes for this ticket: loading failed or was stopped.
+    over: bool = false
+}
+
+/// Starts to load the film from its start.
+fn Film.stream(c: Cutter, offer: Offer) -> Film {
+    let start = Start { ticket: 0, index: 0, audio: first_of(offer.tracks, .Audio), delay: offer.master.delay_nanos }
+    let _ = c.orders.try_send(.Load { start })
+    let duration = offer.cuts[offer.cuts.len() - 1].to_f64() * 0.001
+    Film { stream: [Stream { cuts: offer.cuts.clone(), delay: offer.master.delay_nanos, tier: offer.master.video[0].tier }], tracks: offer.tracks.clone(), duration }
+}
+
+priv fn Stream.drop(mut s: Stream, c: Cutter) {
+    if !s.current.is_empty() { c.release(s.current[0].cost) }
+    s.current.clear()
+}
+
+fn Stream.next(mut s: Stream, c: Cutter, selected: [u64]) -> Option<Packet> fails { Error } {
+    if !s.current.is_empty() && s.current[0].take(selected)? is .Some(p) { return .Some(p) }
+    // Before the wait, so that there is room for the next one.
+    s.drop(c)
+    if s.index + 1 >= s.cuts.len() { return .None }
+    if s.over { fail stopped() }
+    let cut = match try c.receive(s.ticket) {
+        .Ok(cut) => cut
+        .Err(why) => {
+            s.over = true
+            fail why
+        }
+    }
+    if cut.tier != s.tier {
+        s.tier = cut.tier
+        s.change = .Some(cut.video.format.codec.clone())
+    }
+    s.delay = .Some(cut.delay)
+    s.current.push(cut)
+    s.index += 1
+    let first = s.current[0].take(selected)?
+    if first.is_none() { fail misaligned() }
+    first
+}
+
+/// The next part that was loaded for this ticket. Others are from before a seek.
+priv fn Cutter.receive(c: Cutter, ticket: u64) -> Cut fails { Error } {
+    while true {
+        let a = try { (c.cuts.recv_timeout(PART_WITHIN))? } catch {
+            std.sync.RecvTimeoutError.Timeout => fail .Media { what: "HLS cut timed out" }
+            std.sync.RecvTimeoutError.Closed => fail stopped()
+        }
+        let Arrival { ticket: of, cut } = move a
+        if of == ticket { return (move cut)? }
+        if cut is .Ok(old) { c.release(old.cost) }
+    }
+    fail stopped()
+}
+
+/// Where the film plays, in seconds.
+fn Stream.at(s: Stream, c: Cutter, seconds: f64) {
+    c.position.store((seconds * 1000.0).to_u32(), .Release)
+    let _ = c.moved.try_send(1)
+}
+
+fn Stream.seek(mut s: Stream, c: Cutter, target: i64, audio: Option<u64>) {
+    s.drop(c)
+    s.change = .None
+    let ms = (std.num.max<i64>(target, 0) / 1_000_000).to_u32()
+    let after = std.slice.partition_point(s.cuts) { x => x <= ms }
+    s.index = std.num.min<u64>(after.saturating_sub(1), s.cuts.len() - 2)
+    s.ticket += 1
+    s.over = false
+    c.position.store(ms, .Release)
+    c.loaded.store(ms, .Relaxed)
+    let _ = c.orders.try_send(.Load { start: Start { ticket: s.ticket, index: s.index, audio, delay: s.delay } })
+}

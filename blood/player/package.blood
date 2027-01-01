@@ -1,0 +1,24 @@
+/// Plays a film: reads it from a file or a server, decodes ahead in tasks of its own, and gives each picture when its time
+/// comes, which the sound says. Ported from `crates/player`, whose rights stay with Anomaly.
+Package {
+    name: "player"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    // Only the tests need it, for the services of the system.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "container", source: .Path { path: "../container" }, caps: [] }
+        Dep { name: "h264", source: .Path { path: "../h264" }, caps: [] }
+        Dep { name: "hevc", source: .Path { path: "../hevc" }, caps: [] }
+        Dep { name: "vp9", source: .Path { path: "../vp9" }, caps: [] }
+        Dep { name: "av1", source: .Path { path: "../av1" }, caps: [] }
+        Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }
+        Dep { name: "ac3", source: .Path { path: "../ac3" }, caps: [] }
+        Dep { name: "opus", source: .Path { path: "../opus" }, caps: [] }
+        Dep { name: "subtitle", source: .Path { path: "../subtitle" }, caps: [] }
+        Dep { name: "sound", source: .Path { path: "../sound" }, caps: [], allow_ffi: true }
+        Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }
+        Dep { name: "flicks_gpu", source: .Path { path: "../gpu" }, caps: [], allow_ffi: true }
+        Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }
+    ]
+}

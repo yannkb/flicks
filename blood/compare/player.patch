@@ -1,0 +1,393 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b12fd49..78ff127 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1630,6 +1630,7 @@ dependencies = [
+ name = "flicks-player"
+ version = "0.0.0"
+ dependencies = [
++ "data-encoding",
+  "flicks-aac",
+  "flicks-ac3",
+  "flicks-audio",
+diff --git a/crates/av1/src/decoder.rs b/crates/av1/src/decoder.rs
+index ef10338..34f2d80 100644
+--- a/crates/av1/src/decoder.rs
++++ b/crates/av1/src/decoder.rs
+@@ -238,7 +238,7 @@ pub struct Decoder {
+ fn default_threads() -> usize {
+     #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+     {
+-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
++        std::env::var("THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16))
+     }
+     #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+     {
+diff --git a/crates/h264/src/decoder.rs b/crates/h264/src/decoder.rs
+index 2724a55..bd9322d 100644
+--- a/crates/h264/src/decoder.rs
++++ b/crates/h264/src/decoder.rs
+@@ -115,7 +115,7 @@ impl Default for Decoder {
+ pub fn default_threads() -> usize {
+     #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+     {
+-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
++        std::env::var("THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16))
+     }
+     #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+     {
+diff --git a/crates/hevc/src/decoder.rs b/crates/hevc/src/decoder.rs
+index 0c2c2a5..a3a8513 100644
+--- a/crates/hevc/src/decoder.rs
++++ b/crates/hevc/src/decoder.rs
+@@ -102,7 +102,7 @@ impl Default for Decoder {
+ fn default_threads() -> usize {
+     #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+     {
+-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
++        std::env::var("THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16))
+     }
+     #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+     {
+diff --git a/crates/opus/src/celt/bands.rs b/crates/opus/src/celt/bands.rs
+index c86383b..7a46263 100644
+--- a/crates/opus/src/celt/bands.rs
++++ b/crates/opus/src/celt/bands.rs
+@@ -90,8 +90,8 @@ fn exp_rotation(x: &mut [f32], len: usize, stride: usize, k: usize, spread: usiz
+     let factor = SPREAD_FACTOR[spread - 1];
+     let gain = len as f32 / (len + factor * k) as f32;
+     let theta = 0.5 * gain * gain;
+-    let c = (0.5 * std::f32::consts::PI * theta).cos();
+-    let s = (0.5 * std::f32::consts::PI * (1.0 - theta)).cos();
++    let c = (f64::from(0.5 * std::f32::consts::PI * theta)).cos() as f32;
++    let s = (f64::from(0.5 * std::f32::consts::PI * (1.0 - theta))).cos() as f32;
+     let mut stride2 = 0;
+     if len >= 8 * stride {
+         stride2 = 1;
+@@ -1034,7 +1034,7 @@ pub fn anti_collapse(input: AntiCollapseInput<'_>) {
+     for i in start..end {
+         let n0 = (EBANDS[i + 1] - EBANDS[i]) as usize;
+         let depth = ((1 + pulses[i]) as u32 / n0 as u32) >> lm;
+-        let thresh = 0.5 * (-0.125 * depth as f32).exp2();
++        let thresh = 0.5 * (f64::from(-0.125 * depth as f32).exp2() as f32);
+         let sqrt_1 = 1.0 / ((n0 << lm) as f32).sqrt();
+         for ch in 0..c {
+             let mut p1 = prev1[ch * NB_EBANDS + i];
+@@ -1044,7 +1044,7 @@ pub fn anti_collapse(input: AntiCollapseInput<'_>) {
+                 p2 = p2.max(prev2[NB_EBANDS + i]);
+             }
+             let ediff = (log_e[ch * NB_EBANDS + i] - p1.min(p2)).max(0.0);
+-            let mut r = 2.0 * (-ediff).exp2();
++            let mut r = 2.0 * (f64::from(-ediff).exp2() as f32);
+             if lm == 3 {
+                 r *= std::f32::consts::SQRT_2;
+             }
+@@ -1099,7 +1099,7 @@ pub fn denormalise_bands(input: DenormaliseBandsInput<'_>) {
+         let lo = mm * EBANDS[i] as usize;
+         let hi = mm * EBANDS[i + 1] as usize;
+         let lg = band_log_e[i] + E_MEANS[i];
+-        let g = lg.min(32.0).exp2();
++        let g = f64::from(lg.min(32.0)).exp2() as f32;
+         for j in lo..hi {
+             freq[j] = x[j] * g;
+         }
+diff --git a/crates/player/Cargo.toml b/crates/player/Cargo.toml
+index 0abb784..6896d4b 100644
+--- a/crates/player/Cargo.toml
++++ b/crates/player/Cargo.toml
+@@ -26,6 +26,7 @@ thiserror = "2"
+ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
+ 
+ [dev-dependencies]
++data-encoding = "2.11.1"
+ flicks-testkit = { path = "../testkit" }
+ flicks-server = { path = "../server" }
+ hyper = "1"
+diff --git a/crates/player/examples/player.rs b/crates/player/examples/player.rs
+new file mode 100644
+index 0000000..83836e0
+--- /dev/null
++++ b/crates/player/examples/player.rs
+@@ -0,0 +1,27 @@
++//! The other half of `blood/compare/player.blood`.
++use flicks_player::{Source, script};
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if args[0] == "playlist" {
++        for path in &args[2..] {
++            println!("{}", script::told_playlist(&std::fs::read(path).unwrap(), &args[1]));
++        }
++        return;
++    }
++    if args[0] == "rates" {
++        print!("{}", script::told_rates(&std::fs::read_to_string(&args[1]).unwrap()));
++        return;
++    }
++    let n = if args[0] == "net" { 5 } else { 2 };
++    let source = if args[0] == "net" {
++        let server = flicks_client::keys::parse_public(&data_encoding::BASE64URL_NOPAD.decode(args[2].as_bytes()).unwrap()).unwrap();
++        let connection = flicks_client::Connection::pinned(flicks_client::keys::generate().unwrap(), &server, args[1].clone());
++        Source::Network { connection: std::sync::Arc::new(connection.unwrap()), file: args[3].parse().unwrap(), size: args[4].parse().unwrap() }
++    } else {
++        Source::Local(args[1].clone().into())
++    };
++    let text = std::fs::read_to_string(&args[n]).unwrap();
++    for line in script::tell(source, args.len() > n + 1, &text.lines().collect::<Vec<_>>()) {
++        println!("{line}");
++    }
++}
+diff --git a/crates/player/src/hls.rs b/crates/player/src/hls.rs
+index 9642a5c..91a801e 100644
+--- a/crates/player/src/hls.rs
++++ b/crates/player/src/hls.rs
+@@ -1,6 +1,6 @@
+ //! Signed Flicks VOD. One cancellable downloader buffers compressed cuts; the existing decode
+ //! worker consumes them in decode-time order. Neither network I/O nor decoder changes run on display.
+-mod playlist;
++pub(crate) mod playlist;
+ use crate::{
+     AdaptiveStats, Error, Result, Tier, Track, TrackKind,
+     abr::Abr,
+diff --git a/crates/player/src/hls/playlist.rs b/crates/player/src/hls/playlist.rs
+index afb2b22..0bc3599 100644
+--- a/crates/player/src/hls/playlist.rs
++++ b/crates/player/src/hls/playlist.rs
+@@ -51,25 +51,25 @@ fn index(s: &str) -> bool {
+     s.parse::<u32>().is_ok_and(|i| s == i.to_string())
+ }
+ 
+-pub(super) struct Variant {
++pub(crate) struct Variant {
+     pub name: String,
+     pub tier: Tier,
+     pub bps: u64,
+     pub size: [u32; 2],
+ }
+-pub(super) struct Audio {
++pub(crate) struct Audio {
+     pub name: String,
+     pub label: String,
+     pub language: String,
+     pub default: bool,
+ }
+-pub(super) struct Master {
++pub(crate) struct Master {
+     pub video: Vec<Variant>,
+     pub audio: Vec<Audio>,
+     pub origin_ns: Option<i64>,
+ }
+ 
+-pub(super) fn master(bytes: &[u8]) -> Result<Master> {
++pub(crate) fn master(bytes: &[u8]) -> Result<Master> {
+     let mut video = Vec::<Variant>::new();
+     let mut audio = Vec::<Audio>::new();
+     let mut stereo = false;
+@@ -145,7 +145,7 @@ pub(super) fn master(bytes: &[u8]) -> Result<Master> {
+ 
+ /// Millisecond cut points. EXT-X-MAP and every segment URI must identify this same track;
+ /// no redirects, keys, discontinuities, byte ranges, live windows or unscoped signed GETs.
+-pub(super) fn media(bytes: &[u8], name: &str) -> Result<Vec<u32>> {
++pub(crate) fn media(bytes: &[u8], name: &str) -> Result<Vec<u32>> {
+     let mut cuts = vec![0u32];
+     let (mut map, mut ended) = (false, false);
+     let mut lines = lines(bytes, 8 << 20)?;
+diff --git a/crates/player/src/lib.rs b/crates/player/src/lib.rs
+index 7116f57..133db06 100644
+--- a/crates/player/src/lib.rs
++++ b/crates/player/src/lib.rs
+@@ -11,6 +11,7 @@ mod demux;
+ mod hls;
+ mod source;
+ mod video;
++pub mod script;
+ mod worker;
+ 
+ pub use abr::{AdaptiveStats, Tier};
+diff --git a/crates/player/src/script.rs b/crates/player/src/script.rs
+new file mode 100644
+index 0000000..8b62672
+--- /dev/null
++++ b/crates/player/src/script.rs
+@@ -0,0 +1,169 @@
++//! The other half of `blood/player/script.blood`.
++use crate::{AudioSink, Error, Player, Source, VideoFrame, worker};
++use std::fmt::Write;
++use std::time::{Duration, Instant};
++
++fn mix(h: u32, x: u32) -> u32 {
++    h.wrapping_mul(31).wrapping_add(x)
++}
++
++impl Player {
++    fn settle(&mut self) -> crate::Result<()> {
++        if self.worker.pending {
++            let batch = self.worker.wait()?;
++            self.accept(batch)?;
++        }
++        Ok(())
++    }
++
++    fn heard(&self) -> String {
++        let (mut h, mut n) = (7u32, 0);
++        for c in &self.audio_pending {
++            h = mix(mix(h, c.pts.to_bits() as u32), c.rate);
++            for x in &c.samples {
++                h = mix(h, x.to_bits());
++            }
++            n += c.samples.len();
++        }
++        format!("{n}:{h}")
++    }
++
++    pub fn obey(&mut self, t0: Instant, line: &str) -> String {
++        let w: Vec<&str> = line.split(' ').collect();
++        let n = |i: usize| w.get(i).and_then(|w| w.parse::<f64>().ok()).unwrap_or(0.0);
++        let id = w.get(1).and_then(|w| w.parse::<usize>().ok());
++        let at = |ns: f64| t0 + Duration::from_nanos(ns as u64);
++        let mut out = String::new();
++        let mut failed: Option<Error> = None;
++        match w[0] {
++            "play" => self.play(),
++            "pause" => {
++                self.update_clock(at(n(1)));
++                self.running = false;
++                self.state = crate::State::Paused;
++            }
++            "seek" => failed = self.seek(n(1)).err(),
++            "audio" => failed = self.select_audio(id).err(),
++            "subtitle" => failed = self.select_subtitle(id).err(),
++            "srt" => self.set_subtitles(flicks_subtitle::parse_srt(line[4..].replace('|', "\n").as_bytes()).ok()),
++            "wait" => std::thread::sleep(Duration::from_millis(n(1) as u64)),
++            "next" => {
++                failed = self.settle().err();
++                write!(out, "{} ", self.heard()).unwrap();
++                if failed.is_none() {
++                    match self.next_frame_for_display(at(n(1))) {
++                        Ok(Some(f)) => out.push_str(&told(&f)),
++                        Ok(None) => out.push('-'),
++                        Err(e) => failed = Some(e),
++                    }
++                }
++            }
++            _ => {
++                for t in &self.tracks {
++                    write!(out, "[{} {:?} {} {} {} {}]", t.id, t.kind, t.language, t.name, t.default, t.enabled)
++                        .unwrap();
++                }
++            }
++        }
++        if let Some(e) = failed {
++            write!(out, "! {e}").unwrap();
++        }
++        let s = self.stats();
++        write!(
++            out,
++            " {:?} {} {} {} {} {} {} {}",
++            self.state,
++            self.position.to_bits(),
++            self.duration.to_bits(),
++            s.decoded,
++            s.displayed,
++            s.dropped,
++            s.av_offset.to_bits(),
++            s.hardware_fallbacks
++        )
++        .unwrap();
++        for c in self.active_cues() {
++            write!(out, " <{} {} {}>", c.start_ms, c.end_ms, c.text().replace('\n', "|")).unwrap();
++        }
++        out
++    }
++}
++
++fn told(f: &VideoFrame) -> String {
++    let (c, k) = (f.crop(), f.color());
++    let what = format!(
++        "{} {},{},{},{} {:?} {:?} {:?} {:?}",
++        f.pts().to_bits(),
++        c[0],
++        c[1],
++        c[2],
++        c[3],
++        k.matrix,
++        k.range,
++        k.transfer,
++        k.primaries
++    );
++    match f {
++        VideoFrame::Hardware(_) => format!("{what} mac"),
++        VideoFrame::Software(v) => {
++            let f = v.as_frame();
++            let h = f.planes[0].iter().chain(f.planes[1]).fold(7, |h, b| mix(h, u32::from(*b)));
++            format!("{what} {h}")
++        }
++    }
++}
++
++pub fn tell(source: Source, here: bool, lines: &[&str]) -> Vec<String> {
++    let open = move || {
++        let mut d = worker::Decoder::open(source)?;
++        if here {
++            d.software = true;
++            d.video = crate::video::Decoder::new(&d.tracks.get(d.video_track).ok_or(Error::Track)?.codec, true)?;
++        }
++        Player::from_decoder(d, AudioSink::Null)
++    };
++    let open_it = open;
++    match open_it() {
++        Ok(mut p) => {
++            let t0 = Instant::now();
++            lines.iter().map(|l| p.obey(t0, l)).collect()
++        }
++        Err(e) => vec![format!("! {e}")],
++    }
++}
++
++pub fn told_playlist(data: &[u8], name: &str) -> String {
++    use crate::hls::playlist;
++    if name != "master" {
++        return playlist::media(data, name).map_or_else(|e| e.to_string(), |c| format!("{c:?}"));
++    }
++    match playlist::master(data) {
++        Ok(m) => {
++            let mut out = m.origin_ns.map_or("-".to_string(), |n| n.to_string());
++            for v in &m.video {
++                write!(out, " {} {:?} {} {}x{}", v.name, v.tier, v.bps, v.size[0], v.size[1]).unwrap();
++            }
++            for a in &m.audio {
++                write!(out, " {}|{}|{}|{}", a.name, a.label, a.language, a.default).unwrap();
++            }
++            out
++        }
++        Err(e) => e.to_string(),
++    }
++}
++
++pub fn told_rates(text: &str) -> String {
++    let mut out = String::new();
++    let mut r = crate::abr::Abr::new(0);
++    for line in text.lines() {
++        let w: Vec<&str> = line.split(' ').collect();
++        if w[0] == "saw" {
++            r.observe(w[1].parse().unwrap(), Duration::from_nanos(w[2].parse().unwrap()));
++        } else {
++            let rates: Vec<u64> = w[2..].iter().map(|x| x.parse().unwrap()).collect();
++            write!(out, "{} ", r.choose(rates.into_iter(), w[1].parse().unwrap())).unwrap();
++        }
++        writeln!(out, "{}", r.bps).unwrap();
++    }
++    out
++}
+diff --git a/crates/vp9/src/decoder.rs b/crates/vp9/src/decoder.rs
+index 4c2e194..dff1b39 100644
+--- a/crates/vp9/src/decoder.rs
++++ b/crates/vp9/src/decoder.rs
+@@ -92,7 +92,7 @@ impl Default for Decoder {
+ fn default_threads() -> usize {
+     #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
+     {
+-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16)
++        std::env::var("THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(16))
+     }
+     #[cfg(not(all(feature = "threads", not(target_arch = "wasm32"))))]
+     {

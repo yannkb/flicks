@@ -1,0 +1,196 @@
+/// The playlists that a Flicks server writes (RFC 8216), and no others: pictures and sound apart, the whole film at once.
+/// The names in them are checked, and what is asked for is always a part of the same file.
+namespace player
+
+priv fn bad() -> Error { Error.Media { what: "invalid Flicks HLS playlist" } }
+
+/// The most sound tracks.
+priv const MOST_SOUNDS: u64 = 32
+/// A week, in milliseconds.
+priv const LONGEST: u64 = 7 * 24 * 3600 * 1000
+
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) }
+
+/// What is after `#EXTM3U`, without empty lines.
+priv fn lines(data: [u8], most: u64) -> Vec<str> fails { Error } {
+    if data.len() > most { fail bad() }
+    let text = std.bytes.to_str(data) ?? fail bad()
+    let out: Vec<str> = []
+    let (from, first) = (0u64, true)
+    while from < text.len() {
+        let rest: view str = text[from..]
+        let end = rest.find("\n") ?? rest.len()
+        let line: view str = rest[0..end]
+        if end < rest.len() && line.ends_with("\r") { line = line[0..end - 1] }
+        from += end + 1
+        if first {
+            if line != "#EXTM3U" { fail bad() }
+            first = false
+            continue
+        }
+        if line.len() > 2048 { fail bad() }
+        for c in std.text.chars(line) { if is_control(c) { fail bad() } }
+        if !line.is_empty() { out.push(line.to_owned()) }
+    }
+    if first { fail bad() }
+    out
+}
+
+/// A whole number up to `most`, as Rust reads one: a plus sign and zeros may come first.
+priv fn number(text: str, most: u64) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text[0..] }
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(digits) {
+        if !std.text.is_ascii_digit(b) { return .None }
+        n = n.saturating_mul(10).saturating_add((b - '0').to_u64())
+        if n > most { return .None }
+    }
+    .Some(n)
+}
+
+/// Whether it is the plain number of a track.
+priv fn is_index(text: str) -> bool { number(text, std.u32.MAX.to_u64()) is .Some(n) && "$n" == text }
+
+/// The text after `start`.
+priv fn after(line: str, start: str) -> Option<str> { if line.starts_with(start) { .Some(line[start.len()..].clone()) } else { .None } }
+
+/// The text before `end`.
+priv fn before(line: str, end: str) -> Option<str> { if line.ends_with(end) { .Some(line[0..line.len() - end.len()].clone()) } else { .None } }
+
+/// A comma between quotes doesn't end a value.
+priv fn attributes(text: str) -> Vec<(str, str)> fails { Error } {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let rest: view str = text[from..]
+        let cut = rest.find("=") ?? fail bad()
+        let key: view str = rest[0..cut]
+        if out.len() >= 24 || cut == 0 || (std.bytes.of_str(key).any { b => !(b >= 'A' && b <= 'Z') && b != '-' }) || (out.any { a => a.0 == key }) { fail bad() }
+        let value: view str = rest[cut + 1..]
+        from += cut + 1
+        if value.starts_with("\"") {
+            let end = value[1..].find("\"") ?? fail bad()
+            out.push((key.to_owned(), value[1..1 + end].clone()))
+            from += end + 2
+        } else {
+            let end = value.find(",") ?? value.len()
+            out.push((key.to_owned(), value[0..end].clone()))
+            from += end
+        }
+        if from == text.len() { break }
+        // Something has to follow a comma.
+        if !text[from..].starts_with(",") || from + 1 == text.len() { fail bad() }
+        from += 1
+    }
+    out
+}
+
+priv fn value(attributes: [(str, str)], key: str) -> str fails { Error } {
+    for a in attributes { if a.0 == key { return a.1.clone() } }
+    fail bad()
+}
+
+/// One size of the film.
+struct Variant { name: str, tier: Tier, bps: u64, width: u32, height: u32 }
+
+struct Sounds { name: str, label: str, language: str, default: bool }
+
+struct Master {
+    /// The smallest first, the film as it is last.
+    video: Vec<Variant>
+    audio: Vec<Sounds>
+    /// How much later than the film its streams are.
+    delay_nanos: Option<i64> = .None
+}
+
+fn read_master(data: [u8]) -> Master fails { Error } {
+    let m = Master { video: [], audio: [] }
+    let stereo = false
+    let all = lines(data, 64 << 10)?
+    let i: u64 = 0
+    while i < all.len() {
+        let line = all[i].clone()
+        i += 1
+        if after(line, "#EXT-X-STREAM-INF:") is .Some(text) {
+            let a = attributes(text)?
+            if i == all.len() { fail bad() }
+            let name = before(all[i], ".m3u8") ?? fail bad()
+            i += 1
+            let tier: Tier = match name { "v480" => .P480, "v720" => .P720, "v1080" => .P1080, _ => if is_index(name) { .Direct } else { fail bad() } }
+            let rate = value(a, "AVERAGE-BANDWIDTH") ?? value(a, "BANDWIDTH")?
+            let bps = number(rate, 10_000_000_000) ?? fail bad()
+            let size = value(a, "RESOLUTION")?
+            let x = size.find("x") ?? fail bad()
+            let width = number(size[0..x], 65535) ?? fail bad()
+            let height = number(size[x + 1..], 65535) ?? fail bad()
+            if bps == 0 || width == 0 || height == 0 { fail bad() }
+            let (width, height) = (width.to_u32(), height.to_u32())
+            if (m.video.any { v => v.tier == tier || (v.width == width && v.height == height) }) { fail bad() }
+            if tier != .Direct && (try value(a, "AUDIO")) is .Ok(group) {
+                if group != "stereo" { fail bad() }
+                stereo = true
+            }
+            m.video.push(Variant { name, tier, bps, width, height })
+        } else if after(line, "#EXT-X-SESSION-DATA:") is .Some(text) {
+            let a = attributes(text)?
+            if value(a, "DATA-ID")? == "org.flicks.presentation-delay-us" {
+                let us = number(value(a, "VALUE")?, 17_000_000) ?? fail bad()
+                if m.delay_nanos.is_some() { fail bad() }
+                m.delay_nanos = .Some(us.to_i64() * 1000)
+            }
+        } else if after(line, "#EXT-X-MEDIA:") is .Some(text) {
+            let a = attributes(text)?
+            if value(a, "TYPE")? != "AUDIO" { fail bad() }
+            let name = before(value(a, "URI")?, ".m3u8") ?? fail bad()
+            let group = value(a, "GROUP-ID")?
+            // The sound as it is in the file, which only `Direct` has.
+            if group == "audio" && is_index(name) { continue }
+            if group != "stereo" || !name.starts_with("a") || !is_index(name[1..]) { fail bad() }
+            if m.audio.len() == MOST_SOUNDS || (m.audio.any { s => s.name == name }) { fail bad() }
+            m.audio.push(Sounds { name, label: value(a, "NAME")?, language: value(a, "LANGUAGE")?, default: value(a, "DEFAULT")? == "YES" })
+        } else if !line.starts_with("#") || (line.starts_with("#EXT") && line != "#EXT-X-VERSION:7") {
+            fail bad()
+        }
+    }
+    m.video.sort_by_key({ v => (v.bps, v.tier == .Direct) })
+    if m.video.is_empty() || m.video[m.video.len() - 1].tier != .Direct || stereo == m.audio.is_empty() { fail bad() }
+    m
+}
+
+/// Where the parts of the track `name` start, in milliseconds, and where the last one ends. Each of them has to be the
+/// one of this track that comes next.
+fn read_parts(data: [u8], name: str) -> Vec<u32> fails { Error } {
+    let cuts: Vec<u32> = [0]
+    let (start, ended) = (false, false)
+    let all = lines(data, 8 << 20)?
+    let i: u64 = 0
+    while i < all.len() {
+        let line = all[i].clone()
+        i += 1
+        if ended { fail bad() }
+        if after(line, "#EXTINF:") is .Some(text) {
+            let text = before(text, ",") ?? fail bad()
+            if (std.bytes.of_str(text).any { b => !std.text.is_ascii_digit(b) && b != '.' }) || !start { fail bad() }
+            let seconds = std.num.parse_f64(text) ?? fail bad()
+            if !(seconds >= 0.001 && seconds <= 32.0) { fail bad() }
+            let end = cuts[cuts.len() - 1].to_u64() + std.f64.round(seconds * 1000.0).to_u64()
+            if end > LONGEST || cuts.len() > 151_200 || i == all.len() || all[i] != "$name/${cuts.len() - 1}.m4s" { fail bad() }
+            i += 1
+            cuts.push(end.to_u32())
+        } else if after(line, "#EXT-X-MAP:") is .Some(text) {
+            if start || text != "URI=\"$name/init.mp4\"" { fail bad() }
+            start = true
+        } else if line == "#EXT-X-ENDLIST" {
+            ended = true
+        } else if after(line, "#EXT-X-TARGETDURATION:") is .Some(text) {
+            if (number(text, 32) ?? 0) == 0 { fail bad() }
+        } else if line != "#EXT-X-VERSION:7" && line != "#EXT-X-PLAYLIST-TYPE:VOD" && line != "#EXT-X-MEDIA-SEQUENCE:0" && (!line.starts_with("#") || line.starts_with("#EXT")) {
+            fail bad()
+        }
+    }
+    if !ended || cuts.len() < 2 { fail bad() }
+    // Only the last one may be short.
+    for i in 1..cuts.len() - 1 { if cuts[i] - cuts[i - 1] < 4000 { fail bad() } }
+    cuts
+}

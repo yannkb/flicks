@@ -1,0 +1,331 @@
+/// The task that reads and decodes ahead of what is shown. The player asks for one batch at a time.
+namespace player
+
+/// What it takes to reach a server.
+pub bundle Network = { std.os.Libc, client.Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+
+/// What `Link.run` needs.
+pub bundle Decoding = { Network, std.sys.Fs, platform.Mac }
+
+/// How far ahead of the position is decoded, in seconds.
+priv const HORIZON: f64 = 0.35
+/// The most pictures and samples of sound that wait. A bad film can have its sound hours after its pictures.
+const MOST_PICTURES: u64 = 64
+const MOST_SAMPLES: u64 = 2_000_000
+/// The most subtitles at once.
+priv const MOST_CUES: u64 = 1024
+
+/// Where the film comes from.
+pub enum Source {
+    File { path: str }
+    /// A file of this many bytes on a server, which its list of files says.
+    Server { connection: client.Connection, file: i64, size: u64 }
+}
+
+/// The checked copy on this device if there is one. `server` is the server's key.
+pub fn Source.prefer_copy(move s: Source, downloads: client.Downloads, server: str) -> Source needs { std.sys.Fs } {
+    if s is .Server { file, .. } && downloads.local_file(server, file) is .Some(path) { return .File { path } }
+    s
+}
+
+enum Order {
+    /// Decode until a little after this position.
+    Fill { position: f64 }
+    Seek { target: f64, audio: Option<u64>, subtitle: Option<u64> }
+}
+
+/// What the film has, said once.
+struct Opened { tracks: Vec<Track>, audio: Option<u64>, subtitle: Option<u64>, duration: f64, tier: Option<Tier> }
+
+/// What was decoded for one order, or why it couldn't be.
+linear struct Batch {
+    why: Option<Error> = .None
+    opened: Option<Opened> = .None
+    pictures: Vec<Picture>
+    chunks: Vec<Chunk> = []
+    subtitles: subtitle.Track = subtitle.Track.new([])
+    audio_end: f64 = 0.0
+    video_end: f64 = 0.0
+    /// Nothing comes after this.
+    ended: bool = false
+    /// No sound comes after this.
+    audio_ended: bool = false
+    is_mac: bool = false
+    decoded: u64 = 0
+    fallbacks: u64 = 0
+}
+
+fn Batch.failed(move why: Error) -> Batch { Batch { why: .Some(why), pictures: Vec.new_linear<Picture>() } }
+
+fn Batch.drop(move b: Batch) needs { platform.Mac } {
+    let Batch { pictures, .. } = move b
+    release_all(move pictures)
+}
+
+/// Between a `Player` and the tasks that work for it. For one film: `run` has to go on in a task of its own for as long
+/// as the player lives. Has to end with `close`, after that task.
+pub struct Link {
+    priv orders: std.sync.Channel<Order>
+    priv answers: std.sync.Channel<Batch>
+    priv ahead: Ahead
+    priv cutter: Cutter
+    /// 0 to decode with the Mac if it can.
+    priv threads: u64
+}
+
+pub fn Link.new() -> Link { Link.with(0) }
+
+/// Decodes the pictures here, with this many threads.
+fn Link.with(threads: u64) -> Link { Link { orders: std.sync.Channel.new<Order>(1), answers: std.sync.Channel.unbounded<Batch>(), ahead: Ahead.new(), cutter: Cutter.new(), threads } }
+
+pub fn Link.close(move l: Link) needs { platform.Mac } {
+    let Link { orders, answers, ahead, cutter, .. } = move l
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.close_drain(move answers) { move b => (move b).drop() }
+    (move ahead).close()
+    (move cutter).close()
+}
+
+/// Ends `run`, wherever it waits.
+fn Link.stop(l: Link) {
+    l.orders.close()
+    l.ahead.stop()
+    l.cutter.stop()
+}
+
+priv fn Link.answer(l: Link, move b: Batch) needs { platform.Mac } {
+    if move l.answers.try_send(move b) is .Err(e) { match move e { .Full { item } | .Closed { item } => (move item).drop() } }
+}
+
+/// Opens the film and decodes what the player asks for, until that is closed.
+pub fn Link.run(l: Link, source: Source) needs { Decoding } {
+    // Nobody should wait for an answer after it.
+    defer l.answers.close()
+    match source {
+        .File { path } => if (try l.run_file(path)) is .Err(why) { l.answer(Batch.failed(why)) }
+        .Server { connection, file, size } => {
+            let place = Place { connection: connection.clone(), file }
+            match try place.offer(size) {
+                .Err(why) => l.answer(Batch.failed(why))
+                .Ok(.Some(offer)) => scope {
+                    let loading = fork { l.cutter.load(place, offer) }
+                    provide { container.Source.Memory([]) } { l.work(Film.stream(l.cutter, offer)) }
+                    std.tasks.scope_token().cancel()
+                    std.tasks.Task.join_ok(move loading)
+                }
+                .Ok(.None) => scope {
+                    let loading = fork { l.ahead.load(connection, file, size) }
+                    provide { Ranges(l.ahead, size) } { l.work_opened() }
+                    std.tasks.scope_token().cancel()
+                    std.tasks.Task.join_ok(move loading)
+                }
+            }
+        }
+    }
+}
+
+priv fn Link.run_file(l: Link, path: str) needs { Decoding } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { kind, .. } => fail .Io { why: "$kind" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { kind, .. } => fail .Io { why: "$kind" } }
+    provide { container.Source.File(fd, size) } { l.work_opened() }
+}
+
+priv fn Link.work_opened(l: Link) needs { container.Source, Decoding } {
+    match try Film.open() { .Ok(f) => l.work(f), .Err(why) => l.answer(Batch.failed(why)) }
+}
+
+priv fn Link.work(l: Link, move film: Film) needs { container.Source, Decoding } {
+    let d = match move (try Decoder.open(move film, l.threads)) {
+        .Ok(d) => move d
+        .Err(why) => {
+            l.answer(Batch.failed(why))
+            return
+        }
+    }
+    defer (move d).close()
+    let opened: Option<Opened> = .Some(Opened { tracks: d.film.tracks.clone(), audio: d.audio, subtitle: d.subtitle, duration: d.film.duration, tier: d.tier })
+    let order = Order.Fill { position: 0.0 }
+    while true {
+        let done = try d.obey(l, order)
+        l.answer(match done { .Ok(_) => d.batch(std.mem.take(mut opened)), .Err(why) => Batch.failed(why) })
+        order = l.orders.recv() ?? return
+    }
+}
+
+linear struct Decoder {
+    film: Film
+    video: u64
+    audio: Option<u64>
+    subtitle: Option<u64>
+    threads: u64
+    eyes: Eyes
+    /// One, or none without a sound track.
+    ears: Vec<Ears>
+    /// That of the pictures that go into `eyes` now.
+    tier: Option<Tier>
+    pictures: Vec<Picture>
+    chunks: Vec<Chunk> = []
+    subtitles: Vec<subtitle.Cue> = []
+    position: f64 = 0.0
+    /// What is before this is decoded, but not shown.
+    from: f64 = 0.0
+    audio_end: f64 = 0.0
+    video_end: f64 = 0.0
+    ended: bool = false
+    decoded: u64 = 0
+    fallbacks: u64 = 0
+}
+
+fn is_text(t: Track) -> bool { t.codec == .SubRip || t.codec == .WebVtt }
+
+fn Decoder.open(move film: Film, threads: u64) -> Decoder needs { platform.Mac, std.tasks.Tasks } fails { Error } {
+    let video = first_of(film.tracks, .Video) ?? fail .Media { what: "no video track" }
+    let audio = first_of(film.tracks, .Audio)
+    let subtitle = first_of(film.tracks, .Subtitle)
+    if subtitle is .Some(id) && !(film.tracks[id].default && is_text(film.tracks[id])) { subtitle = .None }
+    let eyes = Eyes.open(film.tracks[video].codec, threads)?
+    errdefer (move eyes).close()
+    let ears: Vec<Ears> = if audio is .Some(id) { [Ears.open(film.tracks[id].codec)?] } else { [] }
+    let tier: Option<Tier> = if film.stream.is_empty() { .None } else { .Some(film.stream[0].tier) }
+    Decoder { film, video, audio, subtitle, threads, eyes: move eyes, ears, tier, pictures: Vec.new_linear<Picture>() }
+}
+
+fn Decoder.close(move d: Decoder) needs { platform.Mac } {
+    let Decoder { eyes, pictures, .. } = move d
+    (move eyes).close()
+    release_all(move pictures)
+}
+
+fn Decoder.obey(mut d: Decoder, l: Link, order: Order) needs { container.Source, platform.Mac, std.tasks.Tasks } fails { Error } {
+    match order {
+        .Fill { position } => d.position = position
+        .Seek { target, audio, subtitle } => {
+            d.audio = audio
+            d.subtitle = subtitle
+            d.restart(l, target)?
+        }
+    }
+    d.fill(l)?
+}
+
+priv fn Decoder.batch(mut d: Decoder, move opened: Option<Opened>) -> Batch {
+    Batch {
+        opened
+        pictures: std.mem.replace(mut d.pictures, Vec.new_linear<Picture>())
+        chunks: std.mem.take(mut d.chunks)
+        subtitles: subtitle.Track.new(d.subtitles)
+        audio_end: d.audio_end
+        video_end: d.video_end
+        ended: d.ended
+        audio_ended: d.ended || d.sound_is_over()
+        is_mac: d.eyes.is_mac()
+        decoded: d.decoded
+        fallbacks: d.fallbacks
+    }
+}
+
+priv fn Decoder.sound_is_over(d: Decoder) -> bool { if d.audio is .Some(id) { d.film.is_over(id) } else { true } }
+
+priv fn to_nanos(seconds: f64) -> i64 { (seconds * 1e9).to_i64() }
+
+/// Starts again at `target`, with new decoders.
+priv fn Decoder.restart(mut d: Decoder, l: Link, target: f64) needs { container.Source, platform.Mac, std.tasks.Tasks } fails { Error } {
+    let shown: Option<Packet> = if d.subtitle is .Some(id) { d.film.subtitle_at(id, to_nanos(target))? } else { .None }
+    d.film.seek(l, d.video, to_nanos(target), d.audio)?
+    d.see_with(d.film.tracks[d.video].codec.clone())?
+    d.ears = if d.audio is .Some(id) { [Ears.open(d.film.tracks[id].codec)?] } else { [] }
+    release_all(std.mem.replace(mut d.pictures, Vec.new_linear<Picture>()))
+    d.chunks.clear()
+    d.subtitles.clear()
+    if shown is .Some(p) && cue_of(p) is .Some(c) { d.subtitles.push(c) }
+    d.position = target
+    d.from = target
+    d.video_end = target
+    d.audio_end = target
+    d.ended = false
+}
+
+fn Decoder.see_with(mut d: Decoder, codec: container.mkv.Codec) needs { platform.Mac, std.tasks.Tasks } fails { Error } {
+    let eyes = Eyes.open(codec, d.threads)?
+    std.mem.replace(mut d.eyes, move eyes).close()
+}
+
+priv fn cue_of(p: Packet) -> Option<subtitle.Cue> {
+    let start = std.num.max<i64>(p.pts, 0).to_u64()
+    subtitle.Cue.from_payload(start / 1_000_000, start.saturating_add(p.duration) / 1_000_000, p.data)
+}
+
+/// Decodes until there are pictures and sound for `HORIZON`.
+priv fn Decoder.fill(mut d: Decoder, l: Link) needs { container.Source, platform.Mac, std.tasks.Tasks } fails { Error } {
+    if !d.film.stream.is_empty() { d.film.stream[0].at(l.cutter, d.position) }
+    let horizon = d.position + HORIZON
+    let selected: Vec<u64> = [d.video]
+    if d.audio is .Some(id) { selected.push(id) }
+    if d.subtitle is .Some(id) { selected.push(id) }
+    for _ in 0..100_000u64 {
+        if d.ended || ((last_pts(d.pictures) ?? -1.0) >= horizon && (d.sound_is_over() || d.audio_end >= horizon)) { return }
+        if d.pictures.len_linear() >= MOST_PICTURES || samples_in(d.chunks) > MOST_SAMPLES { fail .Media { what: "interleaving exceeds playback buffer" } }
+        let packet = d.film.next(l, selected)?
+        if !d.film.stream.is_empty() && std.mem.take(mut d.film.stream[0].change) is .Some(codec) {
+            // What the old decoder still has comes before the first picture of the new one. The sound goes on.
+            d.see(.None)?
+            d.see_with(codec)?
+            d.tier = .Some(d.film.stream[0].tier)
+            d.film.tracks[d.video].codec = codec
+        }
+        let .Some(p) = packet else {
+            match try d.see(.None) {
+                .Ok(_) => d.ended = true
+                .Err(why) => d.fall_back(l, why)?
+            }
+            continue
+        }
+        if p.track == d.video {
+            d.video_end = std.num.max<f64>(d.video_end, (p.pts.to_f64() + p.duration.to_f64()) / 1e9)
+            if (try d.see(.Some(p))) is .Err(why) { d.fall_back(l, why)? }
+        } else if d.audio == .Some(p.track) {
+            d.hear(p)?
+        } else if cue_of(p) is .Some(cue) {
+            let now = (d.position * 1000.0).to_u64()
+            d.subtitles.retain({ c => c.end_ms > now })
+            if d.subtitles.len() >= MOST_CUES { fail .Media { what: "too many overlapping subtitles" } }
+            if !(d.subtitles.any { c => c == cue }) { d.subtitles.push(cue) }
+        }
+    }
+    fail .Media { what: "decode preroll exceeds limit" }
+}
+
+fn samples_in(chunks: [Chunk]) -> u64 {
+    let n: u64 = 0
+    for c in chunks { n += c.size() }
+    n
+}
+
+/// Decodes a picture, or takes out the last ones, and keeps those from `from` on.
+priv fn Decoder.see(mut d: Decoder, packet: Option<Packet>) needs { platform.Mac, std.tasks.Tasks } fails { Error } {
+    let got = d.eyes.decode(packet, d.tier)?
+    d.decoded += got.len_linear()
+    while move (try got.remove(0)) is .Ok(p) { if p.pts + 0.001 >= d.from { d.pictures.push_linear(move p) } else { (move p).release() } }
+    release_all(move got)
+}
+
+priv fn Decoder.hear(mut d: Decoder, p: Packet) fails { Error } {
+    if d.ears.is_empty() { return }
+    let c = d.ears[0].decode(p)?
+    let start = std.num.max<f64>(d.from, c.pts + std.num.max<i64>(-p.padding, 0).to_f64() / 1e9)
+    let end = c.end() - std.num.max<i64>(p.padding, 0).to_f64() / 1e9
+    if d.film.duration > 0.0 { end = std.num.min<f64>(end, d.film.duration) }
+    c.trim(start, end)
+    if c.frames() == 0 { return }
+    d.audio_end = std.num.max<f64>(d.audio_end, c.end())
+    d.chunks.push(c)
+}
+
+/// The Mac couldn't decode something: starts again at the position without it.
+priv fn Decoder.fall_back(mut d: Decoder, l: Link, move why: Error) needs { container.Source, platform.Mac, std.tasks.Tasks } fails { Error } {
+    if !d.eyes.is_mac() { fail why }
+    d.threads = most_threads()
+    d.fallbacks += 1
+    d.restart(l, d.position)?
+}

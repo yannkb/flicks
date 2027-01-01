@@ -1,0 +1,471 @@
+namespace player
+
+/// The same number as `told` of `../compare/plays.py` makes of text.
+fn sum(lines: [str]) -> u32 {
+    let h: u32 = 7
+    for i in 0..lines.len() {
+        if i > 0 { h = mix(h, 10) }
+        for b in std.bytes.of_str(lines[i]) { h = mix(h, b.to_u32()) }
+    }
+    h
+}
+
+/// A film with changes: `AT:BYTE` or `cut:SIZE`, with commas between.
+fn changed(film: [u8], changes: str) -> Vec<u8> {
+    let out = film.to_vec()
+    for c in changes.split(",") {
+        let w = c.split(":")
+        if w.len() != 2 { continue }
+        let y = std.text.parse_u64(w[1]) ?? 0
+        if w[0] == "cut" { out.truncate(y) } else { out[std.text.parse_u64(w[0]) ?? 0] = y.to_u8() }
+    }
+    out
+}
+
+/// Orders of `answers.txt`, in which one line has the times that follow each other.
+fn orders(lines: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines {
+        if l.starts_with("next ") { 
+            let times = l[5..].clone()
+            for t in times.split(" ") { out.push("next $t") }
+        } else { out.push(l.clone()) }
+    }
+    out
+}
+
+/// What Rust answered: the first line, and a number for each ten.
+fn same(name: str, said: [str], first: str, sums: str) -> bool needs { std.sys.Stdio } {
+    let words = said.to_vec()
+    for l in mut words { if l.contains("only 4:2:0 video supported") { l = "! decode: unsupported: only 4:2:0 video" } }
+    if words[0] != first {
+        std.sys.Stdio.eprintln("$name: ${words[0]} instead of $first")
+        return false
+    }
+    let want = sums.split(" ")
+    for i in 0..want.len() {
+        let some = words[std.num.min(i * 10, words.len())..std.num.min(i * 10 + 10, words.len())]
+        if "${sum(some)}" != want[i] {
+            std.sys.Stdio.eprintln("$name, from line ${i * 10}:")
+            for l in some { std.sys.Stdio.eprintln(l) }
+            return false
+        }
+    }
+    (words.len() + 9) / 10 == want.len()
+}
+
+/// `answers.txt` comes from `../compare/plays.py cases`, with the answers of Rust: films of all kinds, whole and damaged,
+/// played forwards, paused, moved and with other tracks.
+test "films play as in Rust" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let films: std.Map<str, Vec<u8>> = []
+        let lines = std.sys.Fs.read_text("player/answers.txt")?.lines()
+        let (i, bad, n) = (0u64, 0u64, 0u64)
+        std.test.with_temp_dir("player") { dir =>
+            while i < lines.len() {
+                let w = lines[i].split(" ")
+                i += 1
+                if w[0] == "film" { films.insert(w[1].clone(), std.enc.base64_decode_vec(std.bytes.of_str(w[2]), .Standard)?) }
+                if w[0] != "play" { continue }
+                let asked: Vec<str> = []
+                while lines[i].starts_with("> ") {
+                    asked.push(lines[i][2..].clone())
+                    i += 1
+                }
+                std.sys.Fs.write("$dir/f", changed(films.lookup(w[1]) ?? [], w[2]))?
+                if !same("${w[1]} ${w[2]}", tell(.File { path: "$dir/f" }, 1, orders(asked)), lines[i][2..], lines[i + 1][2..]) { bad += 1 }
+                i += 2
+                n += 1
+            }
+        }?
+        std.sys.Stdio.eprintln("$n plays")
+        assert bad == 0
+        assert n > 80
+    }
+}
+
+// ---------------------------------------------------------------- a server
+
+/// Serves one film in parts, and whole. `changes` has for a name its status, 0 to hang up, or bytes as `changed` takes.
+struct Fake { key: client.SecretKey, chain: Vec<u8>, parts: std.Map<str, Vec<u8>>, whole: Vec<u8>, changes: std.Map<str, str>, asked: std.sync.Mutex<Vec<str>>
+    /// Answers for a path that ends so wait, and so many connections end without one.
+    stalls: std.sync.Mutex<str>, drops: std.sync.Atomic<u32>
+}
+
+fn Fake.new(whole: [u8]) -> Fake needs { client.Native, std.sys.Random } fails { client.Error } {
+    let key = client.SecretKey.generate()?
+    Fake { key, chain: client.own_certificate(key, "flicks", 0, 4_000_000_000)?, parts: [], whole: whole.to_vec(), changes: [], asked: std.sync.Mutex.new([]), stalls: std.sync.Mutex.new(""), drops: std.sync.Atomic.new(0u32) }
+}
+
+fn Fake.close(move f: Fake) {
+    let Fake { asked, stalls, .. } = move f
+    let _ = std.sync.Mutex.into_inner(move stalls)
+    let _ = std.sync.Mutex.into_inner(move asked)
+}
+
+fn Fake.source(f: Fake, at: str) -> Source needs { client.Native, std.sys.Random } fails { client.Error } {
+    .Server { connection: client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at), file: 1, size: f.whole.len() }
+}
+
+fn Fake.count(f: Fake) -> u64 { f.asked.with { mut all => all.len() } }
+
+fn Fake.answer(f: Fake, head: str) -> Vec<u8> {
+    let path = head.split(" ")[1].clone()
+    f.asked.with { mut all => all.push(path.clone()) }
+    if path.starts_with("/files/") {
+        let range = head.split("range: bytes=")[1].split("\r\n")[0].split("-")
+        let (from, to) = (std.text.parse_u64(range[0]) ?? 0, std.num.min<u64>((std.text.parse_u64(range[1]) ?? 0) + 1, f.whole.len()))
+        return answer_of(206, f.whole[from..to])
+    }
+    let name = path["/hls/1/".len()..].clone()
+    let what = f.changes.lookup(name) ?? ""
+    if what != "" && !what.contains(":") {
+        let code = std.text.parse_u64(what) ?? 0
+        return if code == 0 { [] } else { answer_of(code, []) }
+    }
+    match f.parts.lookup(name) { .Some(data) => answer_of(200, changed(data, what)), .None => answer_of(404, []) }
+}
+
+fn answer_of(code: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("HTTP/1.1 $code X\r\ncontent-length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+fn Fake.handle(f: Fake, move fd: std.os.Fd) needs { client.Native, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { client.Error } {
+    let until = std.sync.wait_clock_ns() + 20 * SECOND
+    let w = client.Wire.accept(move fd, f.key, f.chain, until)?
+    defer client.Wire.close(move w)
+    let got: Vec<u8> = []
+    while !std.text.from_utf8_lossy(got).contains("\r\n\r\n") { if !w.read(mut got, until)? { return } }
+    if f.drops.load(.Acquire) > 0 {
+        let _ = f.drops.fetch_sub(1, .AcqRel)
+        return
+    }
+    let head = std.text.from_utf8_lossy(got)
+    let path = head.split(" ")[1].clone()
+    while f.stalls.with({ mut x => !x.is_empty() && path.ends_with(x) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    w.write(f.answer(head), until)?
+    w.end(until)
+}
+
+/// Runs `body` with the address that `f` answers at.
+@inline
+fn Fake.serve<T>(f: Fake, body: |str| -> T fails E) -> T needs { Network } fails { std.sys.IoError, E } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 0 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let serving = fork {
+            while !std.tasks.scope_cancelled() {
+                match move try std.sys.Net.accept_nonblocking(listener) {
+                    .Ok(fd) => { let _ = try f.handle(move fd) }
+                    .Err(_) => client.wait_readable(listener, std.sync.wait_clock_ns() + SECOND / 20)
+                }
+            }
+        }
+        defer std.tasks.Task.cancel(move serving)
+        body("127.0.0.1:$port")?
+    }
+}
+
+/// `answers.txt` has these from `../compare/streams.py cases`: streams whole, with parts that the server refuses or
+/// damages, and the film as it is, in ranges.
+test "streams play as in Rust" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let films: std.Map<str, Vec<u8>> = []
+        let lines = std.sys.Fs.read_text("player/answers.txt")?.lines()
+        let (i, bad, n) = (0u64, 0u64, 0u64)
+        while i < lines.len() {
+            let w = lines[i].split(" ")
+            i += 1
+            if w[0] == "part" { films.insert(w[1].clone(), std.enc.base64_decode_vec(std.bytes.of_str(w[2]), .Standard)?) }
+            if w[0] != "stream" { continue }
+            let large = films.lookup("large") ?? []
+            let f = Fake.new(large)?
+            defer (move f).close()
+            for (name, data) in move cut_stream(films.lookup("small") ?? [], large)? { f.parts.insert(name, data) }
+            for c in w[2..] { if c.contains("=") { f.changes.insert(c.split("=")[0].clone(), c.split("=")[1].clone()) } }
+            let asked: Vec<str> = []
+            while lines[i].starts_with("> ") {
+                asked.push(lines[i][2..].clone())
+                i += 1
+            }
+            let size = std.text.parse_u64(w[1]) ?? 0
+            let said = f.serve { at => tell(.Server { connection: client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at), file: 1, size }, 1, orders(asked)) }?
+            if !same(lines[i - asked.len() - 1], said, lines[i][2..], lines[i + 1][2..]) { bad += 1 }
+            i += 2
+            n += 1
+        }
+        std.sys.Stdio.eprintln("$n plays")
+        assert bad == 0
+        assert n > 40
+    }
+}
+
+/// From `../compare/lists.py cases`: lists of a server with changes, and networks for the choice of a size.
+test "lists and sizes as in Rust" {
+    provide { std.sys.SystemFs } {
+        let lines = std.sys.Fs.read_text("player/answers.txt")?.lines()
+        let networks: Vec<str> = []
+        let (known, lists) = (std.bytes.Bytes.new(), 0u64)
+        for i in 0..lines.len() {
+            let w = lines[i].split(" ")
+            if w[0] == "list" {
+                assert told_playlist(std.enc.base64_decode_vec(std.bytes.of_str(w[2]), .Standard)?, w[1]) == lines[i + 1][2..]
+                lists += 1
+            } else if w[0] == "net" {
+                networks.push(lines[i][4..].clone())
+                known.push_str("${lines[i + 1][2..]}\n")
+            }
+        }
+        let all = std.bytes.Bytes.new()
+        for n in networks { all.push_str("$n\n") }
+        assert told_rates(all.into_str_lossy()) == known.into_str_lossy()
+        assert lists == 200 && networks.len() == 300
+    }
+}
+
+test "near addresses" {
+    for a in ["localhost:1", "LOCALHOST:1", "den.local:1", "10.1.2.3:4", "127.0.0.1:4", "172.16.0.1:4", "172.31.255.255:4", "192.168.0.1:4", "169.254.1.1:4", "[::1]:4", "[fd00::1]:4", "[fc00::1]:4", "[fe80::1]:4", "[febf::1]:4"] { assert is_near(a) }
+    for a in ["a.example:1", "local:1", "11.1.2.3:4", "172.15.0.1:4", "172.32.0.1:4", "192.169.0.1:4", "169.253.1.1:4", "100.64.0.1:4", "[::2]:4", "[2001::1]:4", "[fec0::1]:4", "[fb00::1]:4"] { assert !is_near(a) }
+}
+
+// ---------------------------------------------------------------- one thing at a time
+
+fn part(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for l in std.sys.Fs.read_text("player/answers.txt")?.lines() { if l.starts_with("part $name ") || l.starts_with("film $name ") { return std.enc.base64_decode_vec(std.bytes.of_str(l[6 + name.len()..]), .Standard)? } }
+    []
+}
+
+/// Runs `body` with a player of `source`.
+@inline
+fn with_player<T>(source: Source, threads: u64, move output: Option<sound.Output>, body: |mut Player, Link| -> T fails E) -> T needs { Decoding, sound.Device } fails { Error, E } {
+    let l = Link.with(threads)
+    defer (move l).close()
+    scope {
+        let working = fork { l.run(source) }
+        defer std.tasks.Task.join_ok(move working)
+        defer l.stop()
+        let p = Player.open(l, move output)?
+        defer (move p).close()
+        body(mut p, l)?
+    }
+}
+
+/// Whether there is a picture to show.
+fn Player.step(mut p: Player, now: u64) -> bool needs { platform.Mac, sound.Device } fails { Error } {
+    if move p.next(now)? is .Some(x) {
+        (move x).release()
+        return true
+    }
+    false
+}
+
+/// Plays on from `now` at 240 steps a second, without a wait for anything but the decoder. Gives the largest distance of a
+/// picture from its time.
+fn Player.to_end(mut p: Player, mut now: u64) -> f64 needs { platform.Mac, sound.Device } fails { Error } {
+    p.play()
+    let worst: f64 = 0.0
+    for _ in 0..20_000u64 {
+        if p.state() == .Ended { break }
+        p.settle()?
+        now += SECOND / 240
+        if p.step(now)? { worst = std.num.max<f64>(worst, p.stats().ahead_of_sound.abs()) }
+    }
+    worst
+}
+
+test "the Mac shows each picture once" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        std.test.with_temp_dir("player") { dir =>
+            for (name, n) in [("plain.mp4", 72u64), ("pq.mkv", 36), ("sdr.mp4", 36), ("vp9.webm", 48), ("av1.mp4", 48), ("silent.mp4", 75)] {
+                std.sys.Fs.write("$dir/f", part(name)?)?
+                with_player(.File { path: "$dir/f" }, 0, .None) { mut p, _ =>
+                    assert p.is_mac() == (name != "vp9.webm" && name != "av1.mp4")
+                    let now: u64 = 0
+                    let worst = p.to_end(mut now)?
+                    let s = p.stats()
+                    assert (s.shown, s.dropped, s.fallbacks) == (n, 0u64, 0u64) && worst < 0.02 && p.state() == .Ended && s.adaptive is .None
+                    // Nothing more comes, until a seek.
+                    assert !p.step(now + SECOND)?
+                    p.seek(0.5)?
+                    assert p.state() == .Paused
+                    let _ = p.to_end(mut now)?
+                    assert p.state() == .Ended && p.stats().shown == n + n - (if name == "silent.mp4" { 25u64 } else { 12 })
+                }?
+            }
+        }?
+    }
+}
+
+test "goes on without the Mac when that fails" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let film = part("plain.mp4")?
+        provide { container.Source.Memory(film) } {
+            let l = Link.new()
+            defer (move l).close()
+            let d = Decoder.open(Film.open()?, 0)?
+            defer (move d).close()
+            assert d.eyes.is_mac()
+            let .Avc { avcc } = d.film.tracks[d.video].codec else { return }
+            // Lengths of one byte, when the film has four.
+            let wrong = avcc.clone()
+            wrong[4] &= 0xFC
+            d.see_with(.Avc { avcc: wrong })?
+            assert d.eyes.is_mac()
+            d.obey(l, .Fill { position: 0.0 })?
+            assert !d.eyes.is_mac() && d.fallbacks == 1
+            assert d.pictures.len_linear() >= 9 && d.pictures.view_linear()[0].pts == 0.0 && (last_pts(d.pictures) ?? 0.0) >= 0.35
+        }
+    }
+}
+
+test "what can't be asked for" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        std.test.with_temp_dir("player") { dir =>
+            std.sys.Fs.write("$dir/f", part("two.mkv")?)?
+            with_player(.File { path: "$dir/f" }, 1, .None) { mut p, l =>
+                // The sound and the subtitles that the film names.
+                assert p.audio() == .Some(2) && p.subtitle() == .Some(3) && p.tracks().len() == 4
+                for t in [std.f64.NAN, -1.0, 1e300, std.f64.INFINITY] { assert (try p.seek(t)) is .Err(.Media { what: "invalid seek time" }) }
+                for id in [0u64, 3, 4, 99] { assert (try p.choose_audio(.Some(id))) is .Err(.Track) }
+                for id in [0u64, 1, 4, 99] { assert (try p.choose_subtitle(.Some(id))) is .Err(.Track) }
+                assert p.audio() == .Some(2) && p.subtitle() == .Some(3) && p.state() == .Paused
+                // A seek helps when what was asked before went wrong, as long as nobody has seen it.
+                assert !p.pending
+                p.ask(.Seek { target: 0.0, audio: .Some(0), subtitle: .None })?
+                p.seek(0.0)?
+                let now: u64 = 0
+                assert p.to_end(mut now)? < 0.02
+                assert p.stats().shown == 72 && p.stats().dropped == 0
+                // A late caller gets the last picture only.
+                p.seek(0.0)?
+                p.play()
+                let _ = p.step(now)?
+                let _ = p.step(now + SECOND / 4)?
+                assert p.stats().dropped >= 4
+                // Nobody works any more.
+                l.stop()
+                let failed = false
+                for i in 1u64..200 {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                    if (try p.step(now + SECOND / 4 + i * SECOND / 100)) is .Err(_) { failed = true }
+                }
+                assert failed && p.state() == .Failed
+                p.play()
+                assert p.state() == .Failed && !p.step(now + 3 * SECOND)?
+            }?
+            for bad in ["$dir/none", dir] { assert (try with_player(.File { path: bad.clone() }, 1, .None) { mut _p, _ => }) is .Err(.Io { .. }) }
+        }?
+    }
+}
+
+test "ranges come once, and a stall waits" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let film: Vec<u8> = []
+        for i in 0u64..1_200_000 { film.push((i * 7 / 3 % 251).to_u8()) }
+        let f = Fake.new(film)?
+        defer (move f).close()
+        f.serve { at =>
+            let c = client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at)
+            let a = Ahead.new()
+            defer (move a).close()
+            scope {
+                let loading = fork { a.load(c, 1, film.len()) }
+                defer std.tasks.Task.join_ok(move loading)
+                defer a.stop()
+                for (from, n) in [(0u64, 300_000u64), (300_000, 300_000), (20, 300_000), (500_000, 262_144), (17, 1), (film.len() - 5, 5), (film.len(), 0)] { assert a.read(film.len(), from, n)? == film[from..from + n].to_vec() }
+                assert (try a.read(film.len(), film.len() - 5, 6)) is .Err(_) && (try a.read(film.len(), film.len() + 1, 0)) is .Err(_) && (try a.read(film.len(), 5, std.u64.MAX)) is .Err(_)
+                // Five blocks, each once.
+                assert f.count() == film.len() / BLOCK + 1
+                // Once more when the connection ends, but not for ever.
+                a.forget()
+                f.drops.store(1, .Release)
+                assert a.read(film.len(), 2, 300_000)? == film[2..300_002].to_vec()
+                a.forget()
+                f.drops.store(1000, .Release)
+                assert (try a.read(film.len(), 2, 300_000)) is .Err(_) && (try a.read(film.len(), 2, 300_000)) is .Err(_)
+                f.drops.store(0, .Release)
+                a.forget()
+                assert a.read(film.len(), 2, 300_000)? == film[2..300_002].to_vec()
+            }
+        }?
+    }
+}
+
+test "a stall of the network" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let large = part("large")?
+        let f = Fake.new(large)?
+        defer (move f).close()
+        for (name, data) in move cut_stream(part("small")?, large)? { f.parts.insert(name, data) }
+        f.stalls.with { mut x => x = "/2.m4s" }
+        f.serve { at =>
+            // Without a size there is no try whether the film could come as it is.
+            let c = client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at)
+            with_player(.Server { connection: c, file: 1, size: 0 }, 1, .None) { mut p, _ =>
+                assert p.stats().adaptive is .Some(_) && (p.duration() - 18.0).abs() < 0.001
+                p.play()
+                // The first two parts are there. Then it waits, and no call does.
+                let (now, slow) = (0u64, 0u64)
+                for _ in 0u64..3000 {
+                    if p.position() > 7.0 || !p.pending { std.sys.Clock.sleep(std.time.millis(1)) } else { p.settle()? }
+                    now += SECOND / 240
+                    let from = std.perf.now_ns()
+                    let _ = p.step(now)?
+                    if std.perf.now_ns() - from > SECOND / 1000 { slow += 1 }
+                }
+                assert p.state() == .Buffering && slow < 30
+                let at = p.position()
+                assert at > 7.5 && at < 8.1 && p.pending
+                now += 5 * SECOND
+                assert !p.step(now)? && p.position() == at
+                f.stalls.with { mut x => x = "" }
+                let _ = p.to_end(mut now)?
+                let .Some(s) = p.stats().adaptive else { return }
+                // 12 pictures a second, each once.
+                assert (p.state(), p.stats().shown, p.stats().dropped) == (State.Ended, 216u64, 0u64)
+                // It was never far enough ahead for the large one.
+                assert s.tier == .P480 && s.throughput > 1_000_000 && s.held == 0 && s.ahead < 0.001
+            }?
+        }?
+    }
+}
+
+// Silence, so nobody hears it.
+test "the sound of the Mac is the clock" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        std.test.with_temp_dir("player") { dir =>
+            std.sys.Fs.write("$dir/f", part("quiet")?)?
+            let output = match move try sound.Output.open() {
+                .Ok(o) => move o
+                .Err(e) => {
+                    assert e == .NoDevice
+                    return
+                }
+            }
+            with_player(.File { path: "$dir/f" }, 0, .Some(move output)) { mut p, _ =>
+                p.play()
+                let (start, worst, stopped) = (std.perf.now_ns(), 0.0f64, false)
+                while p.state() != .Ended && std.perf.now_ns() - start < 8 * SECOND {
+                    if p.step(std.perf.now_ns())? { worst = std.num.max<f64>(worst, p.stats().ahead_of_sound.abs()) }
+                    std.sys.Clock.sleep(std.time.millis(4))
+                    if !stopped && p.position() > 0.5 {
+                        stopped = true
+                        p.pause(std.perf.now_ns())?
+                        let at = p.position()
+                        std.sys.Clock.sleep(std.time.millis(100))
+                        let _ = p.step(std.perf.now_ns())?
+                        assert p.position() == at && p.state() == .Paused
+                        p.play()
+                    }
+                }
+                let took = (std.perf.now_ns() - start).to_f64() / 1e9
+                assert p.state() == .Ended && stopped && took > 2.0 && took < 4.0
+                assert p.stats().shown == 48 && p.stats().dropped == 0 && worst < 0.02
+            }?
+        }?
+    }
+}

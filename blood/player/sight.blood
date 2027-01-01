@@ -1,0 +1,210 @@
+/// Pictures, decoded by the Mac or else here.
+namespace player
+
+/// A picture of the film. Has to end with `release`.
+pub linear struct Picture {
+    /// When to show it, in seconds.
+    pub pts: f64
+    /// What is shown of it, in samples: x, y, width and height.
+    pub crop: (u32, u32, u32, u32)
+    pub color: flicks_gpu.Color
+    /// The size it was streamed in, none for a film that isn't a stream.
+    priv tier: Option<Tier>
+    priv made: Made
+}
+
+priv linear enum Made {
+    Mac { frame: platform.Frame }
+    Here { y: Vec<u8>, uv: Vec<u8>, format: platform.PixelFormat }
+}
+
+pub fn Picture.release(move p: Picture) needs { platform.Mac } {
+    let Picture { made, .. } = move p
+    match move made { .Mac { frame } => (move frame).release(), .Here { .. } => {} }
+}
+
+/// Its samples: the brightness, then the colours in pairs, as `platform.PixelFormat` says. From the Mac only for tests.
+pub fn Picture.planes(p: Picture) -> (Vec<u8>, Vec<u8>) needs { platform.Mac } fails { platform.Error } {
+    match p.made { .Mac { frame } => frame.planes()?, .Here { y, uv, .. } => (y.clone(), uv.clone()) }
+}
+
+fn release_all(move all: Vec<Picture>) needs { platform.Mac } { Vec.drain_with(move all) { move p => (move p).release() } }
+
+/// `more` after `all`.
+fn append(mut all: Vec<Picture>, move more: Vec<Picture>) needs { platform.Mac } {
+    while move (try more.remove(0)) is .Ok(p) { all.push_linear(move p) }
+    release_all(move more)
+}
+
+fn last_pts(all: Vec<Picture>) -> Option<f64> {
+    let n = all.len_linear()
+    if n == 0 { .None } else { .Some(all.view_linear()[n - 1].pts) }
+}
+
+/// Gives pictures in the order they are shown. There is one of these.
+linear struct Eyes {
+    priv mac: Vec<platform.Decoder>
+    priv h264: Vec<h264.Decoder> = []
+    priv hevc: Vec<hevc.Decoder> = []
+    priv vp9: Vec<vp9.Decoder> = []
+    priv av1: Vec<av1.Decoder> = []
+}
+
+/// The most threads for one film.
+priv const MOST_THREADS: u64 = 16
+
+fn most_threads() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tasks.width(), MOST_THREADS) }
+
+/// With so many threads, or with the Mac if it can and the number is 0.
+fn Eyes.open(codec: container.mkv.Codec, threads: u64) -> Eyes needs { platform.Mac, std.tasks.Tasks } fails { Error } {
+    if threads == 0 {
+        match codec {
+            .Avc { avcc } => if move (try platform.Decoder.new(.H264, avcc)) is .Ok(d) { return Eyes.by_mac(move d) }
+            .Hevc { hvcc } => if move (try platform.Decoder.new(.Hevc, hvcc)) is .Ok(d) { return Eyes.by_mac(move d) }
+            _ => {}
+        }
+    }
+    let threads = if threads == 0 { most_threads() } else { threads }
+    match codec {
+        .Avc { avcc } => {
+            let d = h264.Decoder.new(threads)
+            try { d.configure(avcc)? } catch { why => fail .Decode { why: why.message() } }
+            Eyes { mac: Vec.new_linear<platform.Decoder>(), h264: [d] }
+        }
+        .Hevc { hvcc } => {
+            let d = hevc.Decoder.new(threads)
+            try { d.configure(hvcc)? } catch { why => fail .Decode { why: why.message() } }
+            Eyes { mac: Vec.new_linear<platform.Decoder>(), hevc: [d] }
+        }
+        .Av1 { av1c } => {
+            let d = av1.Decoder.new(threads)
+            if av1c.len() > 4 { let _ = try { d.decode(av1c[4..], 0)? } catch { why => fail .Decode { why: why.message() } } }
+            Eyes { mac: Vec.new_linear<platform.Decoder>(), av1: [d] }
+        }
+        .Vp9 { .. } => Eyes { mac: Vec.new_linear<platform.Decoder>(), vp9: [vp9.Decoder.new(threads)] }
+        _ => fail .Media { what: "unsupported video codec" }
+    }
+}
+
+priv fn Eyes.by_mac(move d: platform.Decoder) -> Eyes {
+    let mac = Vec.new_linear<platform.Decoder>()
+    mac.push_linear(move d)
+    Eyes { mac: move mac }
+}
+
+fn Eyes.close(move e: Eyes) needs { platform.Mac } {
+    let Eyes { mac, .. } = move e
+    Vec.drain_with(move mac) { move d => (move d).close() }
+}
+
+fn Eyes.is_mac(e: Eyes) -> bool { !e.mac.is_empty_linear() }
+
+/// The pictures that are finished after this one, or all that are left without one.
+fn Eyes.decode(mut e: Eyes, packet: Option<Packet>, tier: Option<Tier>) -> Vec<Picture> needs { platform.Mac, std.tasks.Tasks } fails { Error } {
+    let out = Vec.new_linear<Picture>()
+    errdefer release_all(move out)
+    if e.is_mac() {
+        let got = match packet { .Some(p) => try e.mac[0].decode(p.data, p.pts), .None => try e.mac[0].flush() }
+        match move got {
+            .Ok(frames) => Vec.drain_with(move frames) { move f => out.push_linear(Picture { pts: f.pts.to_f64() / 1e9, crop: f.info.crop, color: color_of(f.info.color.full_range, f.info.color.primaries, f.info.color.transfer, f.info.color.matrix), tier, made: .Mac { frame: move f } }) }
+            .Err(why) => fail .Decode { why: why.message() }
+        }
+    } else if !e.h264.is_empty() {
+        let got = match packet { .Some(p) => try { e.h264[0].decode(p.data, p.pts)? } catch { why => fail .Decode { why: why.message() } }, .None => e.h264[0].flush() }
+        if e.h264[0].take_error() is .Some(why) { fail .Decode { why: why.message() } }
+        for p in move got {
+            let color = color_of(p.vui.full_range, p.vui.primaries, p.vui.transfer, p.vui.matrix)
+            check_size(p.width, p.height, 8)?
+            let uv = pairs(p.u, p.v)
+            out.push_linear(here(p.pts, p.width, p.height, color, tier, p.y, uv, .Nv12))
+        }
+    } else if !e.hevc.is_empty() {
+        let got = match packet { .Some(p) => try { e.hevc[0].decode(p.data, p.pts)? } catch { why => fail .Decode { why: why.message() } }, .None => e.hevc[0].flush() }
+        if e.hevc[0].take_error() is .Some(why) { fail .Decode { why: why.message() } }
+        for p in move got {
+            let color = color_of(p.vui.full_range, p.vui.primaries, p.vui.transfer, p.vui.matrix)
+            check_size(p.width, p.height, p.bits)?
+            match (p.y, p.u, p.v) {
+                (.Small { samples: y }, .Small { samples: u }, .Small { samples: v }) => out.push_linear(here(p.pts, p.width, p.height, color, tier, y, pairs(u, v), .Nv12))
+                (.Large { samples: y }, .Large { samples: u }, .Large { samples: v }) => out.push_linear(here(p.pts, p.width, p.height, color, tier, high(y), high_pairs(u, v), .P010))
+                _ => fail short()
+            }
+        }
+    } else if !e.av1.is_empty() {
+        let got = try { if packet is .Some(p) { e.av1[0].decode(p.data, p.pts)? } else { e.av1[0].flush()? } } catch { why => fail .Decode { why: why.message() } }
+        for p in move got {
+            let color = color_of(p.full_range, p.primaries, p.curve, p.matrix)
+            check_size(p.width, p.height, p.bits)?
+            match (p.y, p.u, p.v) {
+                (.Small { samples: y }, .Small { samples: u }, .Small { samples: v }) => out.push_linear(here(p.pts, p.width, p.height, color, tier, y, pairs(u, v), .Nv12))
+                (.Large { samples: y }, .Large { samples: u }, .Large { samples: v }) => out.push_linear(here(p.pts, p.width, p.height, color, tier, high(y), high_pairs(u, v), .P010))
+                _ => fail short()
+            }
+        }
+    } else {
+        let got = match packet { .Some(p) => try { e.vp9[0].decode(p.data, p.pts)? } catch { why => fail .Decode { why: why.message() } }, .None => e.vp9[0].flush() }
+        for p in move got {
+            let color = color_of(p.full_range, if p.space == 5 { 9 } else { 1 }, if p.space == 7 { 13 } else { 1 }, match p.space { 1 | 3 => 6, 5 => 9, _ => 1 })
+            check_size(p.width, p.height, p.bits)?
+            match (p.y, p.u, p.v) {
+                (.Small { samples: y }, .Small { samples: u }, .Small { samples: v }) => out.push_linear(here(p.pts, p.width, p.height, color, tier, y, pairs(u, v), .Nv12))
+                (.Large { samples: y }, .Large { samples: u }, .Large { samples: v }) => out.push_linear(here(p.pts, p.width, p.height, color, tier, high(y), high_pairs(u, v), .P010))
+                _ => fail short()
+            }
+        }
+    }
+    move out
+}
+
+priv fn short() -> Error { .Media { what: "short decoded plane" } }
+
+priv fn here(pts: i64, width: u64, height: u64, color: flicks_gpu.Color, tier: Option<Tier>, move y: Vec<u8>, move uv: Vec<u8>, format: platform.PixelFormat) -> Picture {
+    Picture { pts: pts.to_f64() / 1e9, crop: (0, 0, width.to_u32(), height.to_u32()), color, tier, made: .Here { y, uv, format } }
+}
+
+/// What can be drawn.
+priv fn check_size(width: u64, height: u64, bits: u32) fails { Error } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || (bits != 8 && bits != 10) { fail .Media { what: "unsupported video dimensions or depth" } }
+}
+
+priv fn pairs(u: [u8], v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(u.len() * 2, 0)
+    for i in 0..u.len() {
+        out[i * 2] = u[i]
+        out[i * 2 + 1] = v[i]
+    }
+    out
+}
+
+/// 10 bits in the upper bits of 16.
+priv fn high(y: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(y.len() * 2, 0)
+    for i in 0..y.len() {
+        let x = y[i] << 6
+        out[i * 2] = x.to_u8()
+        out[i * 2 + 1] = (x >> 8).to_u8()
+    }
+    out
+}
+
+priv fn high_pairs(u: [u16], v: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(u.len() * 4, 0)
+    for i in 0..u.len() {
+        let (a, b) = (u[i] << 6, v[i] << 6)
+        out[i * 4] = a.to_u8()
+        out[i * 4 + 1] = (a >> 8).to_u8()
+        out[i * 4 + 2] = b.to_u8()
+        out[i * 4 + 3] = (b >> 8).to_u8()
+    }
+    out
+}
+
+/// By the numbers of ITU-T H.273.
+priv fn color_of(full_range: bool, primaries: u8, transfer: u8, matrix: u8) -> flicks_gpu.Color {
+    flicks_gpu.Color {
+        matrix: match matrix { 5 | 6 => .Bt601, 9 => .Bt2020, _ => .Bt709 }
+        range: if full_range { .Full } else { .Limited }
+        transfer: match transfer { 16 => .Pq, 18 => .Hlg, 13 => .Srgb, _ => .Bt1886 }
+        primaries: if primaries == 9 { .Bt2020 } else { .Bt709 }
+    }
+}

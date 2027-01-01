@@ -1,0 +1,203 @@
+/// Plays a film as a text says and tells what came of it, for the tests and for `../compare`. Nothing here waits for a
+/// clock: the times are in the text, and each step waits for the decoder.
+namespace player
+
+priv fn mix(h: u32, x: u32) -> u32 { h.wrapping_mul(31).wrapping_add(x) }
+
+priv fn bits(x: f64) -> str { "${x.to_bits()}" }
+
+priv fn value_at(w: [str], i: u64) -> f64 { if i < w.len() { std.num.parse_f64(w[i]) ?? 0.0 } else { 0.0 } }
+
+/// The name of a case without that of its type.
+priv fn word(shown: str) -> str { shown.split(".")[1].clone() }
+
+priv fn place(w: [str]) -> Option<u64> { if w.len() > 1 { try std.text.parse_u64(w[1]) } else { .None } }
+
+/// Does what one line says, and answers with one line:
+/// `play`, `pause NS`, `seek SECONDS`, `audio ID`, `subtitle ID`, `srt TEXT` with `|` for a new line, `next NS`, or
+/// `wait MS` so that more of a stream is loaded.
+/// Another word only tells the tracks.
+pub fn Player.obey(mut p: Player, line: str) -> str needs { std.sys.Clock, platform.Mac, sound.Device } {
+    let w = line.split(" ")
+    let out = std.bytes.Bytes.new()
+    let failed: Option<Error> = .None
+    match w[0] {
+        "play" => p.play()
+        "pause" => if (try p.pause(value_at(w, 1).to_u64())) is .Err(e) { failed = .Some(e) }
+        "seek" => if (try p.seek(value_at(w, 1))) is .Err(e) { failed = .Some(e) }
+        "audio" => if (try p.choose_audio(place(w))) is .Err(e) { failed = .Some(e) }
+        "subtitle" => if (try p.choose_subtitle(place(w))) is .Err(e) { failed = .Some(e) }
+        "srt" => {
+            let text = line[4..].clone().replace("|", "\n")
+            p.set_subtitles(.Some(subtitle.parse_srt(std.bytes.of_str(text)) ?? subtitle.Track.new([])))
+        }
+        "wait" => std.sys.Clock.sleep(std.time.millis(value_at(w, 1).to_i64()))
+        "next" => {
+            if (try p.settle()) is .Err(e) { failed = .Some(e) }
+            out.push_str("${p.heard()} ")
+            if failed.is_none() {
+                match move (try p.next(value_at(w, 1).to_u64())) {
+                    .Ok(.Some(x)) => {
+                        out.push_str(x.told())
+                        (move x).release()
+                    }
+                    .Ok(.None) => out.push_str("-")
+                    .Err(e) => failed = .Some(e)
+                }
+            }
+        }
+        _ => for t in p.tracks { out.push_str("[${t.id} ${word("${t.kind}")} ${t.language} ${t.name} ${t.default} ${t.enabled}]") }
+    }
+    if failed is .Some(e) { out.push_str("! ${e.message()}") }
+    let s = p.stats()
+    out.push_str(" ${word("${p.state}")} ${bits(p.position)} ${bits(p.duration)} ${s.decoded} ${s.shown} ${s.dropped} ${bits(s.ahead_of_sound)} ${s.fallbacks}")
+    for c in p.cues() { out.push_str(" <${c.start_ms} ${c.end_ms} ${c.text().replace("\n", "|")}>") }
+    out.into_str_lossy()
+}
+
+/// Waits for the decoder, so that the next picture doesn't depend on its speed.
+fn Player.settle(mut p: Player) needs { platform.Mac, sound.Device } fails { Error } {
+    if !p.pending { return }
+    let b = p.wait()?
+    p.accept(move b)?
+}
+
+/// The sound that waits.
+priv fn Player.heard(p: Player) -> str {
+    let (h, n) = (7u32, 0u64)
+    for i in 0..p.chunks.len() {
+        let .Some(c) = p.chunks.get(i) else { continue }
+        h = mix(mix(h, c.pts.to_bits().to_u32()), c.rate)
+        for at in 0..c.frames() { for x in c.channels { h = mix(h, x[at].to_bits()) } }
+        n += c.size()
+    }
+    "$n:$h"
+}
+
+priv fn Picture.told(p: Picture) -> str {
+    let what = "${bits(p.pts)} ${p.crop.0},${p.crop.1},${p.crop.2},${p.crop.3} ${word("${p.color.matrix}")} ${word("${p.color.range}")} ${word("${p.color.transfer}")} ${word("${p.color.primaries}")}"
+    match p.made {
+        .Mac { .. } => "$what mac"
+        .Here { y, uv, .. } => {
+            let h: u32 = 7
+            for b in y { h = mix(h, b.to_u32()) }
+            for b in uv { h = mix(h, b.to_u32()) }
+            "$what $h"
+        }
+    }
+}
+
+/// Plays a film, decoded here with so many threads or by the Mac if that is 0, and gives a line for each of the lines.
+pub fn tell(source: Source, threads: u64, lines: [str]) -> Vec<str> needs { Decoding, sound.Device } {
+    let l = Link.with(threads)
+    let out: Vec<str> = []
+    scope {
+        let working = fork { l.run(source) }
+        match move (try Player.open(l, .None)) {
+            .Ok(p) => {
+                for line in lines { out.push(p.obey(line)) }
+                (move p).close()
+            }
+            .Err(e) => {
+                out.push("! ${e.message()}")
+                l.stop()
+            }
+        }
+        std.tasks.Task.join_ok(move working)
+    }
+    (move l).close()
+    out
+}
+
+/// What a playlist says: the one of the film, or for another `name` that of a track.
+pub fn told_playlist(data: [u8], name: str) -> str {
+    if name != "master" {
+        return match try read_parts(data, name) { .Ok(cuts) => "$cuts", .Err(e) => e.message() }
+    }
+    match try read_master(data) {
+        .Ok(m) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(if m.delay_nanos is .Some(n) { "$n" } else { "-" })
+            for v in m.video { out.push_str(" ${v.name} ${word("${v.tier}")} ${v.bps} ${v.width}x${v.height}") }
+            for a in m.audio { out.push_str(" ${a.name}|${a.label}|${a.language}|${a.default}") }
+            out.into_str_lossy()
+        }
+        .Err(e) => e.message()
+    }
+}
+
+/// Which size is chosen: after `saw BYTES NS`, or for `choose SECONDS RATES..`.
+pub fn told_rates(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let r = Rates { throughput: 0 }
+    for line in text.lines() {
+        let w = line.split(" ")
+        if w[0] == "saw" { r.saw(value_at(w, 1).to_u64(), value_at(w, 2).to_u64()) } else { out.push_str("${r.choose([value_at(w, i).to_u64() for i in 2..w.len()], value_at(w, 1))} ") }
+        out.push_str("${r.throughput}\n")
+    }
+    out.into_str_lossy()
+}
+
+/// Makes the stream that a server would make of a film in two sizes, as names and bytes: `small` and `large` are MP4 films
+/// with the same pictures at the same times, each group of them closed, and `large` has AAC in stereo.
+pub fn cut_stream(small: [u8], large: [u8]) -> Vec<(str, Vec<u8>)> fails { container.Error } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let master = "#EXTM3U\n#EXT-X-VERSION:7\n"
+    for (name, film) in [("v480", small), ("0", large)] {
+        provide { container.Source.Memory(film) } {
+            let f = container.mp4.open()?
+            let .Some(v) = f.tracks.find_index({ t => t.kind == .Video }) else { return out }
+            let t: view container.mp4.Track = f.tracks[v]
+            let delay = nanos(-t.edit_offset, t.timescale)
+            let cuts: Vec<i64> = []
+            for i in 0..t.samples.len() { if t.samples.get(i) is .Some(s) && s.is_sync { cuts.push(nanos(s.dts, t.timescale)) } }
+            let last = t.samples.get(t.samples.len() - 1) ?? return out
+            cuts.push(nanos(last.dts + last.duration.to_i64(), t.timescale))
+            let size = t.entries[0].video ?? container.mp4.Video {}
+            if name == "0" {
+                master.push("#EXT-X-SESSION-DATA:DATA-ID=\"org.flicks.presentation-delay-us\",VALUE=\"${delay / 1000}\"\n")
+                let .Some(a) = f.tracks.find_index({ t => t.kind == .Audio }) else { return out }
+                master.push("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"stereo\",NAME=\"Sound\",DEFAULT=YES,LANGUAGE=\"fra\",URI=\"a1.m3u8\"\n")
+                f.cut_track(a, "a1", cuts, delay, mut out)?
+            }
+            master.push("#EXT-X-STREAM-INF:BANDWIDTH=${if name == "0" { 200_000u64 } else { 100_000u64 }},RESOLUTION=${size.width}x${size.height}${if name == "0" { "" } else { ",AUDIO=\"stereo\"" }}\n$name.m3u8\n")
+            f.cut_track(v, name, cuts, 0, mut out)?
+        }
+    }
+    out.push(("master.m3u8", std.bytes.of_str(master)))
+    out
+}
+
+/// Adds the list, the start and the parts of a track, which begins `later` nanoseconds.
+priv fn container.mp4.Film.cut_track(f: container.mp4.Film, track: u64, name: str, cuts: [i64], later: i64, mut out: Vec<(str, Vec<u8>)>) needs { container.Source } fails { container.Error } {
+    let t: view container.mp4.Track = f.tracks[track]
+    let entry = match t.entries[0].codec { .Aac(c) => container.mp4.Entry.aac(c.config[0..2].to_vec(), 2, c.sample_rate), _ => t.entries[0].clone() }
+    out.push(("$name/init.mp4", container.mp4.cmaf.write_start([container.mp4.TrackPlan { entry, timescale: t.timescale }])?))
+    let list = "#EXTM3U\n#EXT-X-MAP:URI=\"$name/init.mp4\"\n"
+    let shift = ticks(later, t.timescale) + if later > 0 { t.edit_offset } else { 0 }
+    let next: u64 = 0
+    for i in 1..cuts.len() {
+        let data: Vec<u8> = []
+        let pieces: Vec<container.mp4.Piece> = []
+        let time: u64 = 0
+        while next < t.samples.len() {
+            let s = t.samples.get(next) ?? break
+            if nanos(s.dts + if later > 0 { t.edit_offset } else { 0 }, t.timescale) >= cuts[i] && i + 1 < cuts.len() { break }
+            let x = f.read_sample(track, next)?
+            if pieces.is_empty() {
+                time = (s.dts + shift).to_u64()
+                // Nothing to see (a NAL unit of filler), but enough bytes to say how fast the network is.
+                if later == 0 {
+                    x.append_copy([0u8, 0, 0x42, 0x69, 12].to_vec())
+                    for _ in 0..17_000u64 { x.push(0xFF) }
+                }
+            }
+            pieces.push(container.mp4.Piece { size: x.len(), duration: s.duration, shift: (s.pts - s.dts).to_i32(), is_sync: s.is_sync })
+            data.append_copy(x)
+            next += 1
+        }
+        out.push(("$name/${i - 1}.m4s", container.mp4.cmaf.write_segment(i.to_u32(), time, data, pieces)?))
+        list.push("#EXTINF:${std.text.fmt_f64_fixed((cuts[i] - cuts[i - 1]).to_f64() / 1e9, 3)},\n$name/${i - 1}.m4s\n")
+    }
+    out.push(("$name.m3u8", std.bytes.of_str("$list#EXT-X-ENDLIST\n")))
+}

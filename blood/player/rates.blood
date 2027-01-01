@@ -1,0 +1,52 @@
+/// Which size of the film to ask the server for, once for each part of some seconds.
+namespace player
+
+@derive(Copy, Eq, Show)
+pub enum Tier { P480, P720, P1080, Direct }
+
+/// A stream from a server whose size changes with the network.
+@derive(Copy, Eq, Show)
+pub struct Adaptive {
+    /// Of the picture shown last, or the one it starts with.
+    pub tier: Tier
+    /// Bits a second that parts of the film came with, where newer ones count more.
+    pub throughput: u64
+    /// Seconds of film that are there, from the position on.
+    pub ahead: f64
+    /// Bytes of them, still encoded.
+    pub held: u64
+}
+
+/// Rounded as Rust does it: the whole seconds for themselves.
+fn seconds(ns: u64) -> f64 { (ns / SECOND).to_f64() + (ns % SECOND).to_f64() / 1e9 }
+
+struct Rates {
+    throughput: u64
+    now: u64 = 0
+    /// A better one that waits for the next part to agree.
+    better: Option<u64> = .None
+}
+
+/// A part of this many bytes came within this time.
+fn Rates.saw(mut r: Rates, bytes: u64, ns: u64) {
+    // What was in the socket already says nothing about the network.
+    if bytes < 16 * 1024 { return }
+    let bps = (8.0 * bytes.to_f64() / std.num.max<f64>(seconds(ns), 0.001)).to_u64()
+    r.throughput = if r.throughput == 0 { bps } else { r.throughput / 2 + bps / 2 + (r.throughput & bps & 1) }
+}
+
+/// The place in `rates`, which are in bits a second with the sound, the smallest first, for a part that comes `ahead`
+/// seconds before it is needed. It goes down at once, and up only when two parts in a row could.
+fn Rates.choose(mut r: Rates, rates: [u64], ahead: f64) -> u64 {
+    let budget = r.throughput.saturating_mul(7) / 10
+    let best: u64 = 0
+    for i in 0..rates.len() { if rates[i] <= budget { best = i } }
+    if ahead < 6.0 { best = std.num.min<u64>(best, r.now.saturating_sub(1)) }
+    if best <= r.now || (ahead >= 10.0 && r.better == .Some(best)) {
+        r.better = .None
+        r.now = best
+    } else {
+        r.better = if ahead >= 10.0 { .Some(best) } else { .None }
+    }
+    r.now
+}

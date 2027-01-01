@@ -1,0 +1,186 @@
+/// The encoded pieces of a film in the order they are needed, from a file or from a stream that a server cuts.
+namespace player
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Video, Audio, Subtitle, Other }
+
+/// Something in the film that can be chosen.
+@derive(Eq)
+pub struct Track {
+    /// Its place in `Player.tracks`.
+    pub id: u64
+    pub kind: Kind
+    pub codec: container.mkv.Codec
+    pub language: str
+    pub name: str
+    pub default: bool
+    /// The film allows to play it, and it can be read.
+    pub enabled: bool
+}
+
+/// The one to start with: the first that the film says to, or the first.
+fn first_of(tracks: [Track], kind: Kind) -> Option<u64> {
+    let any: Option<u64> = .None
+    for t in tracks {
+        if !t.enabled || t.kind != kind { continue }
+        if t.default { return .Some(t.id) }
+        if any.is_none() { any = .Some(t.id) }
+    }
+    any
+}
+
+/// Times are nanoseconds, as the film is to be shown.
+struct Packet {
+    track: u64
+    pts: i64
+    duration: u64
+    /// Of sound, to leave out: at the end, or at the start if less than 0.
+    padding: i64 = 0
+    data: Vec<u8>
+}
+
+fn has(all: [u64], x: u64) -> bool { all.any { y => y == x } }
+
+/// One of these has one, and the others none.
+struct Film {
+    stream: Vec<Stream> = []
+    mkv: Vec<container.mkv.Demuxer> = []
+    mp4: Vec<container.mp4.Film> = []
+    /// The next sample of each track of `mp4`.
+    next: Vec<u64> = []
+    tracks: Vec<Track>
+    /// In seconds, 0 if unknown.
+    duration: f64
+}
+
+/// `time * by / over`, towards 0. It stops at the ends of the numbers.
+priv fn scaled(time: i64, by: u64, over: u64) -> i64 {
+    let n = time.unsigned_abs()
+    let whole = (n / over).saturating_mul(by).saturating_add(n % over * by / over)
+    if time < 0 { if whole > std.i64.MAX.to_u64() { std.i64.MIN } else { -whole.to_i64() } } else { std.num.min<u64>(whole, std.i64.MAX.to_u64()).to_i64() }
+}
+
+const SECOND: u64 = 1_000_000_000
+
+fn nanos(time: i64, scale: u32) -> i64 { scaled(time, SECOND, std.num.max<u32>(scale, 1).to_u64()) }
+
+fn ticks(nanos: i64, scale: u32) -> i64 { scaled(nanos, scale.to_u64(), SECOND) }
+
+fn Film.open() -> Film needs { container.Source } fails { Error } {
+    if container.Source.size() < 4 { fail .Io { why: "range past EOF" } }
+    let start = try { container.Source.read_at(0, 4)? } catch { container.Error.Io { message } => fail .Io { why: message }, why => fail .Container { why } }
+    if start[..] == [0x1Au8, 0x45, 0xDF, 0xA3][..] { return try { Film.open_mkv()? } catch { why => fail .Container { why } } }
+    let f = try { container.mp4.open()? } catch { why => fail .Container { why } }
+    let duration = if f.timescale == 0 { 0.0 } else { f.duration.to_f64() / f.timescale.to_f64() }
+    let tracks: Vec<Track> = []
+    for t in f.tracks { tracks.push(track_of(tracks.len(), t)?) }
+    Film { next: Vec.filled(tracks.len(), 0), mp4: [f], tracks, duration }
+}
+
+priv fn Film.open_mkv() -> Film needs { container.Source } fails { container.Error } {
+    let d = container.mkv.Demuxer.open(container.mkv.Options {})?
+    let tracks: Vec<Track> = []
+    for t in d.film().tracks {
+        let kind: Kind = match t.kind { .Video => .Video, .Audio => .Audio, .Subtitle => .Subtitle, _ => .Other }
+        tracks.push(Track { id: tracks.len(), kind, codec: t.codec.clone(), language: t.language.clone(), name: t.name.clone(), default: t.default, enabled: t.enabled && t.readable() })
+    }
+    let duration = (d.film().duration_nanos() ?? 0).to_f64() / 1e9
+    Film { mkv: [d], tracks, duration }
+}
+
+/// A track of an MP4 film or stream, described as Matroska does.
+fn track_of(id: u64, t: container.mp4.Track) -> Track fails { Error } {
+    let codec: container.mkv.Codec = if t.entries.is_empty() { .Other { id: "unknown" } } else {
+        match t.entries[0].codec {
+            .Avc(c) => .Avc { avcc: c.bytes() }
+            .Hevc(c) => .Hevc { hvcc: c.bytes() }
+            .Av1(c) => .Av1 { av1c: c.bytes() }
+            .Vp9(_) => .Vp9 { private: [] }
+            .Aac(c) => .Aac { config: c.config.clone() }
+            .Ac3 { .. } => .Ac3
+            .Eac3 { .. } => .Eac3
+            .Opus(c) => match try opus.Head.from_dops(c.bytes()) { .Ok(h) => .Opus { head: h.to_bytes() }, .Err(why) => fail .Decode { why: why.message() } }
+            _ => .Other { id: t.entries[0].codec.name() }
+        }
+    }
+    let kind: Kind = match t.kind { .Video => .Video, .Audio => .Audio, .Subtitle => .Subtitle, _ => .Other }
+    Track { id, kind, codec, language: t.language.clone(), name: t.name.clone(), default: t.enabled, enabled: t.timescale != 0 }
+}
+
+/// Whether nothing comes of this track any more. Only an MP4 film knows it before its end.
+fn Film.is_over(f: Film, track: u64) -> bool { !f.mp4.is_empty() && f.next[track] >= f.mp4[0].tracks[track].samples.len() }
+
+/// The next piece of one of these tracks, or none at the end.
+fn Film.next(mut f: Film, l: Link, selected: [u64]) -> Option<Packet> needs { container.Source } fails { Error } {
+    if !f.stream.is_empty() { return f.stream[0].next(l.cutter, selected)? }
+    if f.mkv.is_empty() { f.next_mp4(selected)? } else { f.next_mkv(selected)? }
+}
+
+priv fn Film.next_mkv(mut f: Film, selected: [u64]) -> Option<Packet> needs { container.Source } fails { Error } {
+    for _ in 0..1_000_000u64 {
+        let p = match try f.mkv[0].next() {
+            .Ok(.Some(p)) => p
+            .Ok(.None) => {
+                if !f.mkv[0].film().warnings.is_empty() { fail .Media { what: "damaged Matroska stream" } }
+                return .None
+            }
+            .Err(why) => fail .Container { why }
+        }
+        if has(selected, p.track) { return .Some(Packet { track: p.track, pts: p.pts_nanos, duration: p.duration_nanos, padding: p.padding ?? 0, data: p.data }) }
+    }
+    fail .Media { what: "too many unselected packets" }
+}
+
+/// The one that is decoded first.
+priv fn Film.next_mp4(mut f: Film, selected: [u64]) -> Option<Packet> needs { container.Source } fails { Error } {
+    let found: Option<(u64, container.mp4.Sample, i64)> = .None
+    for id in selected {
+        if id >= f.next.len() { continue }
+        let .Some(s) = f.mp4[0].tracks[id].samples.get(f.next[id]) else { continue }
+        let dts = nanos(s.dts, f.mp4[0].tracks[id].timescale)
+        if found is .Some(best) && best.2 <= dts { continue }
+        found = .Some((id, s, dts))
+    }
+    let .Some((id, s, _)) = found else { return .None }
+    if s.size > 32 * 1024 * 1024 { fail .Media { what: "oversized sample" } }
+    let data = try { f.mp4[0].read_sample(id, f.next[id])? } catch { why => fail .Container { why } }
+    f.next[id] += 1
+    let scale = f.mp4[0].tracks[id].timescale
+    .Some(Packet { track: id, pts: nanos(s.pts.saturating_add(f.mp4[0].tracks[id].edit_offset), scale), duration: nanos(s.duration.to_i64(), scale).to_u64(), data })
+}
+
+/// Goes to where decoding has to start to show `target`. A stream only loads the sound track `audio`.
+fn Film.seek(mut f: Film, l: Link, video: u64, target: i64, audio: Option<u64>) needs { container.Source } fails { Error } {
+    if !f.stream.is_empty() {
+        f.stream[0].seek(l.cutter, target, audio)
+        return
+    }
+    l.ahead.forget()
+    if !f.mkv.is_empty() {
+        let _ = try { f.mkv[0].seek(video, target)? } catch { why => fail .Container { why } }
+        return
+    }
+    let scale = f.mp4[0].tracks[video].timescale
+    let at = f.mp4[0].tracks[video].sample_at(ticks(target, scale)) ?? fail .Media { what: "empty video track" }
+    let key = f.mp4[0].tracks[video].samples.sync_before(at)
+    let first = f.mp4[0].tracks[video].samples.get(key) ?? fail .Media { what: "missing keyframe" }
+    let from = nanos(first.pts.saturating_add(f.mp4[0].tracks[video].edit_offset), scale)
+    for id in 0..f.next.len() {
+        let t: view container.mp4.Track = f.mp4[0].tracks[id]
+        // Sound starts a little before, for decoders that need some packets to get going.
+        f.next[id] = if id == video { key } else { t.sample_at(ticks(from.saturating_sub(80_000_000), t.timescale)) ?? 0 }
+    }
+}
+
+/// The subtitle that is shown at `target`, if the film says where to find it. Another `seek` has to follow.
+fn Film.subtitle_at(mut f: Film, track: u64, target: i64) -> Option<Packet> needs { container.Source } fails { Error } {
+    if f.mkv.is_empty() || !(f.mkv[0].film().cue_keyframes(track).any { k => k.pts_nanos <= target }) { return .None }
+    try {
+        let _ = f.mkv[0].seek(track, target)?
+        for _ in 0..10_000u64 {
+            let .Some(p) = f.mkv[0].next()? else { return .None }
+            if p.track == track { return .Some(Packet { track, pts: p.pts_nanos, duration: p.duration_nanos, data: p.data }) }
+        }
+    } catch { why => fail .Container { why } }
+    fail .Media { what: "subtitle seek exceeds packet limit" }
+}

@@ -1,0 +1,32 @@
+/// `file PATH SCRIPT [here]` or `net ADDRESS KEY FILE SIZE SCRIPT [here]`: plays a film as the lines of the script say, see
+/// `Player.obey`. `KEY` is the public key of the server. With `here` the Mac doesn't decode. `playlist NAME PATH..` reads
+/// playlists, and `rates PATH` chooses sizes of a stream.
+/// `cut SMALL LARGE DIR` writes the stream that the tests make of two films. The other half is in `compare/player.patch`.
+namespace compare.player
+
+pub fn main() fails { std.sys.IoError, std.NotFound, std.Malformed, client.Error, container.Error } {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let args = std.os.args()
+        let out = std.bytes.Bytes.new()
+        if args[0] == "playlist" {
+            for path in args[2..] { out.push_str("${player.told_playlist(std.sys.Fs.read(path)?, args[1])}\n") }
+        } else if args[0] == "cut" {
+            for (name, data) in player.cut_stream(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?)? {
+                if name.contains("/") { std.sys.Fs.make_dir_all("${args[3]}/${name.split("/")[0]}")? }
+                std.sys.Fs.write("${args[3]}/$name", data)?
+            }
+        } else if args[0] == "rates" {
+            out.push_str(player.told_rates(std.sys.Fs.read_text(args[1])?))
+        } else {
+            let n: u64 = if args[0] == "net" { 5 } else { 2 }
+            let source: player.Source = if args[0] == "net" {
+                let .Some(server) = client.PublicKey.parse(args[2]) else { return }
+                .Server { connection: client.Connection.pinned(client.SecretKey.generate()?, server, args[1]), file: (std.text.parse_i64(args[3]) ?? 0), size: (std.text.parse_u64(args[4]) ?? 0) }
+            } else {
+                .File { path: args[1].clone() }
+            }
+            for line in player.tell(source, if args.len() > n + 1 { 1 } else { 0 }, std.sys.Fs.read_text(args[n])?.lines()) { out.push_str("$line\n") }
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}
