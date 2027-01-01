@@ -42,6 +42,10 @@ test "what goes where" {
     assert matrix([.C], 6)[0..3] == [g, g, 0.0]
     assert matrix([.L, .R], 2) == [1.0, 0.0, 0.0, 1.0]
     assert matrix([.Cb, .Lb, .Rb, .Lc, .Rc], 2) == [0.5, g, 0.0, 1.0, 0.0, 0.5, 0.0, g, 0.0, 1.0]
+    // The back centre has no speaker in 7.1, so all of it is mixed down.
+    let wide = matrix([.C, .L, .R, .Ls, .Rs, .Cb, .Lfe], 8)
+    assert wide[..14] == matrix([.C, .L, .R, .Ls, .Rs, .Cb, .Lfe], 2)
+    for x in wide[14..] { assert x == 0.0 }
     assert matrix([.L, .R], 0).is_empty() && matrix([], 2).is_empty()
 }
 
