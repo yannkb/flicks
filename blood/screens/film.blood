@@ -23,7 +23,9 @@ fn film(mut v: ui.View<Msg>, s: Flicks) {
     v.stack("film", ui.Box { style: black, w: .Fill, h: .Fill }) { mut v =>
         v.on_click(.Toggle)
         v.describe_label("Film")
-        if s.filmed && ui.ExternalSlot.new(FILM) is .Some(slot) { v.image("picture", ui.Size { w: s.w, h: s.h }, ui.ImageId.external(slot)) }
+        if s.filmed.w > 0.0 && ui.ExternalSlot.new(FILM) is .Some(slot) {
+            v.col("place", ui.Box { pad: ui.Insets { left: s.filmed.x, top: s.filmed.y } }) { mut v => v.image("picture", ui.Size { w: s.filmed.w, h: s.filmed.h }, ui.ImageId.external(slot)) }
+        }
     }
     v.on_input_masked(ui.InputMask.of(.Move)) { move e => if e.kind is .Move { .Send(.Moved { over: false }) } else { .Pass } }
     let waiting = if p.opening { "Opening…" } else if p.shown.buffering { "Buffering…" } else { "" }

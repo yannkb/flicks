@@ -1,0 +1,290 @@
+/// Plays films. Each play has a booth: a task that owns the player, takes the orders of the screen, draws each picture,
+/// hands it to the window with the moment to show it, and tells the screen what changed. While the film is paused it
+/// sleeps.
+namespace desktop
+
+/// A film that is slow to close keeps its booth, and the next plays have others.
+const BOOTHS: u64 = 3
+/// How often the player is asked for a picture.
+const TICK: u64 = 4_000_000
+/// Progress is saved this often, and after a pause, a stop and a long seek.
+const SAVE_EVERY: u64 = 180_000_000_000
+/// Waiting for data shows once it lasts this long.
+const BUFFERING_SHOWS: u64 = 300_000_000
+const LONG_SEEK: f64 = 30.0
+
+@derive(Eq, Show)
+pub struct Saving { key: client.Key, server: str, file: i64 }
+
+pub struct Play { id: u64, source: player.Source, resume: f64, saving: Saving }
+
+@derive(Eq, Show)
+pub enum Order {
+    Do(screens.Command)
+    /// The window has another size: the picture is drawn again.
+    Redraw
+}
+
+pub struct Booth { plays: std.sync.Channel<Play>, orders: std.sync.Channel<(u64, Order)> }
+
+pub fn Booth.new() -> Booth { Booth { plays: std.sync.Channel.unbounded<Play>(), orders: std.sync.Channel.unbounded<(u64, Order)>() } }
+
+pub fn Booth.close(move b: Booth) {
+    let Booth { plays, orders } = move b
+    std.sync.Channel.release(move plays)
+    std.sync.Channel.release(move orders)
+}
+
+/// Ends `Booth.run`.
+pub fn Booth.stop(b: Booth) { b.plays.close(); b.orders.close() }
+
+/// What a booth works with.
+pub bundle Projection = { player.Decoding, sound.Device, flicks_gpu.Metal, std.sys.Stdio, Mac }
+
+pub fn Booth.run(b: Booth, desk: Desk, queue: Queue) needs { Projection } {
+    while (try b.plays.recv()) is .Ok(play) {
+        if (try b.show(play, desk, queue)) is .Err(e) { desk.tell(.Trouble { id: play.id, why: e.why }) }
+        queue.clear(play.id)
+        desk.bell.ring()
+    }
+}
+
+fn Booth.show(b: Booth, play: Play, desk: Desk, queue: Queue) needs { Projection } fails { Problem } {
+    let l = player.Link.new()
+    defer (move l).close()
+    let failed: Option<str> = .None
+    scope {
+        let working = fork { l.run(play.source) }
+        match move (try player.Player.open(l, .None)) {
+            .Err(why) => { failed = .Some("Couldn't open this file: ${why.message()}") }
+            .Ok(p) => {
+                let p = move p
+                if (try b.perform(play, mut p, desk, queue)) is .Err(e) {
+                    desk.save(play, p, false)
+                    failed = .Some(e.why)
+                }
+                note(p)
+                (move p).close()
+            }
+        }
+        std.tasks.Task.join_ok(move working)
+    }
+    if failed is .Some(why) { fail problem(why) }
+}
+
+/// The picture on the screen, to draw it again in another size.
+linear struct Held { all: Vec<player.Picture> }
+
+fn Held.close(move h: Held) needs { platform.Mac } {
+    let Held { all } = move h
+    Vec.drain_with(move all) { move p => (move p).release() }
+}
+
+fn Booth.perform(b: Booth, play: Play, mut p: player.Player, desk: Desk, queue: Queue) needs { Projection } fails { Problem } {
+    let r = try { flicks_gpu.Renderer.new()? } catch { e => fail problem("can't draw video: ${e.message()}") }
+    defer (move r).close()
+    let held = Held { all: Vec.new_linear<player.Picture>() }
+    defer (move held).close()
+    let id = play.id
+    if play.resume > 0.0 && play.resume < p.duration() { try { p.seek(play.resume)? } catch { e => fail problem(e.message()) } }
+    p.play()
+    desk.tell(.Opened { id, tracks: tracks(p), duration: p.duration() })
+
+    let (last, second): (screens.Shown, u64) = (screens.Shown {}, 0)
+    let sidecar: Option<str> = .None
+    let saved = std.perf.now_ns()
+    let waiting: Option<u64> = .None
+    let clock = Clock {}
+    loop {
+        let on = is_on(p)
+        let orders: Vec<Order> = []
+        if on {
+            match b.orders.recv_timeout(TICK) { .Ok(o) => if o.0 == id { orders.push(o.1.clone()) }, .Err(.Timeout) => {}, .Err(_) => return }
+        } else {
+            match try b.orders.recv() { .Ok(o) => if o.0 == id { orders.push(o.1.clone()) }, .Err(_) => return }
+        }
+        while b.orders.try_recv() is .Ok(o) { if o.0 == id { orders.push(o.1.clone()) } }
+        let (save, redraw) = (false, false)
+        for o in coalesce(orders, p.position()) {
+            let .Do(c) = o else { redraw = true; continue }
+            // What waits to be shown is from before these.
+            if c is .Seek(_) | .Audio(_) | .Subtitle(_) { queue.flush(id); clock.base = .None }
+            try {
+                match c {
+                    .Stop => { desk.save(play, p, false); return }
+                    .Toggle => if is_on(p) { p.pause(std.perf.now_ns())?; save = true } else { p.play() }
+                    .Seek(to) => {
+                        let from = p.position()
+                        let to = std.num.clamp<f64>(to, 0.0, std.num.max<f64>(p.duration() - 1.0, 0.0))
+                        p.seek(to)?
+                        if (to - from).abs() >= LONG_SEEK { save = true }
+                    }
+                    // Made one seek by `coalesce`.
+                    .SeekBy(_) => {}
+                    .Audio(track) => p.choose_audio(.Some(track))?
+                    // One of the film's own replaces a file, which the player drops.
+                    .Subtitle(track) => { sidecar = .None; p.choose_subtitle(track)? }
+                    .Sidecar(path) => match try read_subtitles(path) {
+                        .Ok(t) => { p.set_subtitles(.Some(t)); sidecar = .Some(name_of(path)) }
+                        .Err(e) => desk.tell(.Notice { id, text: e.why })
+                    }
+                }
+            } catch { e => fail problem(e.message()) }
+        }
+        let now = std.perf.now_ns()
+        let got = match move (try p.next(now)) { .Ok(x) => move x, .Err(e) => fail problem("Playback stopped: ${e.message()}") }
+        let playing = p.state() == .Playing
+        let base = clock.follow(now, p.position(), playing)
+        let fresh = false
+        if move got is .Some(x) {
+            // At once when the film is paused, after a seek.
+            let due = if base is .Some(at) { (at + x.pts * 1e9).to_u64() } else { now.saturating_sub(LAG) }
+            Vec.drain_with(std.mem.replace(mut held.all, Vec.new_linear<player.Picture>())) { move old => (move old).release() }
+            held.all.push_linear(move x)
+            draw(r, held.all[0], queue, id, due, false)?
+            fresh = true
+        } else if redraw && !held.all.is_empty_linear() {
+            draw(r, held.all[0], queue, id, now.saturating_sub(LAG), true)?
+            fresh = true
+        }
+        if p.state() == .Ended {
+            desk.save(play, p, true)
+            desk.tell(.Ended { id })
+            return
+        }
+        if save || playing && now - saved >= SAVE_EVERY { desk.save(play, p, false); saved = now }
+        waiting = if p.state() == .Buffering { .Some(waiting ?? now) } else { .None }
+        let shown = screens.Shown {
+            playing: is_on(p), buffering: if waiting is .Some(from) { now - from >= BUFFERING_SHOWS } else { false }
+            audio: p.audio(), subtitle: p.subtitle(), sidecar: sidecar.clone(), cues: p.cues()
+        }
+        let changed = queue.set_playing(id, playing)
+        let at = p.position().to_u64()
+        if shown != last || at != second || changed {
+            last = shown.clone()
+            second = at
+            desk.tell(.Shown { id, shown, position: p.position() })
+        } else if fresh { desk.bell.ring() }
+    }
+}
+
+fn is_on(p: player.Player) -> bool { p.state() == .Playing || p.state() == .Buffering }
+
+fn note(p: player.Player) needs { std.sys.Stdio } {
+    let s = p.stats()
+    std.sys.Stdio.eprintln("flicks: stopped at ${std.text.fmt_f64_fixed(p.position(), 1)} s: ${s.decoded} decoded, ${s.shown} shown, ${s.dropped} dropped, ${s.fallbacks} times not by the Mac")
+}
+
+/// Draws a picture as large as the window lets it be.
+fn draw(r: flicks_gpu.Renderer, p: player.Picture, queue: Queue, id: u64, due: u64, again: bool) needs { platform.Mac, flicks_gpu.Metal } fails { Problem } {
+    let size = queue.window.load(.Acquire)
+    let (_, _, w, h) = fit((p.crop.2, p.crop.3), ((size >> 32).to_u32(), size.to_u32()))
+    try {
+        let f = p.import(r)?
+        defer (move f).release()
+        queue.show(id, r.draw(f, w, h)?, due, again)
+    } catch { e => fail problem("can't draw video: ${e.message()}") }
+}
+
+/// The largest place of the shape of `film` in the middle of `window`: x, y, width and height, in pixels.
+pub fn fit(film: (u32, u32), window: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (fw, fh) = (std.num.max<u32>(film.0, 1).to_f64(), std.num.max<u32>(film.1, 1).to_f64())
+    let (w, h) = (std.num.max<u32>(window.0, 1), std.num.max<u32>(window.1, 1))
+    let scale = std.num.min<f64>(w.to_f64() / fw, h.to_f64() / fh)
+    let size: fn(f64, u32) -> u32 = rounded
+    let (a, b) = (size(fw * scale, w), size(fh * scale, h))
+    ((w - a) / 2, (h - b) / 2, a, b)
+}
+
+fn rounded(x: f64, most: u32) -> u32 { std.num.clamp<u32>(std.f64.round(x).to_u32(), 1, most) }
+
+/// The orders that came together, as few as they can be: the last seek takes the place of those before it, steps add up,
+/// and Stop makes the others needless.
+pub fn coalesce(orders: [Order], position: f64) -> Vec<Order> {
+    let out: Vec<Order> = []
+    let seek: Option<f64> = .None
+    let redraw = false
+    for o in orders {
+        match o {
+            .Do(.Stop) => return [.Do(.Stop)]
+            .Do(.Seek(to)) => { seek = .Some(to) }
+            .Do(.SeekBy(by)) => { seek = .Some((seek ?? position) + by) }
+            .Redraw => { redraw = true }
+            .Do(_) => out.push(o.clone())
+        }
+    }
+    if seek is .Some(to) { out.push(.Do(.Seek(to))) }
+    if redraw { out.push(.Redraw) }
+    out
+}
+
+/// When the second 0 of the film was, in nanoseconds. Each reading of the sound's clock is a few milliseconds off, so it
+/// is followed slowly: pictures are then due exactly one apart, and come at the same refreshes all along.
+pub struct Clock { base: Option<f64> = .None }
+
+pub fn Clock.follow(mut c: Clock, now: u64, position: f64, playing: bool) -> Option<f64> {
+    if !playing { c.base = .None; return .None }
+    let raw = now.to_f64() - position * 1e9
+    c.base = .Some(match c.base {
+        // After a seek or a wait the clock moved for real.
+        .Some(b) => if (raw - b).abs() < 20e6 { b + (raw - b) / 64.0 } else { raw }
+        .None => raw
+    })
+    c.base
+}
+
+fn Desk.save(d: Desk, play: Play, p: player.Player, ended: bool) needs { std.sys.Clock, Mac } {
+    if progress_of(p.position(), p.duration(), play.resume, ended) is .Some(x) {
+        d.tell(.Progress { saving: play.saving.clone(), progress: client.Progress { updated_at: std.sys.Clock.wall().ns / 1_000_000, ..x } })
+    }
+}
+
+/// None when nothing was seen. What is almost over counts as seen.
+pub fn progress_of(position: f64, duration: f64, resume: f64, ended: bool) -> Option<client.Progress> {
+    let played = ended || duration > 0.0 && position >= duration * 0.95
+    if !played && position < 5.0 && resume <= 0.0 { return .None }
+    .Some(client.Progress { position: if played { 0 } else { (position * 1000.0).to_i64() }, played, updated_at: 0 })
+}
+
+/// Only subtitles that are text can be shown.
+fn tracks(p: player.Player) -> Vec<screens.Track> {
+    let out: Vec<screens.Track> = []
+    for t in p.tracks() {
+        let audio = t.kind == .Audio
+        if !t.enabled || !(audio || t.kind == .Subtitle && (t.codec == .SubRip || t.codec == .WebVtt)) { continue }
+        let label = if !t.name.is_empty() { t.name.clone() } else { language(t.language) }
+        out.push(screens.Track { id: t.id, audio, label: if label.is_empty() { "Track ${t.id + 1}" } else { label } })
+    }
+    out
+}
+
+pub fn language(tag: str) -> str {
+    match tag {
+        "und" | "" => ""
+        "en" | "eng" => "English"
+        "fr" | "fre" | "fra" => "French"
+        "de" | "ger" | "deu" => "German"
+        "es" | "spa" => "Spanish"
+        "it" | "ita" => "Italian"
+        "ja" | "jpn" => "Japanese"
+        _ => tag.clone()
+    }
+}
+
+fn name_of(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.size(fd)?
+}
+
+pub fn read_subtitles(path: str) -> subtitle.Track needs { std.sys.Fs } fails { Problem } {
+    let name = name_of(path)
+    let size = try { size_of(path)? } catch { std.sys.IoError { kind, .. } => fail problem("Couldn't read $name: $kind") }
+    if size > subtitle.MAX_INPUT { fail problem("$name is too large for subtitles.") }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail problem("Couldn't read $name: $kind") }
+    let track = try { if std.text.lower(name).ends_with(".vtt") { subtitle.parse_webvtt(bytes)? } else { subtitle.parse_srt(bytes)? } } catch { e => fail problem("Couldn't read $name: ${if e is .TooLarge { "it is too large" } else { "WebVTT file does not start with WEBVTT" }}") }
+    if track.cues().is_empty() { fail problem("$name has no subtitles in it.") }
+    track
+}

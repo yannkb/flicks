@@ -90,8 +90,8 @@ pub struct Flicks {
     pub inset: f32 = 0.0
     /// How far the page is scrolled.
     pub scrolled: f32 = 0.0
-    /// A picture of the film is there to draw.
-    pub filmed: bool = false
+    /// Where the picture of the film goes, and nothing when there is none.
+    pub filmed: ui.Rect = ui.Rect.zero()
     /// The person wants less motion.
     pub reduced: bool = false
 }

@@ -1,0 +1,167 @@
+/// The network: it owns the library (this device's key, the servers it knows and what they have), answers what the
+/// screens ask for, and sleeps between two requests.
+namespace desktop
+
+/// What this device calls itself to a server that it pairs with.
+const DEVICE_NAME: str = "Flicks for Mac"
+/// Pictures loaded at once.
+const ARTWORK_AT_ONCE: u64 = 6
+
+/// What the tasks tell the window.
+pub enum News {
+    Loaded { catalog: screens.Catalog, error: Option<str>, refreshed: bool }
+    /// After progress was saved.
+    Saved(screens.Catalog)
+    Failed(str)
+    NoServers
+    Paired(Option<str>)
+    People { list: Vec<screens.Paired>, me: str }
+    Answered { server: str, op: screens.Op, lists: Result<screens.Lists, str>, link: Option<str> }
+    Artwork { server: str, name: str, picture: image.Image }
+    Started { id: u64 }
+    Opened { id: u64, tracks: Vec<screens.Track>, duration: f64 }
+    Shown { id: u64, shown: screens.Shown, position: f64 }
+    Ended { id: u64 }
+    Trouble { id: u64, why: str }
+    Notice { id: u64, text: str }
+    Progress { saving: Saving, progress: client.Progress }
+}
+
+/// Where the tasks leave their news. The bell wakes the window.
+pub struct Desk { news: std.sync.Channel<News>, bell: Bell }
+
+pub fn Desk.tell(d: Desk, move n: News) needs { Mac } {
+    let _ = d.news.try_send(move n)
+    d.bell.ring()
+}
+
+struct Wanted { connection: client.Connection, server: str, name: str }
+
+/// Serves until `asks` is closed. `dir` keeps the key and the downloads.
+pub fn serve(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, desk: Desk, booths: [Booth]) needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } {
+    let wanted = std.sync.Channel.unbounded<Wanted>()
+    scope {
+        let loaders = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..ARTWORK_AT_ONCE { loaders.push_linear(fork { load_artwork(wanted, desk) }) }
+        if (try work(dir, asks, wanted, desk, booths)) is .Err(e) { desk.tell(.Failed(e.why)) }
+        wanted.close()
+        Vec.drain_with(move loaders) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move wanted)
+}
+
+fn load_artwork(wanted: std.sync.Channel<Wanted>, desk: Desk) needs { player.Network, Mac } {
+    while (try wanted.recv()) is .Ok(w) {
+        // One that fails is asked for again after the next refresh.
+        let .Ok(bytes) = (try w.connection.artwork(w.name)) else { continue }
+        let .Ok(picture) = (try image.decode(bytes, image.Caps.default())) else { continue }
+        desk.tell(.Artwork { server: w.server, name: w.name, picture })
+    }
+}
+
+/// What a person can read about something that went wrong.
+pub struct Problem { why: str }
+
+fn problem(why: str) -> Problem { Problem { why: why.clone() } }
+
+fn work(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, wanted: std.sync.Channel<Wanted>, desk: Desk, booths: [Booth]) needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } fails { Problem } {
+    let .Some(dir) = dir else { fail problem("no home folder to keep this device's key in") }
+    let c = try { client.Client.open(dir)? } catch { e => fail problem("couldn't open this device's key: ${e.message()}") }
+    let library = client.Library.open(move c)
+    // Played instead of a stream when a title has one. They also keep the progress made offline.
+    let downloads = try { client.Downloads.open(dir)? } catch { e => fail problem("couldn't open the downloads: ${e.message()}") }
+    defer (move downloads).close()
+    if !library.client.servers.is_empty() { desk.tell(.Loaded { catalog: catalog(library, downloads), error: .None, refreshed: false }) }
+    refresh(mut library, downloads, desk)
+    while (try asks.recv()) is .Ok(a) {
+        match a {
+            .Refresh => refresh(mut library, downloads, desk)
+            .Pair(link) => {
+                match try library.client.pair(link, DEVICE_NAME) {
+                    .Ok(_) => { desk.tell(.Paired(.None)); refresh(mut library, downloads, desk) }
+                    .Err(why) => desk.tell(.Paired(.Some(why.message())))
+                }
+            }
+            .Artwork { server, name } => if library.connection(server) is .Some(connection) { let _ = wanted.try_send(Wanted { connection, server, name }) }
+            .Admin { server, op } => {
+                let link: Option<str> = .None
+                let lists: Result<screens.Lists, str> = match try admin(mut library, server, op, mut link) { .Ok(l) => .Ok(l), .Err(why) => .Err(why.message()) }
+                desk.tell(.Answered { server, op, lists, link })
+            }
+            .Play { id, title } => match choose(library, downloads, id, title) {
+                .Some(play) => { let _ = booths[id % BOOTHS].plays.try_send(play); desk.tell(.Started { id }) }
+                .None => desk.tell(.Trouble { id, why: "Its server isn't answering." })
+            }
+            .Progress { key, server, file, progress } => {
+                // Kept with the download to send it later when no server takes it.
+                if (try library.set_progress(key, progress)) is .Err(why) {
+                    if downloads.get(server, file) is .None || (try downloads.set_progress(server, file, progress)) is .Err(_) { std.sys.Stdio.eprintln("flicks: couldn't save progress: ${why.message()}") }
+                }
+                desk.tell(.Saved(catalog(library, downloads)))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn refresh(mut library: client.Library, downloads: client.Downloads, desk: Desk) needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } {
+    if library.client.servers.is_empty() { desk.tell(.NoServers); return }
+    let error: Option<str> = .None
+    if (try library.refresh()) is .Err(why) { error = .Some(why.message()) }
+    if (try downloads.sync(mut library)) is .Err(why) { std.sys.Stdio.eprintln("flicks: couldn't sync offline progress: ${why.message()}") }
+    desk.tell(.Loaded { catalog: catalog(library, downloads), error, refreshed: true })
+    desk.tell(.People {
+        list: [screens.Paired { key: s.key.clone(), name: s.name.clone(), admin: s.admin, online: library.connection(s.key) is .Some(_) } for s in library.client.servers]
+        me: library.client.public_key().text()
+    })
+}
+
+/// A copy on this device can be played when its server is away, and has the newest progress.
+pub fn catalog(library: client.Library, downloads: client.Downloads) -> screens.Catalog needs { std.sys.Fs } {
+    let titles = library.titles.clone()
+    for i in 0..titles.len() {
+        titles[i].progress = downloads.progress(titles[i])
+        for k in 0..titles[i].sources.len() {
+            let s = titles[i].sources[k]
+            if !s.available && downloads.local_file(s.server, s.item.id) is .Some(_) { titles[i].sources[k].available = true }
+        }
+    }
+    screens.Catalog.of(titles)
+}
+
+/// What to play of a title, and from where: a copy first.
+fn choose(library: client.Library, downloads: client.Downloads, id: u64, t: client.Title) -> Option<Play> needs { std.sys.Fs } {
+    let at = t.best() ?? 0
+    if at >= t.sources.len() { return .None }
+    let first = t.sources[at]
+    let source: player.Source = if downloads.local_path(t) is .Some(path) { .File { path } } else {
+        if t.best() is .None { return .None }
+        .Server { connection: library.connection(first.server)?, file: first.item.id, size: first.item.size }
+    }
+    let progress = if downloads.progress(t) is .Some(p) { Option.Some(p) } else { t.progress }
+    let resume = if progress is .Some(p) && !p.played { p.position.to_f64() / 1000.0 } else { 0.0 }
+    .Some(Play { id, source, resume, saving: Saving { key: t.key.clone(), server: first.server.clone(), file: first.item.id } })
+}
+
+@derive(std.Json)
+struct NewFolder { path: str }
+@derive(std.Json)
+struct NewUser { name: str, admin: bool }
+@derive(std.Json)
+struct NewPairing { user: str, admin: bool }
+@derive(std.Json)
+struct Pairing { link: str }
+
+/// Changes something on a server, and answers with its lists.
+fn admin(mut library: client.Library, key: str, op: screens.Op, mut link: Option<str>) -> screens.Lists needs { player.Network, std.sys.Fs } fails { client.Error } {
+    let c = if library.connection(key) is .Some(c) { c } else { library.client.connect(key)? }
+    match op {
+        .Load => {}
+        .AddFolder(path) => { let _ = c.call<screens.Folder>("POST", "/admin/folders", std.json.encode(NewFolder { path: std.text.trim(path) }))? }
+        .RemoveFolder(id) => { let _ = c.call<Option<i64>>("DELETE", "/admin/folders/$id", "")? }
+        .AddUser { name, admin } => { let _ = c.call<screens.User>("POST", "/admin/users", std.json.encode(NewUser { name: std.text.trim(name), admin }))? }
+        .RemoveDevice(id) => { let _ = c.call<Option<i64>>("DELETE", "/admin/devices/$id", "")? }
+        .Pair { user, admin } => { link = .Some(c.call<Pairing>("POST", "/admin/pair", std.json.encode(NewPairing { user: std.text.trim(user), admin }))?.link) }
+    }
+    screens.Lists { folders: c.call<Vec<screens.Folder>>("GET", "/admin/folders", "")?, users: c.call<Vec<screens.User>>("GET", "/admin/users", "")?, devices: c.call<Vec<screens.Device>>("GET", "/admin/devices", "")? }
+}

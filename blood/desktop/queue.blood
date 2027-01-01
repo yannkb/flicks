@@ -1,0 +1,99 @@
+/// The pictures on their way from a booth to the window, each with the moment to show it.
+namespace desktop
+
+/// A picture is shown this long after its time, which is more than a booth takes to draw it and hand it over, so that
+/// each is there at the refresh it belongs to.
+const LAG: u64 = 12_000_000
+/// The most that wait.
+const QUEUED: u64 = 8
+
+linear struct Waiting { drawn: flicks_gpu.Drawn, due: u64 }
+
+linear struct Line {
+    /// The play whose pictures are shown.
+    id: Option<u64> = .None
+    playing: bool = false
+    all: Vec<Waiting>
+    /// Let go of the picture on the screen.
+    clear: bool = false
+}
+
+pub struct Queue {
+    /// The size of the window in pixels, `width << 32 | height`.
+    window: std.sync.Atomic<u64>
+    line: std.sync.Mutex<Line>
+}
+
+pub fn Queue.new() -> Queue { Queue { window: std.sync.Atomic.new(2360u64 << 32 | 1520), line: std.sync.Mutex.new(Line { all: Vec.new_linear<Waiting>() }) } }
+
+pub fn Queue.close(move q: Queue) needs { flicks_gpu.Metal } {
+    let Queue { line, .. } = move q
+    let Line { all, .. } = std.sync.Mutex.into_inner(move line)
+    Vec.drain_with(move all) { move w => (move w).drop() }
+}
+
+fn Waiting.drop(move w: Waiting) needs { flicks_gpu.Metal } {
+    let Waiting { drawn, .. } = move w
+    (move drawn).release()
+}
+
+fn Line.empty(mut l: Line) needs { flicks_gpu.Metal } { Vec.drain_with(std.mem.replace(mut l.all, Vec.new_linear<Waiting>())) { move w => (move w).drop() } }
+
+/// The screen opened or closed a film. Doesn't wait for the booth of the one before.
+pub fn Queue.switch(q: Queue, id: Option<u64>) needs { flicks_gpu.Metal } {
+    q.line.with { mut l => l.empty(); l.id = id; l.playing = false; l.clear = true }
+}
+
+/// Of a play that isn't shown any more, nothing is taken.
+pub fn Queue.show(q: Queue, id: u64, move drawn: flicks_gpu.Drawn, due: u64, again: bool) needs { flicks_gpu.Metal } {
+    let w = Waiting { drawn: move drawn, due }
+    let left = Vec.new_linear<Waiting>()
+    left.push_linear(move w)
+    q.line.with { mut l =>
+        if l.id != Option.Some(id) { return }
+        // Drawn again, it is the one on the screen: what waits comes after it.
+        if again && !l.all.is_empty_linear() { return }
+        while move (try left.remove(0)) is .Ok(w) { l.all.push_linear(move w) }
+        if l.all.len() > QUEUED { if move (try l.all.remove(0)) is .Ok(old) { (move old).drop() } }
+    }
+    Vec.drain_with(move left) { move w => (move w).drop() }
+}
+
+pub fn Queue.clear(q: Queue, id: u64) needs { flicks_gpu.Metal } {
+    q.line.with { mut l => if l.id == Option.Some(id) { l.empty(); l.id = .None; l.playing = false; l.clear = true } }
+}
+
+/// Forgets what waits, before a seek. The picture on the screen stays.
+pub fn Queue.flush(q: Queue, id: u64) needs { flicks_gpu.Metal } {
+    q.line.with { mut l => if l.id == Option.Some(id) { l.empty(); l.playing = false } }
+}
+
+/// Whether that is new.
+pub fn Queue.set_playing(q: Queue, id: u64, playing: bool) -> bool {
+    q.line.with { mut l =>
+        if l.id != Option.Some(id) || l.playing == playing { return false }
+        l.playing = playing
+        true
+    }
+}
+
+pub fn Queue.is_playing(q: Queue) -> bool { q.line.with { mut l => l.playing } }
+
+/// When the next one has to be shown.
+pub fn Queue.next_due(q: Queue) -> Option<u64> { q.line.with { mut l => if l.all.is_empty_linear() { .None } else { .Some(l.all[0].due + LAG) } } }
+
+/// Takes the last one whose time has come into `out`, and says whether the one on the screen has to go.
+pub fn Queue.take(q: Queue, now: u64, mut out: Vec<flicks_gpu.Drawn>) -> bool needs { flicks_gpu.Metal } {
+    q.line.with { mut l =>
+        let clear = l.clear
+        l.clear = false
+        while !l.all.is_empty_linear() && l.all[0].due + LAG <= now {
+            if move (try l.all.remove(0)) is .Ok(w) {
+                let Waiting { drawn, .. } = move w
+                if move (try out.remove(0)) is .Ok(old) { (move old).release() }
+                out.push_linear(move drawn)
+            }
+        }
+        clear
+    }
+}

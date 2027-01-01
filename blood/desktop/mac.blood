@@ -1,0 +1,31 @@
+/// What `pkg/ui` doesn't have: a bell that any task can ring, files dropped on the window, the icon, the pointer, and a
+/// clipboard that forgets.
+namespace desktop
+
+pub shareable extern service Mac {
+    fn asset_size(n: u32) -> u64 = "fd_asset_size"
+    fn asset(n: u32, mut out: [u8]) = "fd_asset"
+    fn bell() -> i32 = "fd_bell"
+    fn ring() = "fd_ring"
+    fn heard() = "fd_heard"
+    fn launched(icon: [u8]) = "fd_launched"
+    fn reduced() -> i32 = "fd_reduced"
+    fn hide_pointer() = "fd_hide_pointer"
+    fn copy(text: [u8], seconds: f64) = "fd_copy"
+    fn dropped(mut out: [u8]) -> u64 = "fd_dropped"
+}
+
+/// Wakes the window. There is one.
+@derive(Copy)
+pub struct Bell { fd: i32 }
+
+pub fn Bell.new() -> Bell needs { Mac } { Bell { fd: Mac.bell() } }
+pub fn Bell.ring(_b: Bell) needs { Mac } { Mac.ring() }
+
+/// The next file that was dropped on the window.
+fn next_dropped() -> Option<str> needs { Mac } {
+    let out: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Mac.dropped(mut out)
+    if n == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(out[0..n]))
+}

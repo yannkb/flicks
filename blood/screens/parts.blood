@@ -61,6 +61,8 @@ pub enum Msg {
     Skip
     /// To put the focus where the keys go.
     Start
+    /// Something outside happened, and the app looks at it by itself.
+    Woke
 }
 
 /// A colour that lets through what is under it. `pkg/ui` mixes light where a browser and Rune mix sRGB values, which would

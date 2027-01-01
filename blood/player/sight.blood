@@ -28,6 +28,18 @@ pub fn Picture.planes(p: Picture) -> (Vec<u8>, Vec<u8>) needs { platform.Mac } f
     match p.made { .Mac { frame } => frame.planes()?, .Here { y, uv, .. } => (y.clone(), uv.clone()) }
 }
 
+/// Hands it to the graphics chip.
+pub fn Picture.import(p: Picture, r: flicks_gpu.Renderer) -> flicks_gpu.Frame needs { flicks_gpu.Metal } fails { flicks_gpu.Error } {
+    match p.made {
+        .Mac { frame } => r.import(frame, p.color, p.crop)?
+        .Here { y, uv, format } => {
+            let (width, height) = (p.crop.2, p.crop.3)
+            let stride = if format is .P010 { width * 2 } else { width }
+            r.upload(flicks_gpu.Samples { width, height, crop: p.crop, format, y, uv, y_stride: stride, uv_stride: stride, color: p.color })?
+        }
+    }
+}
+
 fn release_all(move all: Vec<Picture>) needs { platform.Mac } { Vec.drain_with(move all) { move p => (move p).release() } }
 
 /// `more` after `all`.

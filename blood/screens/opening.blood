@@ -50,6 +50,13 @@ pub fn Flicks.tick_intro(mut s: Flicks, now: f64) {
     s.intro = .Some(i)
 }
 
+/// Whether the window is in front of the others.
+pub fn Flicks.in_front(mut s: Flicks, yes: bool) {
+    let .Some(i) = s.intro else { return }
+    i.focused = .Some(yes)
+    s.intro = .Some(i)
+}
+
 pub fn Flicks.skip_intro(mut s: Flicks) {
     if s.intro is .Some(i) && i.started is .Some(_) { s.asks.push(.Sound(.Stop)) }
     s.intro = .None

@@ -29,6 +29,12 @@ pub fn draw(s: Flicks, mut v: ui.View<Msg>) {
     }
 }
 
+/// The part of a screen that scrolls.
+pub fn Flicks.page_id(s: Flicks) -> ui.Id {
+    let root = ui.key("root")
+    match s.screen { .Home => root.child("home").child("page"), .Detail(_) => root.child("detail").child("page"), _ => ui.Id.none() }
+}
+
 /// Where the logo begins: after the three buttons of the window.
 fn bar_left(s: Flicks) -> f32 { std.num.max<f32>(s.inset + 16.0, GUTTER) }
 
@@ -154,5 +160,6 @@ pub fn Flicks.on(mut s: Flicks, move m: Msg, now: u64, mut c: ui.Cmds<Msg>) {
         .Moved { over } => { if !s.player.is_empty() { s.player[0].over = over; s.stir(now) } }
         .Skip => s.skip_intro()
         .Start => c.focus(ui.key("root").child("intro"))
+        .Woke => {}
     }
 }

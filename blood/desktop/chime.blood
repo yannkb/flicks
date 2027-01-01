@@ -1,0 +1,66 @@
+/// The sound of the intro, in a task of its own. The Mac keeps it silent when its sound is off.
+namespace desktop
+
+/// How long it waits for the intro before it lets the speakers go.
+const WAIT: u64 = 10_000_000_000
+/// This much waits in the speakers: enough for a busy launch, and little enough that a skip fades at once.
+const AHEAD: u64 = 60_000_000
+/// In seconds.
+const FADE: f64 = 0.03
+
+pub fn chime(cues: std.sync.Channel<(screens.Cue, u64)>) needs { sound.Device, std.tasks.Tasks, Mac } {
+    let .Some(s) = read_wav(asset(.Sound)) else { return }
+    let .Ok(o) = move (try sound.Output.open()) else { return }
+    let o = move o
+    defer (move o).close()
+    let from = match cues.recv_timeout(WAIT) { .Ok(c) => if c.0 == .Play { c.1 } else { return }, .Err(_) => return }
+    let rate = s.rate.to_f64()
+    let n = s.left.len()
+    // Speakers that open late begin where the pictures are.
+    let at = std.num.min<u64>(((std.perf.now_ns() - from).to_f64() / 1e9 * rate).to_u64(), n)
+    while at < n {
+        let stop = match cues.try_recv() { .Ok(c) => c.0 == .Stop, .Err(.Closed) => true, .Err(.Empty) => false }
+        let end = std.num.min<u64>(at + if stop { (FADE * rate).to_u64() } else { s.rate.to_u64() / 100 }, n)
+        if stop || o.queued() < AHEAD {
+            let by: f32 = if stop { 1.0 / (end - at).to_f32() } else { 0.0 }
+            let parts: Vec<Vec<f32>> = [faded(s.left[at..end], by), faded(s.right[at..end], by)]
+            if (try o.push(at.to_f64() / rate, s.rate, [.L, .R], parts)) is .Err(_) { return }
+            at = end
+            if stop { break }
+        } else if (try std.tasks.sleep(std.time.millis(5))) is .Err(_) { return }
+    }
+    // What waits in the speakers is heard before they close.
+    let _ = try std.tasks.sleep(std.time.Duration { ns: (o.queued() + o.latency() + 50_000_000).to_i64() })
+}
+
+/// `samples`, each weaker by `by` than the one before.
+fn faded(samples: [f32], by: f32) -> Vec<f32> { [samples[i] * (1.0 - i.to_f32() * by) for i in 0..samples.len()] }
+
+pub struct Wav { rate: u32, left: Vec<f32>, right: Vec<f32> }
+
+fn number16(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 }
+fn number32(d: [u8], at: u64) -> u32 { number16(d, at) | number16(d, at + 2) << 16 }
+
+/// Two channels of 16 bits, or none.
+pub fn read_wav(d: [u8]) -> Option<Wav> {
+    if d.len() < 12 || !std.bytes.eq(d[0..4], "RIFF") || !std.bytes.eq(d[8..12], "WAVE") { return .None }
+    let rate: u32 = 0
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let len = number32(d, at + 4).to_u64()
+        if len > d.len() - at - 8 { return .None }
+        let body = d[at + 8..at + 8 + len]
+        if std.bytes.eq(d[at..at + 4], "fmt ") {
+            if len < 16 || number16(body, 0) != 1 || number16(body, 2) != 2 || number16(body, 14) != 16 { return .None }
+            rate = number32(body, 4)
+        } else if std.bytes.eq(d[at..at + 4], "data") {
+            if rate < 8000 || rate > 192_000 { return .None }
+            let one: fn([u8], u64) -> f32 = sample
+            return .Some(Wav { rate, left: [one(body, i * 4) for i in 0..len / 4], right: [one(body, i * 4 + 2) for i in 0..len / 4] })
+        }
+        at += 8 + len + len % 2
+    }
+    .None
+}
+
+fn sample(d: [u8], at: u64) -> f32 { ((number16(d, at) ^ 0x8000).to_i32() - 32768).to_f32() / 32768.0 }

@@ -1,19 +1,41 @@
 /// `flicks` opens the window. `flicks --snap FILE.png SCENE [WIDTH HEIGHT]` draws one of `screens.SCENES` into a file.
 namespace desktop
 
-fn declare(s: screens.Flicks, mut sh: ui.app.Shell<ui.app.Main, screens.Msg>) {
-    sh.window_with(ui.app.MAIN, "Flicks", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.Size.new(s.w, s.h), min: .Some(ui.Size.new(720.0, 480.0)), toolbar: .Unified {} }
-        theme: .Dark
-        capacity: 4096
-    })
+/// The screens, and what the window needs besides.
+struct App {
+    s: screens.Flicks
+    bell: Bell = Bell { fd: -1 }
+    /// By the clock of `ui`.
+    now: u64 = 0
+    /// When to look for the next picture of the film, by that clock.
+    film_at: Option<u64> = .None
+    /// Pictures that wait for the graphics chip.
+    artwork: std.VecDeque<(str, str, image.Image)> = std.VecDeque.new()
+    opened: u64 = 0
 }
 
-/// Takes the size of the window, and whether there is one.
-fn measure(mut r: ui.app.Runner<ui.app.Main, screens.Msg>, mut s: screens.Flicks) -> bool needs { ui.WindowHost } {
-    let .Some(i) = r.window(ui.app.MAIN) else { return false }
-    if i.w != s.w || i.h != s.h { s.w = i.w; s.h = i.h; r.invalidate(ui.app.MAIN) }
-    true
+/// The pictures that go to the graphics chip in one turn, so that none takes long.
+const UPLOADS: u64 = 2
+/// The intro moves this often, which is enough for a screen of 120 Hz. `Shell.frame` turns thousands of times a second.
+const BEAT: u64 = 4_000_000
+/// The intro waits this long for the window to be in front.
+const FRONT_WAIT: u64 = 500_000_000
+/// How long a link that pairs a device works, in seconds, and so how long it is on the clipboard.
+const PAIRING_OPEN: f64 = 300.0
+/// The three buttons of the window: from its left, and as high as the bar's middle.
+const LIGHTS: ui.TrafficLightInset = ui.TrafficLightInset { start: 20.0, top: 25.0 }
+
+fn declare(a: App, mut sh: ui.app.Shell<ui.app.Main, screens.Msg>) {
+    sh.window_with(ui.app.MAIN, "Flicks", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(1180.0, 760.0), min: .Some(ui.Size.new(720.0, 480.0)), toolbar: .Unified {} }
+        theme: .Dark
+        motion: if a.s.reduced { .Reduced } else { .Full }
+        capacity: 4096
+    })
+    sh.traffic_light_inset(LIGHTS)
+    if a.bell.fd >= 0 { sh.fd(a.bell.fd, .Woke) }
+    if a.s.intro is .Some(_) { sh.at("intro", a.now + BEAT, .Woke) }
+    if a.film_at is .Some(at) { sh.at("film", at, .Woke) }
 }
 
 fn add_fonts(mut r: ui.app.Runner<ui.app.Main, screens.Msg>) needs { ui.WindowHost } {
@@ -23,16 +45,15 @@ fn add_fonts(mut r: ui.app.Runner<ui.app.Main, screens.Msg>) needs { ui.WindowHo
     r.set_fonts(move fonts)
 }
 
-fn snap(file: str, scene: str, w: f32, h: f32) -> u8 needs { ui.WindowHost, Assets, std.sys.Stdio } {
+fn snap(file: str, scene: str, w: f32, h: f32) -> u8 needs { ui.WindowHost, Mac, std.sys.Stdio } {
     let r = ui.app.Runner.open_headless<ui.app.Main, screens.Msg>()
     defer r.close()
-    let s = screens.Flicks { w, h }
-    s.scene(scene, r.now_ns())
+    let a = App { s: screens.Flicks { w, h } }
+    a.s.scene(scene, r.now_ns())
     let turns: u64 = 0
-    while r.next(mut s, declare, { _w, s, mut v => screens.draw(s, mut v) }, { mut s, move m, mut c => s.on(move m, 0, mut c) }) {
-        if !measure(mut r, mut s) { continue }
-        if turns == 0 { add_fonts(mut r) }
-        if turns == 0 { s.pictures = upload_all(mut r) }
+    while r.next(mut a, { a, mut sh => sh.window(ui.app.MAIN, "Flicks", a.s.w, a.s.h) }, { _w, a, mut v => screens.draw(a.s, mut v) }, { mut a, move m, mut c => a.s.on(move m, 0, mut c) }) {
+        if r.window(ui.app.MAIN) is .None { continue }
+        if turns == 0 { add_fonts(mut r); a.s.pictures = upload_all(mut r) }
         r.invalidate(ui.app.MAIN)
         r.wake_now()
         turns += 1
@@ -45,13 +66,174 @@ fn snap(file: str, scene: str, w: f32, h: f32) -> u8 needs { ui.WindowHost, Asse
     1
 }
 
+fn App.hear(mut a: App, move n: News, now: u64) {
+    match n {
+        .Loaded { catalog, error, refreshed } => a.s.loaded(catalog, error, refreshed)
+        .Saved(c) => a.s.progress_saved(c)
+        .Failed(why) => a.s.failed(why)
+        .NoServers => a.s.no_servers()
+        .Paired(error) => a.s.paired(error)
+        .People { list, me } => { a.s.servers.list = list; a.s.servers.me = me }
+        .Answered { server, op, lists, link } => a.s.answered(server, op, lists, link)
+        .Artwork { server, name, picture } => a.artwork.push_back((server, name, picture))
+        .Started { id } => a.s.player_started(id)
+        .Opened { id, tracks, duration } => a.s.player_opened(id, tracks, duration)
+        .Shown { id, shown, position } => a.s.player_shown(id, shown, position, now)
+        .Ended { id } => a.s.player_ended(id)
+        .Trouble { id, why } => a.s.player_failed(id, why)
+        .Notice { id, text } => a.s.player_notice(id, text)
+        .Progress { saving, progress } => a.s.player_progress(saving.key, saving.server, saving.file, progress)
+    }
+}
+
+/// What the window shares with the tasks.
+struct Backstage { desk: Desk, asks: std.sync.Channel<screens.Ask>, cues: std.sync.Channel<(screens.Cue, u64)>, booths: Vec<Booth>, queue: Queue }
+
+/// Hands what the screens want to those who do it.
+fn App.ask(mut a: App, mut r: ui.app.Runner<ui.app.Main, screens.Msg>, b: Backstage) needs { ui.WindowHost, flicks_gpu.Metal, Mac } {
+    for x in move std.mem.take(mut a.s.asks) {
+        match move x {
+            .Tell { id, command } => { let _ = b.booths[id % BOOTHS].orders.try_send((id, Order.Do(command))) }
+            .Video(id) => b.queue.switch(id)
+            .Sound(cue) => { let _ = b.cues.try_send((cue, std.perf.now_ns())) }
+            .Copy(link) => Mac.copy(std.bytes.of_str(link), PAIRING_OPEN)
+            .Release(id) => { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(id) } }
+            other => { let _ = b.asks.try_send(other) }
+        }
+    }
+}
+
+/// Puts some of the pictures that came where they can be drawn.
+fn App.upload_artwork(mut a: App, mut r: ui.app.Runner<ui.app.Main, screens.Msg>) needs { ui.WindowHost } {
+    let sent: u64 = 0
+    while sent < UPLOADS {
+        let .Some((server, name, i)) = a.artwork.pop_front() else { return }
+        if !a.s.wants(server, name) { continue }
+        let id = ui.ImageId.none()
+        r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(i.pixels, i.w.to_u64(), i.h.to_u64()) }
+        if !id.is_none() { a.s.arrived(server, name, screens.Art { id, w: i.w, h: i.h }) }
+        sent += 1
+        r.invalidate(ui.app.MAIN)
+    }
+    if !a.artwork.is_empty() { r.wake_now() }
+}
+
+fn run(mut a: App, b: Backstage) needs { ui.WindowHost, ui.MacUnsafeHost, flicks_gpu.Metal, platform.Mac, Mac } {
+    let r = ui.app.Runner.open<ui.app.Main, screens.Msg>()
+    defer r.close()
+    // The picture of the film on the screen: one or none, and its size in pixels.
+    let shown = Vec.new_linear<flicks_gpu.Drawn>()
+    defer Vec.drain_with(move shown) { move d => (move d).release() }
+    let (turns, pixels, hidden, full): (u64, u64, bool, (u32, u32)) = (0, 0, false, (0, 0))
+    while r.next(mut a, declare, { _w, a, mut v => screens.draw(a.s, mut v) }, { mut a, move m, mut c => a.s.on(move m, std.perf.now_ns(), mut c) }) {
+        let .Some(i) = r.window(ui.app.MAIN) else { return }
+        Mac.heard()
+        let now = std.perf.now_ns()
+        if turns == 0 {
+            a.opened = now
+            add_fonts(mut r)
+            a.s.pictures = upload_all(mut r)
+            a.s.reduced = Mac.reduced() != 0
+            Mac.launched(asset(.Icon))
+            a.s.asks.push(.Refresh)
+            if a.s.intro is .Some(_) { let _ = r.send(mut a, ui.app.MAIN, .Start, { mut a, move m, mut c => a.s.on(move m, 0, mut c) }) }
+            r.invalidate(ui.app.MAIN)
+        }
+        turns += 1
+        let changed = false
+        if i.w != a.s.w || i.h != a.s.h { a.s.w = i.w; a.s.h = i.h; changed = true }
+        let size = (i.w * i.scale).to_u64() << 32 | (i.h * i.scale).to_u64()
+        if size != pixels {
+            pixels = size
+            b.queue.window.store(size, .Release)
+            if !a.s.player.is_empty() { let _ = b.booths[a.s.player[0].id % BOOTHS].orders.try_send((a.s.player[0].id, Order.Redraw)) }
+            changed = true
+        }
+        let inset = 0.0f32
+        r.with_window(ui.app.MAIN) { mut w => inset = w.titlebar_insets().left }
+        if inset != a.s.inset { a.s.inset = inset; changed = true }
+        let scrolled = 0.0f32
+        if r.take_slot(0) is .Some(slot) {
+            scrolled = slot.session.scene.scroll_of(a.s.page_id())
+            r.restore_slot(0, move slot)
+        }
+        let was = a.s.is_solid()
+        let moved = (scrolled > 0.0) != (a.s.scrolled > 0.0)
+        a.s.scrolled = scrolled
+        if moved || a.s.is_solid() != was { changed = true }
+
+        while b.desk.news.try_recv() is .Ok(n) { a.hear(n, now); changed = true }
+        while next_dropped() is .Some(path) { a.s.dropped(path); changed = true }
+        if a.s.intro is .Some(x) && x.at is .None && (i.focused || now - a.opened > FRONT_WAIT) {
+            a.s.in_front(i.focused)
+            a.s.tick_intro(now.to_f64() / 1e9)
+            changed = true
+        } else if a.s.intro is .Some(x) && x.at is .Some(_) { a.s.tick_intro(now.to_f64() / 1e9); changed = true }
+
+        let next = Vec.new_linear<flicks_gpu.Drawn>()
+        if b.queue.take(now, mut next) {
+            full = (0, 0)
+            Vec.drain_with(std.mem.replace(mut shown, Vec.new_linear<flicks_gpu.Drawn>())) { move d => (move d).release() }
+            a.s.filmed = ui.Rect.zero()
+            changed = true
+        }
+        if move (try next.remove(0)) is .Ok(d) {
+            full = (d.width, d.height)
+            if ui.ExternalSlot.new(screens.FILM) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => let _ = w.bind_external(slot, .PixelBuffer, d.handle(), true) } }
+            Vec.drain_with(std.mem.replace(mut shown, Vec.new_linear<flicks_gpu.Drawn>())) { move old => (move old).release() }
+            shown.push_linear(move d)
+            changed = true
+        }
+        Vec.drain_with(move next) { move d => (move d).release() }
+        if full.0 > 0 {
+            let (x, y, w, h) = fit(full, ((size >> 32).to_u32(), size.to_u32()))
+            a.s.filmed = ui.Rect.new(x.to_f32() / i.scale, y.to_f32() / i.scale, w.to_f32() / i.scale, h.to_f32() / i.scale)
+        }
+        // The two clocks may begin at other times.
+        r.sample_clock()
+        a.now = r.now_ns()
+        a.film_at = if b.queue.next_due() is .Some(due) { .Some(a.now + due.saturating_sub(std.perf.now_ns())) } else { .None }
+
+        if a.s.hides_pointer() != hidden { hidden = !hidden; if hidden { Mac.hide_pointer() } }
+        a.ask(mut r, b)
+        a.upload_artwork(mut r)
+        if changed { r.invalidate(ui.app.MAIN) }
+    }
+}
+
+fn open() needs { ui.WindowHost, ui.MacUnsafeHost, player.Decoding, std.sys.Env, std.sys.Stdio, sound.Device, flicks_gpu.Metal, Mac, std.os.Libc } {
+    let bell = Bell.new()
+    let dir: Option<str> = try { Option.Some(client.data_dir()?) } catch { _ => .None }
+    let b = Backstage { desk: Desk { news: std.sync.Channel.unbounded<News>(), bell }, asks: std.sync.Channel.unbounded<screens.Ask>(), cues: std.sync.Channel.unbounded<(screens.Cue, u64)>(), booths: [Booth.new() for _ in 0..BOOTHS], queue: Queue.new() }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { serve(dir, b.asks, b.desk, b.booths) })
+        tasks.push_linear(fork { chime(b.cues) })
+        for n in 0..BOOTHS { tasks.push_linear(fork { b.booths[n].run(b.desk, b.queue) }) }
+        let a = App { s: screens.Flicks { connected: true, intro: .Some(screens.Intro {}) }, bell }
+        run(mut a, b)
+        // A film or a server that answers late shouldn't hold the app back.
+        std.os.exit(0)
+        // Never reached: for the compiler, which wants all of it closed.
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let Backstage { desk, asks, cues, booths, queue } = move b
+    let Desk { news, .. } = move desk
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move cues)
+    Vec.drain_with(move booths) { move x => (move x).close() }
+    (move queue).close()
+}
+
 pub fn main() -> u8 {
-    provide { ui.WindowHost, Assets, std.sys.Host } {
+    provide { ui.WindowHost, ui.MacUnsafeHost, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, client.Native, platform.Mac, flicks_gpu.Metal, sound.Device, Mac } {
         let args = std.os.args()
         let size: fn(str) -> f32 = number
         if args.len() > 2 && args[0] == "--snap" {
             return snap(args[1], args[2], if args.len() > 4 { size(args[3]) } else { 1180.0 }, if args.len() > 4 { size(args[4]) } else { 760.0 })
         }
+        open()
         0
     }
 }

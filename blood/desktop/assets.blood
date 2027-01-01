@@ -4,26 +4,21 @@ namespace desktop
 @derive(Copy)
 pub enum Asset { Lockup, Back, Middle, Front, Wordmark, Icon, Sound }
 
-pub shareable extern service Assets {
-    fn size(n: u32) -> u64 = "fd_asset_size"
-    fn read(n: u32, mut out: [u8]) = "fd_asset"
-}
-
-pub fn asset(a: Asset) -> Vec<u8> needs { Assets } {
+pub fn asset(a: Asset) -> Vec<u8> needs { Mac } {
     let n: u32 = match a { .Lockup => 0, .Back => 1, .Middle => 2, .Front => 3, .Wordmark => 4, .Icon => 5, .Sound => 6 }
-    let out = std.Vec.filled(Assets.size(n), 0u8)
-    Assets.read(n, mut out)
+    let out = std.Vec.filled(Mac.asset_size(n), 0u8)
+    Mac.asset(n, mut out)
     out
 }
 
 /// Puts a picture of the app where it can be drawn, or none if that fails.
-fn upload(mut r: ui.app.Runner<ui.app.Main, screens.Msg>, a: Asset) -> ui.ImageId needs { ui.WindowHost, Assets } {
+fn upload(mut r: ui.app.Runner<ui.app.Main, screens.Msg>, a: Asset) -> ui.ImageId needs { ui.WindowHost, Mac } {
     let id = ui.ImageId.none()
     let .Ok(i) = (try image.decode(asset(a), image.Caps.default())) else { return id }
     r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(i.pixels, i.w.to_u64(), i.h.to_u64()) }
     id
 }
 
-fn upload_all(mut r: ui.app.Runner<ui.app.Main, screens.Msg>) -> screens.Pictures needs { ui.WindowHost, Assets } {
+fn upload_all(mut r: ui.app.Runner<ui.app.Main, screens.Msg>) -> screens.Pictures needs { ui.WindowHost, Mac } {
     screens.Pictures { lockup: upload(mut r, .Lockup), frames: [upload(mut r, .Back), upload(mut r, .Middle), upload(mut r, .Front)], wordmark: upload(mut r, .Wordmark) }
 }
