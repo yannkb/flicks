@@ -1,0 +1,105 @@
+/// What is expected comes from the server in Rust, not from this one.
+namespace server.hls
+
+fn release(move frames: Vec<platform.Frame>) needs { platform.Mac } { Vec.drain_with(move frames) { move f => (move f).release() } }
+
+/// What a part shows, without the exact bytes, which come from the system: for each picture, when it is, whether one can
+/// start there, the light in each ninth of it and its two colours. For sound, when it starts, how many samples there are,
+/// and for each side ten times how loud it is and how often it swings, by quarters.
+fn seen(start: [u8], part: [u8]) -> Vec<Vec<i64>> needs { platform.Mac } fails { container.Error, platform.Error, aac.Error, std.NotFound } {
+    let whole = start.to_vec()
+    whole.push_bytes(part)
+    provide { container.Source.Memory(whole) } {
+        let film = container.mp4.open()?
+        let t = film.tracks[0]
+        let samples: Vec<container.mp4.Sample> = []
+        for i in 0..t.samples.len() { samples.push(t.samples.get(i) ?? { fail std.NotFound {} }) }
+        let out: Vec<Vec<i64>> = []
+        match t.entries[0].codec {
+            .Avc(c) => {
+                let d = platform.Decoder.new(.H264, c.bytes())?
+                defer platform.Decoder.close(move d)
+                let frames = Vec.new_linear<platform.Frame>()
+                defer release(move frames)
+                for i in 0..samples.len() + 1 {
+                    let more = if i < samples.len() { d.decode(film.read_sample(0, i)?, samples[i].pts)? } else { d.flush()? }
+                    Vec.drain_with(move more) { move x => frames.push_linear(move x) }
+                }
+                let f = frames.view_linear()
+                for i in 0..f.len() {
+                    let (light, colors) = f[i].planes()?
+                    let (w, h) = (f[i].info.crop.2.to_u64(), f[i].info.crop.3.to_u64())
+                    if light.len() != w * h { fail std.NotFound {} }
+                    let row: Vec<i64> = [f[i].pts, 0]
+                    for s in samples { if s.pts == f[i].pts && s.is_sync { row[1] = 1 } }
+                    for n in 0..9u64 {
+                        let sum: u64 = 0
+                        for y in 0..h / 3 { for x in 0..w / 3 { sum += light[(y + n / 3 * (h / 3)) * w + x + n % 3 * (w / 3)].to_u64() } }
+                        row.push((sum / (w / 3 * (h / 3))).to_i64())
+                    }
+                    for side in 0..2u64 {
+                        let sum: u64 = 0
+                        for k in 0..colors.len() / 2 { sum += colors[k * 2 + side].to_u64() }
+                        row.push((sum * 2 / colors.len()).to_i64())
+                    }
+                    out.push(row)
+                }
+            }
+            .Aac(c) => {
+                let d = aac.Decoder.new(aac.Config.read(c.config)?)?
+                let sides: [Vec<f32>; 2] = [[], []]
+                for i in 0..samples.len() {
+                    let got = d.decode(film.read_sample(0, i)?)?
+                    for k in 0..2u64 { sides[k].append_copy(got[k]) }
+                }
+                let quarter = sides[0].len() / 4
+                out.push([samples[0].pts, sides[0].len().to_i64()])
+                for k in 0..2u64 {
+                    let row: Vec<i64> = []
+                    for q in 0..4u64 {
+                        let (power, swings) = (0.0f64, 0i64)
+                        for i in q * quarter..(q + 1) * quarter {
+                            let x = sides[k][i].to_f64()
+                            power += x * x
+                            if i > 0 && (x < 0.0) != (sides[k][i - 1] < 0.0) { swings += 1 }
+                        }
+                        row.push((std.f64.sqrt(power / quarter.to_f64()) * 10_000.0).to_i64())
+                        row.push(swings)
+                    }
+                    out.push(row)
+                }
+            }
+            _ => fail std.NotFound {}
+        }
+        out
+    }
+}
+
+/// What the parts that an encoder makes show, in the films of `server/answers.txt`.
+const MADE: [(str, str); 9] = [
+    ("/hls/1/a1/0.m4s", "[[0,120832],[1180,378,1195,378,1196,377,1178,391],[1051,378,1065,378,1065,377,1050,382]]")
+    ("/hls/1/v480/0.m4s", "[[0,1,66,99,72,66,95,71,66,66,66,112,143],[500000,0,66,93,71,66,101,72,66,66,66,112,143],[1000000,0,66,86,70,66,107,74,66,66,66,112,143],[1500000,0,66,80,68,66,114,75,66,66,66,112,143],[2000000,0,66,74,67,66,116,75,66,70,66,112,143]]")
+    ("/hls/2/v480/0.m4s", "[[1000000,1,95,88,88,133,90,88,91,88,88,139,104],[1500000,0,94,89,88,127,96,88,91,88,88,139,104],[2000000,0,93,90,88,120,103,88,90,89,88,139,104],[2500000,0,92,91,88,114,109,88,90,89,88,139,104],[3000000,0,91,92,88,108,115,88,89,90,88,139,104],[3500000,0,90,93,88,101,122,88,89,90,88,139,104],[4000000,0,89,94,88,95,128,88,88,91,88,139,104],[4500000,0,88,95,88,88,135,88,88,91,88,139,104]]")
+    ("/hls/2/v480/1.m4s", "[[5000000,1,88,95,88,88,135,88,88,92,88,139,104],[5500000,0,88,95,88,88,135,88,88,92,88,139,104],[6000000,0,88,95,88,88,135,88,88,92,87,139,104],[6500000,0,88,95,88,88,131,92,88,91,88,139,104],[7000000,0,88,94,89,88,124,99,88,91,88,139,104],[7500000,0,88,93,90,88,118,105,88,90,89,139,104],[8000000,0,88,91,91,88,112,111,88,90,90,139,104],[8500000,0,88,90,92,88,105,118,88,89,90,139,104]]")
+    ("/hls/2/v480/2.m4s", "[[9000000,1,88,89,94,88,99,124,88,88,91,139,104],[9500000,0,88,88,95,88,93,130,88,88,91,139,104],[10000000,0,88,88,95,88,88,135,88,88,92,139,104],[10500000,0,88,88,95,88,88,135,88,88,92,139,104]]")
+    ("/hls/3/a1/0.m4s", "[[44100,177152],[593,1008,600,1004,595,1004,609,1005],[593,1008,600,1004,595,1004,609,1005]]")
+    ("/hls/3/a1/1.m4s", "[[221252,65536],[603,371,590,372,608,371,606,370],[603,371,590,372,608,371,606,370]]")
+    ("/hls/3/v480/0.m4s", "[[1000000,1,66,98,46,69,106,46,46,46,46,128,128],[1500000,0,57,108,46,58,117,46,46,46,46,128,128],[2000000,0,47,118,46,47,128,46,46,46,46,128,128],[2500000,0,46,119,46,46,130,46,46,46,46,128,128],[3000000,0,46,119,46,46,130,46,46,46,46,128,128],[3500000,0,46,119,46,46,130,46,46,46,46,128,128],[4000000,0,46,112,53,46,122,54,46,46,46,128,128],[4500000,0,46,102,62,46,110,65,46,46,46,128,128]]")
+    ("/hls/3/v480/1.m4s", "[[5000000,1,46,92,72,46,99,76,46,46,46,128,128],[5500000,0,46,83,82,46,88,87,46,46,46,128,128],[6000000,0,46,73,92,46,77,98,46,46,46,128,128]]")
+]
+
+/// Whether a part shows what that of Rust shows, or nearly, as the encoder isn't the same on all machines.
+fn is_as_made(path: str, start: [u8], part: [u8]) -> bool needs { platform.Mac } fails { container.Error, platform.Error, aac.Error, std.NotFound, std.json.Bad } {
+    for (name, want) in MADE {
+        if name != path { continue }
+        let (want, got) = (std.json.decode<Vec<Vec<i64>>>(want)?, seen(start, part)?)
+        if got.len() != want.len() { return false }
+        for i in 0..got.len() {
+            if got[i].len() != want[i].len() { return false }
+            // When it is has to be right.
+            for k in 0..got[i].len() { if (got[i][k] - want[i][k]).abs() > (if k < 2 && (path.contains("/v") || i == 0) { 0 } else { std.num.max<i64>(2, want[i][k] / 40) }) { return false } }
+        }
+        return true
+    }
+    false
+}

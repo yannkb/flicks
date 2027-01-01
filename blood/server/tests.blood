@@ -183,6 +183,8 @@ fn Ran.shown(r: Ran, raw: [u8], encoded: bool) -> str {
     std.text.join(out, "\n---\n")
 }
 
+fn body_of(raw: [u8]) -> Vec<u8> { raw[head_end(raw) ?? 0..].to_vec() }
+
 fn with_length(head: str, body: [u8]) -> Vec<u8> {
     let out = std.bytes.of_str(if body.is_empty() { "$head\r\n" } else { "${head}content-length: ${body.len()}\r\n\r\n" })
     out.push_bytes(body)
@@ -278,7 +280,10 @@ fn Ran.go(mut r: Ran, s: State, port: u16, d: Did) -> Option<str> needs { World 
                 if d.what != "again" { r.last = r.request(s, d)? }
                 s.limiter.with { mut l => l = Limiter.new() }
                 let raw = exchange(s, port, r.last)?
-                let got = r.shown(raw, path.contains("/v480/") || path.contains("/a1/") && path.ends_with(".m4s"))
+                let encoded = path.contains("/v480/") || path.contains("/a1/") && path.ends_with(".m4s")
+                let got = r.shown(raw, encoded)
+                if path.ends_with("/init.mp4") { r.data.insert("start", body_of(raw)) }
+                if encoded && got.ends_with("~") && path.ends_with(".m4s") && !(hls.is_as_made(path, r.data.lookup("start") ?? [], body_of(raw)) ?? false) { got.push(" looks different") }
                 if d.settle && d.answer != .Some(got.clone()) && now_ns() < end {
                     std.sys.Clock.sleep(std.time.millis(100))
                     continue
@@ -344,4 +349,424 @@ test "everything as Rust answers it" {
             })?
         }?
     }
+}
+
+// ---------------------------------------------------------------- pictures
+
+test "pictures are the files that Rust makes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            for line in std.text.from_utf8(std.sys.Fs.read("server/answers.txt")?)?.split("\n")[..3] {
+                let d = std.json.decode<Did>(line)?
+                std.sys.Fs.write("$dir/${d.path}", std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard)?)?
+            }
+            let cases: Vec<(str, u32, str)> = [
+                ("a.mkv", 0, "43dd2bb418303c5f"), ("a.mkv", 4000, "feb0678f074cbea0"), ("a.mkv", 99999, "9e8789b2fba4ef86"), ("b.mp4", 0, "38635319ef5b0709"), ("b.mp4", 4000, "482ed4e4fadaee6c"), ("c.mp4", 0, "95fdb874a19eefb8")
+            ]
+            for (name, time, hash) in cases {
+                let path = "$dir/$name"
+                let size = std.sys.Fs.stat(path)?.len
+                let job = Job { root: dir.clone(), path: path.clone(), size, times: [time], output: "$dir/x.jpg" }
+                let fd = std.sys.Fs.open(path, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let p = job.frame(fd)?
+                assert std.enc.hex_str(std.crypto.sha256(jpeg(p.data, p.width.to_u16(), p.height.to_u16()))[0..8]) == hash
+                // A file that isn't what it was, and no time to take it at.
+                assert (try Job { size: size + 1, ..job.clone() }.frame(fd)).is_err()
+                assert (try Job { times: [], ..job.clone() }.frame(fd)).is_err()
+            }
+        }?
+    }
+}
+
+test "damaged films give a picture or an error" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("server") { at =>
+            let n: u64 = 12345
+            let taken: u64 = 0
+            for line in std.text.from_utf8(std.sys.Fs.read("server/answers.txt")?)?.split("\n")[..3] {
+                let d = std.json.decode<Did>(line)?
+                let film = std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard)?
+                for i in 0..25u64 {
+                    let bad = film.clone()
+                    for _ in 0..1 + i % 4 {
+                        n = (n * 1_103_515_245 + 12345) % 2_147_483_648
+                        bad[n / 8 % (if i % 2 == 0 { 3000u64 } else { bad.len() })] = (n / 65536 % 256).to_u8()
+                    }
+                    if i % 5 == 4 { bad.truncate(n % bad.len()) }
+                    let path = "$at/film"
+                    std.sys.Fs.write(path, bad)?
+                    let fd = std.sys.Fs.open(path, .Read)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    if (try Job { root: at.clone(), path: path.clone(), size: bad.len(), times: [0, 1000], output: "x" }.frame(fd)) is .Ok(p) {
+                        assert p.data.len() == p.width * p.height * 3
+                        taken += 1
+                    }
+                }
+            }
+            assert taken > 10
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- who asks
+
+test "the header of a request" {
+    provide { std.sys.Host, std.os.Libc, client.Native } {
+        let key = client.SecretKey.generate()?
+        let value = client.authorization(key, [2; 33], "GET", "/x?y=1", "", [], 1_800_000_000)?
+        let Option.Some(h) = parse_signed(value) else { fail std.NotFound {} }
+        assert h.key == key.public().bytes().to_vec()
+        assert h.timestamp == 1_800_000_000
+        let d = std.bytes.of_str(value)
+        for i in 0..d.len() {
+            assert parse_signed(value[..i]) is .None
+            for bit in 0..7u8 {
+                let bad = value.clone()
+                let bytes = d.clone()
+                bytes[i] ^= 1 << bit
+                if parse_signed(std.text.from_utf8_lossy(bytes)) is .Some(x) { assert x != h }
+            }
+        }
+        assert parse_signed("$value extra") is .None
+        assert parse_signed(value.replace("1800000000", "1800000000 ")) is .None
+        assert is_fresh(1000, 1060) && is_fresh(1060, 1000) && !is_fresh(1000, 1061) && !is_fresh(1061, 1000)
+    }
+}
+
+test "numbers that are used once" {
+    let n = Nonces.new()
+    assert n.take([1; 16], 0) is .None
+    assert n.refuses([1; 16], 0) == .Some(.Replayed)
+    assert n.take([1; 16], 100 * SECOND) == .Some(.Replayed)
+    assert n.take([2; 16], 121 * SECOND) is .None
+    assert n.refuses([1; 16], 121 * SECOND) == .Some(.Replayed)
+    assert n.take([3; 16], 122 * SECOND) is .None
+    assert n.refuses([1; 16], 122 * SECOND) is .None
+    assert n.refuses([2; 16], 122 * SECOND) == .Some(.Replayed)
+    // As many as are kept: new ones wait until the old ones are of no use.
+    let full = Nonces.new()
+    for i in 0..MAX_NONCES { assert full.take([(i >> 8).to_u8(), (i & 255).to_u8()], 0) is .None }
+    assert full.take([9; 16], 121 * SECOND) == .Some(.Full)
+    assert full.take([9; 16], 122 * SECOND) is .None
+}
+
+test "how often anyone may ask" {
+    let l = Limiter { left: 20 * SECOND, at: 0 }
+    for _ in 0..20 { assert l.allow(0) }
+    assert !l.allow(0)
+    assert !l.allow(99_000_000)
+    assert l.allow(100_000_000)
+    assert !l.allow(100_000_000)
+    // No more than at first, however long it was.
+    let n: u64 = 0
+    while l.allow(3600 * SECOND) { n += 1 }
+    assert n == 20
+}
+
+test "a proof is for one key and one code" {
+    provide { std.sys.Host, std.os.Libc, client.Native } {
+        let (server, device, thief) = (client.SecretKey.generate()?.public(), client.SecretKey.generate()?, client.SecretKey.generate()?)
+        let (code, other): ([u8; 16], [u8; 16]) = ([7; 16], [8; 16])
+        let q = client.PairRequest.new(device, server.bytes(), code, "Mac")?
+        let body = std.bytes.of_str(std.json.encode(q))
+        assert check_pairing(server.bytes(), code, body)?.key == device.public()
+        assert (try check_pairing(server.bytes(), other, body)) is .Err(.Forbidden)
+        // Someone else signs with the same proof.
+        let t = client.transcript(server.bytes(), thief.public().bytes(), "Mac")
+        let proof = client.decode(q.proof, 32) ?? []
+        q.key = thief.public().text()
+        q.signature = client.encode(thief.sign(client.PairRequest.message(t, proof).bytes())?)
+        assert (try check_pairing(server.bytes(), code, std.bytes.of_str(std.json.encode(q)))) is .Err(.Forbidden)
+    }
+}
+
+// ---------------------------------------------------------------- files
+
+test "a part of a file" {
+    for (text, size, want) in [("bytes=0-", 10u64, "0-10"), ("bytes=2-4", 10, "2-5"), ("bytes=2-99", 10, "2-10"), ("bytes=9-9", 10, "9-10"), ("bytes=10-", 10, ""), ("bytes=-3", 10, "7-10"), ("bytes=-30", 10, "0-10"), ("bytes=-0", 10, ""), ("bytes=-5", 0, ""), ("bytes=0-", 0, ""), ("bytes=4-3", 10, "")] {
+        assert (if parse_range(text, size) is .Some(s) { "${s.from}-${s.to}" } else { "" }) == want
+    }
+    let d = std.bytes.of_str("bytes=12-34")
+    for i in 0..d.len() {
+        for bit in 0..7u8 {
+            let bad = d.clone()
+            bad[i] ^= 1 << bit
+            for size in [0u64, 1, 20, 100, std.u64.MAX] { if parse_range(std.text.from_utf8_lossy(bad), size) is .Some(s) { assert s.from < s.to && s.to <= size } }
+        }
+    }
+}
+
+test "the headers of a damaged film stay in the file" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("server") { at =>
+            let d: Vec<u8> = [0, 0, 0, 8, 109, 111, 111, 118, 0, 0, 0, 16, 102, 114, 101, 101, 112, 97, 100, 100, 105, 110, 103, 33]
+            let found: u64 = 0
+            for i in 0..d.len() * 9 + 1 {
+                let bad = d.clone()
+                if i < d.len() * 8 { bad[i / 8] ^= 1 << (i % 8).to_u8() } else { bad.truncate(i - d.len() * 8) }
+                std.sys.Fs.write("$at/film", bad)?
+                let fd = std.sys.Fs.open("$at/film", .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                if (try header_bytes(fd, "mp4", bad.len())) is .Ok(all) {
+                    assert !all.is_empty()
+                    for r in all { assert r.start <= r.end && r.end < bad.len() }
+                    found += 1
+                }
+            }
+            assert found > 20
+        }?
+    }
+}
+
+test "the folder of the web app" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            let p = Places { home: .None, temp: .Some(dir.clone()), data_dir: "$dir/data" }
+            for d in ["data", "web/sub", "empty", "other"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            for f in ["data/index.html", "web/index.html", "web/sub/a.js", "web/.secret", "other/secret.js"] { std.sys.Fs.write("$dir/$f", std.bytes.of_str("x"))? }
+            std.sys.Fs.symlink("$dir/other", "$dir/web/out")?
+            std.sys.Fs.symlink("$dir/web/index.html", "$dir/web/link.html")?
+            assert check_web("$dir/web", p)? == "$dir/web"
+            assert (try check_web("$dir/web/../web/", p)) is .Ok(x) && x == "$dir/web"
+            for (d, why) in [("data", "--web: $dir/data is or holds a protected location ($dir/data)"), ("empty", "--web: $dir/empty has no index.html"), ("none", "--web: can't open $dir/none: No such file or directory (os error 2)"), ("web/index.html", "--web: $dir/web/index.html is not a folder")] {
+                assert (if (try check_web("$dir/$d", p)) is .Err(e) { e.message() } else { "" }) == why
+            }
+            let web = "$dir/web"
+            assert find_web(web, "/") == .Some("$web/index.html")
+            assert find_web(web, "/sub/a.js") == .Some("$web/sub/a.js")
+            for x in ["/sub", "/sub/", "/../web/index.html", "/sub/../index.html", "/.secret", "/items", "", "/out/secret.js", "/link.html", "index.html", "//index.html"] { assert find_web(web, x) is .None }
+        }?
+    }
+}
+
+test "folders that can't be added" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            for d in ["home/.ssh/keys", "home/Library", "home/Movies/Films", "home/.config", "data/artwork", "films", "filmsets"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            let p = Places { home: .Some("$dir/home"), temp: .Some(dir.clone()), data_dir: "$dir/data" }
+            for d in ["home/Movies", "home/Movies/Films", "films", "filmsets"] { assert p.check("$dir/$d")? == "$dir/$d" }
+            for d in ["home", "", "home/.ssh", "home/.ssh/keys", "home/Library", "home/.config", "data", "data/artwork", "films/../data"] { assert (try p.check("$dir/$d")).is_err() }
+            for d in ["/", "/etc", "/usr/bin", "/System", "/Library/Fonts", "/var/log"] { assert (try p.check(d)).is_err() }
+            std.sys.Fs.symlink("/etc", "$dir/link")?
+            assert (if (try p.check("$dir/link")) is .Err(e) { e.message() } else { "" }) == "/private/etc is or holds a protected location (/private/etc)"
+            assert (if (try p.check("$dir/home")) is .Err(e) { e.message() } else { "" }) == "$dir/home is or holds your home folder"
+            // Without them, only the system's.
+            let none = Places { home: .None, temp: .None, data_dir: "$dir/data" }
+            assert (try none.check("$dir/films")).is_err()
+        }?
+    }
+}
+
+test "the database of a newer server" {
+    provide { std.sys.Host, std.os.Libc } {
+        std.test.with_temp_dir("server") { at =>
+            for turn in 0..3u64 {
+                let db = open_db("$at/flicks.db")?
+                defer bsqlite.Database.close(move db)
+                assert add_user(mut db, "ana", false)?.is_some() == (turn == 0)
+                assert users(mut db)?.len() == 1
+                assert library.int_at(library.ask(mut db, "PRAGMA foreign_keys", [])?, 0, 0)? == 1
+            }
+            let side = open_side("$at/flicks.db")?
+            let marked = try library.run_plain(mut side, "PRAGMA user_version=99")
+            bsqlite.Database.close(move side)
+            assert marked.is_ok()
+            match move try open_db("$at/flicks.db") {
+                .Ok(db) => {
+                    bsqlite.Database.close(move db)
+                    assert false
+                }
+                .Err(e) => assert e.message() == "the database was written by a newer Flicks (schema 99)"
+            }
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- the command
+
+/// What a command line is read as: the words of the command, its values and its options, or what is wrong.
+fn taken(line: str) -> str {
+    let words: Vec<str> = if line.is_empty() { [] } else { line.split(" ") }
+    match try read_words(words) {
+        .Ok(a) => {
+            let out = std.text.join(a.names, " ")
+            for v in a.values { out.push("|$v") }
+            for (name, value) in a.options { out.push("|$name=$value") }
+            out
+        }
+        .Err(.Usage { message }) => "! ${message.replace(" For more, try `flicks --help`.", "")}"
+        .Err(why) => "? ${why.message()}"
+    }
+}
+
+test "command lines" {
+    let cases: Vec<(str, str)> = [
+        ("serve", "serve"), ("serve --name Den --web w", "serve|name=Den|web=w"), ("serve --name=Den=x", "serve|name=Den=x"), ("serve --name --web", "serve|name=--web"), ("serve --name=", "serve|name=")
+        ("service install --web w", "service install|web=w"), ("service uninstall", "service uninstall"), ("status", "status"), ("folder add a", "folder add|a"), ("folder add -- -a", "folder add|-a"), ("folder add -", "folder add|-")
+        ("folder rm 3", "folder rm|3"), ("folder rm +3", "folder rm|+3"), ("folder ls", "folder ls"), ("user add bo --admin", "user add|bo|admin="), ("user --admin", "! unexpected option '--admin'."), ("user add --admin bo", "user add|bo|admin=")
+        ("user ls", "user ls"), ("device ls", "device ls"), ("device rm 1", "device rm|1"), ("pair --user a --addr x:1 --addr=y:2 --admin", "pair|user=a|addr=x:1|addr=y:2|admin="), ("connect l", "connect|l"), ("ls --per-server", "ls|per-server=")
+        ("get 5 --range 1-2 -o f", "get|5|range=1-2|out=f"), ("get -of 5 --range=1-2", "get|5|out=f|range=1-2"), ("get -o=f 5 --range=1-2 --server s", "get|5|out=f|range=1-2|server=s"), ("download 1 --server s", "download|1|server=s")
+        ("downloads", "downloads"), ("downloads rm 1", "downloads rm|1"), ("-h", "help"), ("folder add --help", "help"), ("--version", "version"), ("-V", "version"), ("serve -- -h", "! unexpected '-h'.")
+        ("nope", "! unknown command 'nope'."), ("folder", "! 'folder' needs another word."), ("folder nope", "! unknown command 'folder nope'."), ("folder add", "! 'folder add' needs a value."), ("user add a b", "! unexpected 'b'."), ("serve x", "! unexpected 'x'.")
+        ("status -V", "! unexpected option '-V'."), ("status --name x", "! unexpected option '--name'."), ("pair --admin=1", "! unexpected option '--admin=1'."), ("pair --user", "! --user needs a value."), ("pair --user a --user b", "! --user can't be given twice.")
+        ("folder rm x", "! 'x' is not an id."), ("folder rm -1", "! unexpected option '-1'."), ("device rm 9223372036854775808", "! '9223372036854775808' is not an id."), ("get 1", "! 'get' needs --range."), ("get x --range 0-1", "! 'x' is not an id."), ("downloads rm", "! 'downloads rm' needs a value.")
+        ("--name x", "! unexpected option '--name'."), ("downloads nope", "! unexpected 'nope'.")
+    ]
+    for (line, want) in cases { assert taken(line) == want }
+    assert taken("") == "! $HELP"
+}
+
+test "bytes to read" {
+    for (text, want) in [("0-99", "0 99"), ("+5-+9", "5 9"), ("7-7", "7 7"), ("10-18446744073709551615", "10 18446744073709551615"), ("5-2", ""), ("5", ""), ("-5", ""), ("5-", ""), ("1-2-3", ""), (" 1-2", ""), ("0-18446744073709551616", "")] {
+        assert (if read_range(text) is .Some((a, b)) { "$a $b" } else { "" }) == want
+    }
+}
+
+test "what launchd and systemd are told" {
+    assert plist_text("com.flicks.server", "/opt/a&b/flicks", serve_words(.Some("<Den>"), .Some("/w")), "/log") == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+    <key>Label</key>
+    <string>com.flicks.server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/a&amp;b/flicks</string>
+        <string>serve</string>
+        <string>--name</string>
+        <string>&lt;Den&gt;</string>
+        <string>--web</string>
+        <string>/w</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/log</string>
+    <key>StandardErrorPath</key>
+    <string>/log</string>
+</dict>
+</plist>
+"
+    assert unit_text("/opt/flicks 1/50%/flicks", serve_words(.None, .None)) == "[Unit]
+Description=Flicks media server
+
+[Service]
+ExecStart=\"/opt/flicks 1/50%%/flicks\" serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+"
+    assert unit_text("/f", serve_words(.Some("a\"b\\c$$d"), .Some("/w x"))).contains("ExecStart=\"/f\" serve --name \"a\\\"b\\\\c$$$$d\" --web \"/w x\"\n")
+}
+
+/// Runs a command as `flicks` does, but at this server and in these folders, and gives what it says.
+fn said_by(s: State, port: u16, dir: str, line: str) -> str needs { World, std.sys.Stdio.CaptureControl } {
+    let before = std.sys.Stdio.CaptureControl.stdout_bytes().len()
+    let wrong = try {
+        let a = read_words(line.split(" "))?
+        if ["folder", "user", "device", "pair", "status"].any({ x => x == a.names[0] }) { as_admin(a, client.Connection.pinned(s.key, s.public, "127.0.0.1:$port"))? } else { as_device(a, "$dir/phone")? }
+        ""
+    } catch { why => "! ${why.message()}" }
+    let out = "${std.text.from_utf8_lossy(std.sys.Stdio.CaptureControl.stdout_bytes()[before..])}$wrong"
+    // Only the last of what a download says as it goes.
+    if (try std.text.rfind(out, "\r")) is .Ok(at) { out = out[at + 1..].clone() }
+    out.replace(dir, "{dir}").replace("port $port", "port 7686").replace(":$port", ":7686")
+}
+
+/// What was said that should be something else.
+fn wrong_of(s: State, port: u16, dir: str, lines: [(str, str)]) -> str needs { World, std.sys.Stdio.CaptureControl } {
+    let out = ""
+    for (line, want) in lines {
+        let got = said_by(s, port, dir, line)
+        if got != want { out.push("$line: $got\n") }
+    }
+    out
+}
+
+test "what the commands say" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, client.Native, metadata.Web.Live, platform.Mac, System } { provide { std.sys.Stdio.Capture } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            for d in ["films/Show", "phone"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            for line in std.text.from_utf8(std.sys.Fs.read("server/answers.txt")?)?.split("\n")[..3] {
+                let d = std.json.decode<Did>(line)?
+                let name = match d.path { "a.mkv" => "Film.2001.mkv", "b.mp4" => "Show/Show.S01E02.mp4", _ => "Show/Show.S01E03E04.mp4" }
+                std.sys.Fs.write("$dir/films/$name", std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard)?)?
+            }
+            running(dir, |s, port| {
+                let first: Vec<(str, str)> = [
+                    ("status", "Flicks 0.0.0 is running on port 7686.\n0 users, 0 devices, 0 folders.\n"), ("folder ls", "No folders yet. Add one with `flicks folder add <path>`.\n"), ("user ls", "No users yet. Pair a device with `flicks pair --user <name>`.\n")
+                    ("device ls", "No devices yet. Pair one with `flicks pair --user <name>`.\n"), ("folder add $dir/none", "! can't open {dir}/none: No such file or directory (os error 2) (403)"), ("folder add $dir/films/Show", "Added {dir}/films/Show (id 1).\n"), ("folder add $dir/films/Show", "! that folder is already added (409)")
+                    ("folder add ", "! cannot make an empty path absolute"), ("folder add server/none", "! can't open ${std.sys.Fs.resolve(".")?}/server/none: No such file or directory (os error 2) (403)"), ("folder rm 1", "Removed folder 1.\n"), ("folder rm 9", "! no such id (404)"), ("folder add $dir/films", "Added {dir}/films (id 1).\n"), ("folder ls", "   1  {dir}/films\n")
+                    ("user add Léa", "Added Léa (viewer).\n"), ("user add Léa", "! that user already exists (409)"), ("user add Boss --admin", "Added Boss (admin).\n"), ("user add ", "! not a valid user name (400)"), ("user ls", "Boss  admin\nLéa  viewer\n")
+                    ("device rm 9", "! no such id (404)"), ("pair", "! say who the device is for: --user <name>"), ("pair --user Léa --addr nope", "! addresses must be host:port, at most 16 (400)"), ("ls", "No servers yet. Pair with one with `flicks connect <link>`.\n"), ("get 1 --range 0-1", "! no servers yet; pair with one with `flicks connect <link>`"), ("connect x", "! not a Flicks pairing link")
+                    ("downloads", "No downloads. Start one with `flicks download <id>` (ids from `flicks ls`).\n")
+                ]
+                assert wrong_of(s, port, dir, first) == ""
+                // A code to scan comes first, then the link.
+                let shown = said_by(s, port, dir, "pair --user Zoé --addr 127.0.0.1:1")
+                let text = "\nScan this in Flicks on the new device, or run this there:\n\n  flicks connect '"
+                let link = shown[shown.find(text)? + text.len()..shown.find("'\n\nIt works once, for 5 minutes.\n")?].clone()
+                assert link.starts_with("flicks://pair?key=${s.public.text()}&code=")
+                assert link.contains("&addr=127.0.0.1:1&addr=")
+                link = link[..link.find("&addr=")?].clone()
+                assert said_by(s, port, dir, "status").contains("\n3 users, 0 devices, 1 folders.\nA pairing window is open for 4m ")
+                assert said_by(s, port, dir, "connect $link&addr=127.0.0.1:$port") == "Paired with Den as Zoé (viewer).\n"
+                let end = now_ns() + 30 * SECOND
+                while said_by(s, port, dir, "ls --per-server").split("\n").len() < 5 && now_ns() < end { std.sys.Clock.sleep(std.time.millis(100)) }
+                let day = http_date(unix_now())
+                let (year, month, date) = date_of(unix_now() / 86_400)
+                assert day.contains(" $year ")
+                let then: Vec<(str, str)> = [
+                    ("device ls", "   1  Zoé  Flicks CLI  paired $year-${two(month)}-${two(date)}\n")
+                    ("ls --per-server", "Den (Zoé, viewer) at 127.0.0.1:7686: 3 items\n     1  Film (2001)  mkv  0m  14898 bytes\n     2  Show S01E02  mp4  0m  16917 bytes\n     3  Show S01E03  mp4  0m  23111 bytes\n")
+                    ("ls", "Den (Zoé, viewer) at 127.0.0.1:7686\n3 titles\nFilm (2001)  0m  * Den #1 mkv h264 1280x720 0.0 MB\nShow S01E02  0m  * Den #2 mp4 hevc 1280x720 0.0 MB\nShow S01E03  0m  * Den #3 mp4 h264 1280x720 0.0 MB\n")
+                    ("get 2 --range 4-7", "ftyp"), ("get 2 --range +4-+11 --server Den -o $dir/part", ""), ("get 2 --range 4-7 --server x", "! no paired server has that name or key (see `flicks ls`)"), ("get 2 --range 7-4", "! --range is START-END, inclusive byte offsets"), ("get 2 --range 16917-16918", "! --range starts past the end of the file"), ("get 9 --range 0-1", "! Not Found (404)")
+                    ("get 2 --range 4-7 -o $dir/none/part", "! {dir}/none/part: No such file or directory"), ("download 9", "! Not Found (404)"), ("downloads rm 2", "! no download has that id, or several do (say which with --server)")
+                ]
+                assert wrong_of(s, port, dir, then) == ""
+                assert std.sys.Fs.read("$dir/part")?.len() == 8
+                // Beyond the end is the end.
+                assert said_by(s, port, dir, "get 3 --range 1-18446744073709551615 -o $dir/part") == ""
+                assert std.sys.Fs.read("$dir/part")? == std.sys.Fs.read("$dir/films/Show/Show.S01E03E04.mp4")?[1..]
+                let got = said_by(s, port, dir, "download 1")
+                assert got.starts_with("Film (2001) downloaded in ")
+                let file = got[got.find("{dir}/phone/downloads/")? + 5..got.len() - 1].clone()
+                assert std.sys.Fs.read("$dir$file")? == std.sys.Fs.read("$dir/films/Film.2001.mkv")?
+                assert said_by(s, port, dir, "downloads") == "     1  Den  Film (2001)  complete\n"
+                assert said_by(s, port, dir, "downloads rm 1 --server x").starts_with("! no download has")
+                assert said_by(s, port, dir, "downloads rm 1 --server Den") == "Deleted Film (2001).\n"
+                assert said_by(s, port, dir, "device rm 1") == "Removed device 1. Its next request will be refused.\n"
+                assert said_by(s, port, dir, "ls --per-server") == "Den (Zoé, viewer): Unauthorized (401)\n"
+                assert said_by(s, port, dir, "ls").starts_with("Den (Zoé, viewer): offline, its titles are from the last catalog\n3 titles\nFilm (2001)  0m  Den #1 mkv h264 1280x720 0.0 MB (offline)\n")
+            })?
+            // Nobody answers.
+            let key = client.load_key("$dir/data/server.key")?
+            assert (try as_admin(read_words(["status"])?, client.Connection.pinned(key, key.public(), "127.0.0.1:1"))) is .Err(.NotRunning)
+            assert (try local("$dir/none")) is .Err(.NotRunning)
+        }?
+    } }
+}
+
+test "sizes, times and choices" {
+    let item = client.Item { id: 1, title: "T", size: 456_700_000, added_at: 0, oshash: "", container: "mp4" }
+    let d = client.Download { server: "k", server_name: "Den", item: item.clone(), done: 12_340_000, state: .Paused }
+    assert done_of(d) == "12.3 / 456.7 MB (2%)"
+    assert done_of(client.Download { item: client.Item { size: 0, ..item.clone() }, done: 0, ..d.clone() }) == "0.0 / 0.0 MB (100%)"
+    let source = client.Source { server: "k", server_name: "Den", item: client.Item { container: "mkv", size: 1_250_000_000, width: .Some(1920), height: .Some(1080), video_codec: .Some("h264"), ..item.clone() }, progress: .None, available: true, latency_ns: .None }
+    assert source_line(source, true) == "* Den #1 mkv h264 1920x1080 1.2 GB"
+    assert source_line(client.Source { item: client.Item { container: "ts", size: 999_999_999, ..item.clone() }, available: false, ..source.clone() }, false) == "Den #1 ts 1000.0 MB (offline)"
+    let (a, b) = (client.Server { key: "ka", name: "A", addrs: [], user: "u", admin: false }, client.Server { key: "kb", name: "B", addrs: [], user: "u", admin: false })
+    assert pick([a.clone()], .None)?.key == "ka"
+    assert pick([a.clone(), b.clone()], .Some("B"))?.key == "kb"
+    assert pick([a.clone(), b.clone()], .Some("ka"))?.key == "ka"
+    assert (if (try pick([a, b], .None)) is .Err(e) { e.message() } else { "" }) == "several servers are paired; say which with --server <name>"
 }

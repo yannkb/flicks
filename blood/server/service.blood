@@ -150,7 +150,7 @@ priv fn uninstall_unit(unit: str) needs { World } fails { Error } {
     say("Uninstalled.")
 }
 
-priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$", "$$")}\"" }
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$$", "$$$$")}\"" }
 
 fn unit_text(program: str, words: [str]) -> str {
     let cmd = quoted(program)
