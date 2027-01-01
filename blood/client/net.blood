@@ -290,32 +290,38 @@ fn Wire.handshake(mut w: Wire, until: u64) needs { Native, std.sys.Net, std.sys.
     }
 }
 
-/// Sends one request over a new connection to `addr`. The body may have `limit` bytes, and its head has to come within
-/// `head_ns`.
-pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64) -> Response needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+/// The side of a client: a new connection to `addr`, whose certificate `trust` takes.
+pub fn Wire.open(addr: str, trust: Trust, until: u64) -> Wire needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
     let Option.Some(to) = split_addr(addr) else { fail .BadAddress }
     let ip = ip_of(to.host)
     if ip is .None && !is_dns_name(to.host) { fail .BadAddress }
-    let asked = request.encode(addr)?
-    let start = now()
-    let last: Option<u64> = if request.within_ns is .Some(ns) { .Some(start.saturating_add(ns)) } else { .None }
-    let connected = last ?? start + CONNECT_NS
     let addrs = match ip {
         .Some(.V4 { ip, .. }) => [std.sys.SocketAddr.V4 { ip, port: to.port }].to_vec()
         .Some(.V6 { ip, .. }) => [std.sys.SocketAddr.V6 { ip, port: to.port }].to_vec()
-        .None => lookup(to.host, to.port, connected)?
+        .None => lookup(to.host, to.port, until)?
     }
     let tls = Native.tls_open(trust.server.bytes, if ip is .None { to.host } else { "" }, trust.extra)
     if tls == 0 { fail .Tls { why: "out of memory" } }
-    let fd = try { dial(addrs, connected)? } catch {
+    let fd = try { dial(addrs, until)? } catch {
         e => {
             Native.tls_close(tls)
             fail e
         }
     }
-    let wire = Wire { fd, tls, piece: Vec.filled(PIECE, 0), bytes: std.bytes.Bytes.with_capacity(PIECE) }
+    let w = Wire { fd, tls, piece: Vec.filled(PIECE, 0), bytes: std.bytes.Bytes.with_capacity(PIECE) }
+    errdefer Wire.close(move w)
+    w.handshake(until)?
+    move w
+}
+
+/// Sends one request over a new connection to `addr`. The body may have `limit` bytes, and its head has to come within
+/// `head_ns`.
+pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64) -> Response needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let asked = request.encode(addr)?
+    let start = now()
+    let last: Option<u64> = if request.within_ns is .Some(ns) { .Some(start.saturating_add(ns)) } else { .None }
+    let wire = Wire.open(addr, trust, last ?? start + CONNECT_NS)?
     defer Wire.close(move wire)
-    wire.handshake(connected)?
     let until = last ?? start + head_ns
     if Native.tls_write(wire.tls, asked) != 1 { fail .Tls { why: "out of memory" } }
     wire.push(until)?

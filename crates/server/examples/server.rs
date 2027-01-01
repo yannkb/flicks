@@ -6,6 +6,9 @@ use std::sync::Arc;
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args[1] == "--still-worker" {
+        if std::env::var_os("FLICKS_NO_STILLS").is_some() {
+            std::process::exit(1);
+        }
         flicks_server::stills::worker().unwrap();
         return;
     }
