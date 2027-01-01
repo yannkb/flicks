@@ -86,6 +86,7 @@ test "the codes and the screens are those of Rust" {
     provide { std.sys.Host } {
         let steps: u64 = 0
         let codes: u64 = 0
+        let sizes: u64 = 0
         for part in std.sys.Fs.read_text("screens/answers.txt")?.split("\n\n") {
             let l = part.lines()
             if part.starts_with("qr\t") {
@@ -98,12 +99,22 @@ test "the codes and the screens are those of Rust" {
                 }
                 continue
             }
+            if part.starts_with("qrs\t") {
+                // The most bytes that each size holds, and the sum of its squares.
+                for i in 0..l.len() / 2 {
+                    let text = std.text.from_utf8_lossy([(97 + k * k % 26).to_u8() for k in 0..std.text.parse_u64(l[2 * i][4..]) ?? 0])
+                    let .Some(q) = Qr.of(text) else { assert false; return }
+                    assert "${q.size} ${std.hash.crc32([if d { 49u8 } else { 48 } for d in q.dark])}" == l[2 * i + 1]
+                    sizes += 1
+                }
+                continue
+            }
             let lines = ""
             for i in 0..l.len() / 2 { lines.push("${l[2 * i]}\n") }
             let said = tell(lines).lines()
             for i in 0..said.len() { if said[i] != l[2 * i + 1] { assert "${l[2 * i]}: ${said[i]}" == l[2 * i + 1] }; steps += 1 }
         }
-        assert steps > 1500 && codes == 11
+        assert steps > 1500 && codes == 11 && sizes == 40
     }
 }
 
@@ -199,6 +210,51 @@ test "the keys go to the search, and what is typed is found" {
     assert s.app.results.len() == 2 && s.shows("S1 · E2") && s.shows("S1 · E6")
     s.write("x")
     assert s.shows("Nothing matches “vision qx”.")
+}
+
+test "a search shows all it finds, up to 200" {
+    let s = staged("search")
+    for n in [1u64, 5, 6, 7, 11, 250] {
+        s.app.catalog = Catalog.of([made_title(i.to_i64() + 1, "Found ${1000 + i}", .None, 1, 116) for i in 0..n])
+        s.app.search("found")
+        s.settle()
+        let (_, page) = s.texts()
+        let seen = [x.clone() for x in page if x.starts_with("Found ")]
+        assert seen.len() == std.num.min<u64>(n, 200)
+        for i in 0..seen.len() { assert seen[i] == "Found ${1000 + i}" }
+    }
+}
+
+test "the lists name who and what is in them" {
+    let s = staged("servers")
+    for name in ["Living Room Mac", "Ana's PC", "Online", "Offline", "Admin", "Viewer"] { assert s.shows(name) }
+    let d = staged("server-devices")
+    for name in ["Flicks for Mac", "Ana's iPhone", "admin", "ana"] { assert d.shows(name) }
+}
+
+test "each word of a subtitle has its own style" {
+    let s = staged("film")
+    let line: Vec<subtitle.Span> = [subtitle.Span { text: "a ", bold: true }, subtitle.Span { text: "b ", italic: true }, subtitle.Span { text: "c ", underline: true }, subtitle.Span { text: "d ", bold: true, italic: true }, subtitle.Span { text: "e " }]
+    s.app.player_shown(1, Shown { playing: true, cues: [subtitle.Cue { start_ms: 0, end_ms: 9, lines: [line] }] }, 1260.0, s.now)
+    s.settle()
+    for i in 0u64..5 { assert s.at("root/subtitles/0/$i/text") is .Some(_) && s.at("root/subtitles/0/$i/under") is .Some(_) == (i == 2) }
+}
+
+test "the menus mark what is chosen" {
+    let s = staged("film")
+    for (menu, name) in [("Audio", "English"), ("Subtitles", "English (SDH)")] {
+        s.press(menu)
+        let (.Some(tick), .Some(label)) = (s.find("✓"), s.find(name)) else { assert false; return }
+        assert (tick.y + tick.h / 2.0 - label.y - label.h / 2.0).abs() < 4.0 && s.find("✓", 1) is .None
+        s.input(.Key { key: .Escape })
+        s.settle()
+        assert s.app.player.len() == 1 && s.app.player[0].menu is .None
+    }
+    // On the bar at the top the controls stay as well.
+    let .Some(name) = s.at("root/top/name") else { assert false; return }
+    s.point(name)
+    s.app.player_shown(1, Shown { playing: true }, 1263.0, s.now + 9_000_000_000)
+    assert !s.app.hides_pointer()
 }
 
 test "a folder is added with Enter or its button, and removed when pressed twice" {
@@ -466,5 +522,6 @@ test "springs move as those of Rune" {
     assert sprung(-1.0, 0.5, 0.0) == 0.0 && sprung(0.0, 0.5, 0.3) == 0.0
     // 1 - e^(-wt) (1 + wt) with w = 2 pi / 0.5, after 0.1 s.
     assert (sprung(0.1, 0.5, 0.0) - 0.3577396).abs() < 0.0001
+    assert (sprung(0.1, 0.6, 0.3) - 0.3274949).abs() < 0.0001
     assert sprung(0.31, 0.6, 0.3) > 0.99 && sprung(0.4, 0.6, 0.3) > 1.0 && (sprung(3.0, 0.6, 0.3) - 1.0).abs() < 0.001
 }

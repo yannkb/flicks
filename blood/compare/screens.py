@@ -3,7 +3,7 @@
 screens.py tell RUST BLOOD N SEED: made-up libraries and people, whose every step has to show and ask for the same.
 screens.py cases RUST FILE: some of both with the answers of Rust, for the tests of `screens`.
 RUST and BLOOD are the two halves of `compare.screens`, see `screens.patch`."""
-import json, os, random, string, subprocess, sys, tempfile
+import json, os, random, string, subprocess, sys, tempfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 NAMES = ["Arrival", "ARRIVAL", "arrival 2", "VisionQuest", "Vision  Quest", "Été à Papeete", "ÉTÉ", "東京物語", "Δelta Force", "İstanbul", "Straße", "!!!", "Dr. Who", "dr who", "Wall·E", "The Quest", "A", "ǅungla"]
@@ -85,6 +85,17 @@ def one(job):
         if x != y: return seed, f"{i} {lines.split(chr(10))[i][:80]!r}\n  rust  {x[:700]}\n  blood {y[:700]}"
     return seed, None if len(a) == len(b) else f"{len(a)} and {len(b)} lines: {b[-1][:300]}"
 
+# The most bytes of each version of a code.
+MOST = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213, 251, 287, 331, 362, 412, 450, 504, 560, 624, 666, 711, 779, 857, 911, 997, 1059, 1125, 1190, 1264, 1370, 1452, 1538, 1628, 1722, 1809, 1911, 1989, 2099, 2213, 2331]
+
+def sizes(rust, out):
+    """Adds to the cases the largest code of each version, as its size and the CRC-32 of its modules."""
+    text = open(out).read().split("\n\nqrs\t")[0].rstrip("\n") + "\n"
+    for n in MOST:
+        size, dark = ask(rust, "qr", "".join(chr(97 + i * i % 26) for i in range(n)) + "\n").split()
+        text += f"\nqrs\t{n}\n{size} {zlib.crc32(dark.encode())}\n" if n == MOST[0] else f"qrs\t{n}\n{size} {zlib.crc32(dark.encode())}\n"
+    open(out, "w").write(text)
+
 if __name__ == "__main__":
     kind, rust = sys.argv[1], sys.argv[2]
     if kind == "cases":
@@ -97,6 +108,8 @@ if __name__ == "__main__":
                 f.write("\n")
             for n in (1, 14, 15, 26, 27, 106, 107, 150, 200, 700, 2331): 
                 text = links(random.Random(n), 2401).split("\n")[n]; f.write(f"qr\t{text}\n{ask(rust, 'qr', text + chr(10)).strip()}\n")
+        sizes(rust, sys.argv[3])
+    elif kind == "sizes": sizes(rust, sys.argv[3])
     elif kind == "qr":
         text = links(random.Random(int(sys.argv[5])), int(sys.argv[4])); a, b = ask(rust, "qr", text).split("\n"), ask(sys.argv[3], "qr", text).split("\n")
         print(len(a), len(b), "different:", sum(x != y for x, y in zip(a, b)), "with a code:", sum(bool(x) for x in a), "first:", next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None))
