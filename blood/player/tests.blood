@@ -90,11 +90,13 @@ test "films play as in Rust" {
 struct Fake { key: client.SecretKey, chain: Vec<u8>, parts: std.Map<str, Vec<u8>>, whole: Vec<u8>, changes: std.Map<str, str>, asked: std.sync.Mutex<Vec<str>>
     /// Answers for a path that ends so wait, and so many connections end without one.
     stalls: std.sync.Mutex<str>, drops: std.sync.Atomic<u32>
+    /// How long an answer takes, in milliseconds: always, and for each 256 KiB.
+    far: std.sync.Atomic<u32>, slow: std.sync.Atomic<u32>
 }
 
 fn Fake.new(whole: [u8]) -> Fake needs { client.Native, std.sys.Random } fails { client.Error } {
     let key = client.SecretKey.generate()?
-    Fake { key, chain: client.own_certificate(key, "flicks", 0, 4_000_000_000)?, parts: [], whole: whole.to_vec(), changes: [], asked: std.sync.Mutex.new([]), stalls: std.sync.Mutex.new(""), drops: std.sync.Atomic.new(0u32) }
+    Fake { key, chain: client.own_certificate(key, "flicks", 0, 4_000_000_000)?, parts: [], whole: whole.to_vec(), changes: [], asked: std.sync.Mutex.new([]), stalls: std.sync.Mutex.new(""), drops: std.sync.Atomic.new(0u32), far: std.sync.Atomic.new(0u32), slow: std.sync.Atomic.new(0u32) }
 }
 
 fn Fake.close(move f: Fake) {
@@ -145,7 +147,10 @@ fn Fake.handle(f: Fake, move fd: std.os.Fd) needs { client.Native, std.sys.Clock
     let head = std.text.from_utf8_lossy(got)
     let path = head.split(" ")[1].clone()
     while f.stalls.with({ mut x => !x.is_empty() && path.ends_with(x) }) { std.sys.Clock.sleep(std.time.millis(1)) }
-    w.write(f.answer(head), until)?
+    let answer = f.answer(head)
+    let wait = f.far.load(.Acquire).to_u64() + f.slow.load(.Acquire).to_u64() * answer.len() / 262_144
+    if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait.to_i64())) }
+    w.write(answer, until)?
     w.end(until)
 }
 
@@ -434,6 +439,9 @@ test "ranges come once, and a stall waits" {
                 assert (try a.read(film.len(), film.len() - 5, 6)) is .Err(_) && (try a.read(film.len(), film.len() + 1, 0)) is .Err(_) && (try a.read(film.len(), 5, std.u64.MAX)) is .Err(_)
                 // Five blocks, each once.
                 assert f.count() == film.len() / BLOCK + 1
+                // Nothing was asked for after the end, which would have failed.
+                std.sys.Clock.sleep(std.time.millis(50))
+                assert a.cache.with { mut c => c.why.is_none() }
                 // Once more when the connection ends, but not for ever.
                 a.forget()
                 f.drops.store(1, .Release)
@@ -464,6 +472,71 @@ test "ranges come once, and a stall waits" {
                 defer b.stop()
                 assert b.read(std.u64.MAX, 5, 5)? == film[5..10].to_vec()
                 assert (try b.read(std.u64.MAX, std.u64.MAX - 1, 1)) is .Err(_)
+            }
+        }?
+    }
+}
+
+fn blocks_at(at: u64, n: u64) -> (u64, Vec<u8>) { (at * BLOCK, Vec.filled(n * BLOCK, 0u8)) }
+
+test "which block is next" {
+    let size = 100 * BLOCK
+    let c = Cache { step: 4 * BLOCK, blocks: [blocks_at(0, 1), blocks_at(1, 2), blocks_at(8, 4)] }
+    assert c.wanted(size) is .None
+    // The small ones in a row are less than one of now, and the one that is there ends the one to load.
+    assert c.find(5, 1) is .Some { .. } && c.wanted(size) == .Some((3 * BLOCK, 7 * BLOCK, 0)) && c.wanted(size) is .None
+    c.blocks.push(blocks_at(3, 4))
+    assert c.find(5, 1) is .Some { .. } && c.wanted(size) is .None
+    assert c.find(3 * BLOCK, 1) is .Some { .. } && c.wanted(size) == .Some((7 * BLOCK, 8 * BLOCK, 0))
+    assert c.find(8 * BLOCK, 1) is .Some { .. } && c.wanted(size) == .Some((12 * BLOCK, 16 * BLOCK, 0))
+    // What someone waits for comes first. The other may have come meanwhile.
+    assert c.find(8 * BLOCK, 1) is .Some { .. } && c.find(50 * BLOCK + 9, 1) is .Wait
+    assert c.wanted(size) == .Some((50 * BLOCK, 54 * BLOCK, 0))
+    c.blocks.push(blocks_at(11, 3))
+    assert c.wanted(size) is .None
+    // Elsewhere, the line is the same.
+    c.learn(SECOND)
+    c.forget()
+    assert c.step == 16 * BLOCK && c.smaller_ns == SECOND && c.turn == 1 && c.held() == 0 && c.wanted(size) is .None
+    c.learn(2 * SECOND + 2)
+    assert c.find(99 * BLOCK, 1) is .Wait && c.wanted(size) == .Some((99 * BLOCK, size, 1)) && c.step == 16 * BLOCK && c.smaller_ns == SECOND
+    // Slow from the start, and fast.
+    let d = Cache {}
+    for took in [3 * SECOND + 1, SECOND / 5 - 1] {
+        d.learn(took)
+        assert d.step == BLOCK && d.smaller_ns == std.u64.MAX
+    }
+}
+
+test "blocks become larger when the server is far, and only then" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks } {
+        let film: Vec<u8> = []
+        for i in 0u64..3_000_000 { film.push((i * 7 / 3 % 251).to_u8()) }
+        // Twelve times as much, to have room for the largest.
+        for _ in 0u64..11 { film.append_copy(film[0..3_000_000].to_vec()) }
+        let f = Fake.new(film)?
+        defer (move f).close()
+        f.serve { at =>
+            let c = client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at)
+            // Near and fast, near and slow, far.
+            for (far, slow, n, least, most) in [(0u32, 0u32, 10_600_000u64, 41u64, 42u64), (0, 250, 5_000_000, 6, 7), (300, 1, 20_000_000, 7, 8)] {
+                f.far.store(far, .Release)
+                f.slow.store(slow, .Release)
+                let a = Ahead.new()
+                defer (move a).close()
+                scope {
+                    let loading = fork { a.load(c, 1, film.len()) }
+                    defer std.tasks.Task.join_ok(move loading)
+                    defer a.stop()
+                    let before = f.count()
+                    for i in 0u64..n / 100_000 { assert a.read(film.len(), i * 100_000, 100_000)? == film[i * 100_000..(i + 1) * 100_000].to_vec() }
+                    let asked = f.count() - before
+                    assert asked >= least && asked <= most
+                    // Backwards, where a block that is there ends the one that comes.
+                    a.forget()
+                    for i in [30u64, 20, 29, 2, 0, 31] { assert a.read(film.len(), i * 1_000_000 + 7, 900_000)? == film[i * 1_000_000 + 7..i * 1_000_000 + 900_007].to_vec() }
+                    assert a.cache.with { mut x => x.held() <= MOST_BYTES && x.blocks.len() <= MOST_BLOCKS }
+                }
             }
         }?
     }

@@ -1,9 +1,13 @@
 /// Reads a film from a server in blocks, one ahead of where it is played, so that decoding seldom waits for the network.
 namespace player
 
+/// Where blocks start, and how large they are at first.
 priv const BLOCK: u64 = 256 * 1024
-/// How many are kept. The last ones used: pictures and sound can be far apart in the file.
+/// How large they become when the server is far: each takes a few round trips, whatever its size.
+priv const MOST_BLOCK: u64 = 4 * 1024 * 1024
+/// How many are kept, and of how many bytes. The last ones used: pictures and sound can be far apart in the file.
 priv const MOST_BLOCKS: u64 = 32
+priv const MOST_BYTES: u64 = 24 * 1024 * 1024
 
 priv struct Cache {
     /// Each with its place in the file. What was used last comes last.
@@ -11,6 +15,10 @@ priv struct Cache {
     /// What to load: a block that someone waits for, and one to have ready.
     demand: Option<u64> = .None
     next: Option<u64> = .Some(0)
+    /// How much to load at once.
+    step: u64 = BLOCK
+    /// How long a block took when they were smaller.
+    smaller_ns: u64 = std.u64.MAX
     /// Goes up when the film is played from another place. What was asked for before doesn't count then.
     turn: u64 = 0
     /// Why loading stopped, until the next turn.
@@ -43,22 +51,27 @@ fn Ahead.close(move a: Ahead) {
 /// Loads what is asked for, until `stop`.
 fn Ahead.load(a: Ahead, connection: client.Connection, file: i64, size: u64) needs { Network } {
     while true {
-        let wanted: Option<(u64, u64)> = a.cache.with { mut c => c.wanted(size) }
-        let .Some((at, turn)) = wanted else {
+        let wanted: Option<(u64, u64, u64)> = a.cache.with { mut c => c.wanted(size) }
+        let .Some((at, end, turn)) = wanted else {
             if (try a.asked.recv()).is_err() { return }
             continue
         }
-        let end = std.num.min<u64>(at.saturating_add(BLOCK), size)
+        let from = std.perf.now_ns()
         let got = try block(connection, file, at, end)
         // The server closes connections now and then.
-        if got.is_err() && (a.cache.with { mut c => c.turn == turn }) { got = try block(connection, file, at, end) }
+        if got.is_err() && (a.cache.with { mut c => c.turn == turn }) {
+            from = std.perf.now_ns()
+            got = try block(connection, file, at, end)
+        }
+        let took = std.perf.now_ns() - from
         a.cache.with { mut c =>
+            if got.is_ok() && end - at == c.step { c.learn(took) }
             if c.turn == turn {
                 match move got {
                     .Ok(bytes) => {
-                        if c.blocks.len() == MOST_BLOCKS { let _ = try c.blocks.remove(0) }
+                        while c.blocks.len() == MOST_BLOCKS || (!c.blocks.is_empty() && c.held() + bytes.len() > MOST_BYTES) { let _ = try c.blocks.remove(0) }
                         c.blocks.push((at, move bytes))
-                        if c.demand == .Some(at) { c.demand = .None }
+                        if c.demand is .Some(d) && at <= d && d < end { c.demand = .None }
                     }
                     .Err(why) => c.why = .Some(why.message())
                 }
@@ -74,12 +87,25 @@ priv fn block(connection: client.Connection, file: i64, at: u64, end: u64) -> Ve
     bytes
 }
 
-/// The next block to load, and for which turn.
-priv fn Cache.wanted(mut c: Cache, size: u64) -> Option<(u64, u64)> {
+/// Learns from a block of `step` bytes that took so long. Larger ones are worth it where the time goes into round trips:
+/// four times as much came in less than twice the time. On a slow line they aren't, and whoever goes elsewhere would wait.
+fn Cache.learn(mut c: Cache, took_ns: u64) {
+    if took_ns < SECOND / 5 || took_ns > 3 * SECOND || took_ns / 2 > c.smaller_ns { return }
+    c.smaller_ns = took_ns
+    c.step = std.num.min<u64>(c.step * 4, MOST_BLOCK)
+}
+
+fn Cache.held(c: Cache) -> u64 { c.blocks.fold(0u64, { n, b => n + b.1.len() }) }
+
+/// Where the next block to load starts and ends, and for which turn.
+fn Cache.wanted(mut c: Cache, size: u64) -> Option<(u64, u64, u64)> {
     if c.why.is_some() { return .None }
-    if std.mem.take(mut c.demand) is .Some(at) { return .Some((at, c.turn)) }
-    if std.mem.take(mut c.next) is .Some(at) && at < size && !(c.blocks.any { b => b.0 == at }) { return .Some((at, c.turn)) }
-    .None
+    let needed = std.mem.take(mut c.demand)
+    let Option.Some(at) = (if needed is .Some(_) { needed } else { std.mem.take(mut c.next) }) else { return .None }
+    if needed is .None && (at >= size || (c.blocks.any { b => b.0 <= at && at < b.0 + b.1.len() })) { return .None }
+    let end = std.num.min<u64>(at.saturating_add(c.step), size)
+    for b in c.blocks { if b.0 > at { end = std.num.min<u64>(end, b.0) } }
+    .Some((at, end, c.turn))
 }
 
 /// Forgets what is there and what went wrong: the film goes on elsewhere.
@@ -88,9 +114,9 @@ fn Ahead.forget(a: Ahead) {
     let _ = a.asked.try_send(1)
 }
 
-priv fn Cache.forget(mut c: Cache) {
-    let turn = c.turn + 1
-    c = Cache { next: .None, turn }
+fn Cache.forget(mut c: Cache) {
+    let (turn, step, smaller_ns) = (c.turn + 1, c.step, c.smaller_ns)
+    c = Cache { next: .None, turn, step, smaller_ns }
 }
 
 priv enum Found {
@@ -101,13 +127,17 @@ priv enum Found {
     Failed { why: str }
 }
 
-priv fn Cache.find(mut c: Cache, at: u64, most: u64) -> Found {
+fn Cache.find(mut c: Cache, at: u64, most: u64) -> Found {
     if c.blocks.find_index({ b => b.0 <= at && at < b.0 + b.1.len() }) is .Some(i) && (try c.blocks.remove(i)) is .Ok(b) {
         let from = at - b.0
         let bytes = b.1[from..from + std.num.min<u64>(most, b.1.len() - from)].to_vec()
+        let end = b.0 + b.1.len()
         c.blocks.push(b)
-        // One ahead of each track, and no more: others could push out what the other track needs.
-        c.next = .Some((at / BLOCK * BLOCK).saturating_add(BLOCK))
+        // One ahead of each track, and no more: others could push out what the other track needs. Smaller ones from before
+        // count together.
+        let last = end
+        while c.blocks.find_index({ b => b.0 <= last && last < b.0 + b.1.len() }) is .Some(i) { last = c.blocks[i].0 + c.blocks[i].1.len() }
+        if last == end || last - at < c.step { c.next = .Some(last) }
         return .Some { bytes }
     }
     c.demand = .Some(at / BLOCK * BLOCK)
