@@ -350,8 +350,9 @@ FREE=1 HZ=120 METER=FOLDER DYLD_INSERT_LIBRARIES=./meter.dylib OUT film.mp4   # 
 
 `desktop` is the window, the network and the films (01/01/2027). It was driven by a script of clicks and keys against a real server on the same Mac: pairing, Home, a title, search, the four tabs of a server, a folder added, a film streamed and one played from its copy, pause, seek, subtitles of the film and of a dropped file, another size of the window, the end of a film, no server at all, and a server that stops while a film plays.
 
-- A film of 1920 x 800 with 60 pictures a second: 867 shown, none left out, each 1.2 ms after its time, 2.1 ms in 95 of 100 and 4 ms at most.
-- At rest it takes no time of the processor, with a film of 24 pictures a second 16% of one core of an M1 and with 60 about 30%. Memory: 160 to 220 MB.
+- A film of 1920 x 800 with 60 pictures a second, streamed, on the 60 Hz screen of an M1 (01/01/2027, display on): 1,744 shown and 1 left out in two runs, 16.7 ms apart (16.3 to 17.1 in 90 of 100).
+- Processor while it plays, 12 seconds from the eighth on, three runs each in turn: 6.5, 9.3 and 12.5% of one core, Rust 5.6, 6.3 and 6.4%. So about 1.5 times as much, over the goal of 1.25; no single part stands out. Over the 20 seconds from the start both take 1.9 to 2.1 s.
+- At rest neither takes any time. Memory: 170 MB at rest (Rust 175), 215 to 230 MB with the film (Rust 210 to 230).
 
 Different from Rust to the eye, as `pkg/ui` has it:
 
@@ -368,7 +369,7 @@ Of random breaks on purpose that compile, the tests of `desktop` notice 67 of 88
 
 Three films can be open at once, each in a task of its own. When a server stalls, the third film opened after that one waits until it gives up; Rust has no such limit.
 
-Not judged yet: how it looks and sounds to a person, a screen of 120 Hz, VoiceOver, and its speed beside the Rust app, which draws nothing while the Mac is locked.
+Not judged yet: how it looks and sounds to a person, a screen of 120 Hz and VoiceOver.
 
 ```sh
 blood build desktop -o OUT --release   # OUT opens the window, OUT --snap FILE.png SCENE draws one screen
