@@ -1,223 +1,213 @@
 #!/usr/bin/env python3
-"""answers.py SERVER FILMS WORK > server/answers.txt: what the server in Rust (`crates/server/examples/server.rs`) answers to
-a list of requests, one JSON object a line, for `server/tests.blood` to ask again. FILMS has a.mkv, b.mp4 and c.mp4, small
-films made for this. Needs a Python with TLS 1.3, which the one of macOS lacks."""
-import base64, hashlib, hmac, json, os, re, shutil, sys, time
-sys.dont_write_bytecode = True
-from requests import Key, Server, b64, lp, parse, unb64
+"""Records for `compare.client` and its Rust half: `answers.py text SEED N OUT` for texts, catalogs and messages,
+`answers.py http SEED N OUT` for whole answers of a server, good and damaged, `answers.py large N OUT` to time merging."""
+import base64, json, random, struct, sys
 
-rust, films, work = sys.argv[1:]
-shutil.rmtree(work, ignore_errors=True); os.makedirs(work + "/lib"); os.makedirs(work + "/web"); work = os.path.realpath(work)
-open(work + "/web/index.html", "w").write("<index.html>")
-os.environ["FLICKS_NO_STILLS"] = "1"
-s = Server(rust, work + "/data", 20000 + os.getpid() % 20000, work + "/web")
-who = {"root": s.key, "ana": Key(b"\5" * 32), "bo": Key(b"\6" * 32), "cy": Key(b"\7" * 32)}
-kept, last, steps, ANSWER = {}, b"", [], [b""]
+r = random.Random()
+P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
 
-HIDDEN = ["key", "signature", "link", "port", "created_at", "added_at", "expires_in", "upload_id", "url", "expires", "still", "backdrop"]
 
-# What every answer says.
-USUAL = [("access-control-allow-origin", "*"), ("access-control-expose-headers", "Content-Range, Content-Length, Accept-Ranges"), ("date", "-")]
+def b64(d):
+    return base64.urlsafe_b64encode(d).rstrip(b"=").decode()
 
-def fill(text):
-    for name, value in {"lib": work + "/lib", "data": s.folder, "web": work + "/web", "port": str(s.port), **kept}.items(): text = text.replace("{" + name + "}", value)
+
+# Without what is known to differ (see README.md): a capital sigma at the end of a word, half a surrogate pair in JSON, and
+# keys that start with 5.
+def key_bytes(n):
+    d = r.randbytes(n)
+    return b"\6" + d[1:] if d[:1] == b"\5" else d
+
+
+def point():
+    while True:
+        x = r.randrange(P)
+        y2 = (x**3 - 3 * x + B) % P
+        y = pow(y2, (P + 1) // 4, P)
+        if y * y % P == y2:
+            return bytes([2 + (y & 1)]) + x.to_bytes(32, "big")
+
+
+def damage(d):
+    d = bytearray(d)
+    for _ in range(r.choice([1, 1, 1, 2, 5])):
+        at = r.randrange(len(d) + 1)
+        how = r.randrange(5)
+        if how == 0 and d:
+            d[at % len(d)] = r.randrange(256)
+        elif how == 1:
+            del d[at:at + r.choice([1, 1, 2, 9])]
+        elif how == 2:
+            d[at:at] = r.choice([b"\r", b"\n", b" ", b"\0", b":", b"\t", b"\x7f", b"\xff", b",", b"0", b"9", b"\r\n"])
+        elif how == 3:
+            d[at:at] = d[at:at + r.randrange(40)]
+        else:
+            del d[at:]
+    return bytes(d)
+
+
+CHARS = "abcXYZ019 -_.:/&=#?'\"\\[]%\t\n\0\x7f\x85\u00a0\u2003\u3000éİıßσςǅǆﬁ日本語١²Ⅷ\U0001d400\U0001f600\u0307"
+
+
+def word(n):
+    return "".join(r.choice(CHARS) for _ in range(r.randrange(n)))
+
+
+def name():
+    return r.choice([word(8), word(80), " a", "a ", "a", "é" * r.randrange(30, 35), "x" * r.randrange(60, 68), "Yann's Mac"])
+
+
+def host():
+    return r.choice(["127.0.0.1", "[::1]", "[fe80::1]", "[::ffff:1.2.3.4]", "::1", "[]", "[", "", "a.example", "[a]", "[1.2.3.4]",
+                     "[fe80::1%en0]", "[::1", "x" * r.randrange(245, 256), "1.2.3", word(12), "[" + word(10) + "]", "[1:2:3:4:5:6:7:8]", "[1::2::3]", "[01234::]"])
+
+
+def addr():
+    port = r.choice(["80", "443", "0", "65535", "65536", "+80", "-1", "", "00080", " 80", "99999999999999999999", "8_0", word(4), str(r.randrange(70000))])
+    return r.choice([host() + ":" + port, host() + ":" + port, host(), port, "", word(20)])
+
+
+def link():
+    key = b64(r.choice([point(), point(), point(), key_bytes(33), key_bytes(r.randrange(40)), bytes(33)]))
+    code = b64(r.randbytes(r.choice([16, 16, 16, 16, 15, 17, 0])))
+    parts = ["key=" + key, "code=" + code] + ["addr=" + r.choice([addr(), "10.0.0.1:80", "[::1]:9"]) for _ in range(r.choice([0, 1, 1, 1, 2, 3, 70]))]
+    if r.random() < .3:
+        r.shuffle(parts)
+    if r.random() < .3:
+        parts.insert(r.randrange(len(parts) + 1), r.choice(["", "x=1", "x", "addr", "key=", "code=", "=", "addr=a=b:80", parts[0], parts[1]]))
+    out = r.choice(["flicks://pair?"] * 9 + ["Flicks://pair?", "flicks://pair", ""]) + "&".join(parts)
+    return damage(out.encode()).decode("utf-8", "replace") if r.random() < .2 else out
+
+
+TITLES = ["Arrival", "Vision Quest", "VisionQuest", "vision-quest", "İstanbul", "istanbul", "ΟΔΟ", "Οδος", "日本", "!!", "", "Dune", "DUNE", "dune 2", "²", "É", "é"]
+
+
+def maybe(x, p=.5):
+    return x if r.random() < p else None
+
+
+def progress(now):
+    return maybe({"position": r.randrange(10), "played": r.random() < .5, "updated_at": r.choice([r.randrange(5), now + r.choice([10**9, -10**6]), 2**63 - 1, -5])})
+
+
+def item():
+    i = {"id": r.randrange(1, 9), "title": r.choice(TITLES + [word(6)]), "year": maybe(r.choice([2020, 2021])), "season": maybe(r.randrange(2), .3), "episode": maybe(r.randrange(3), .3),
+         "tmdb_id": maybe(r.randrange(4)), "tmdb_media": maybe(r.choice(["movie", "tv"])), "added_at": r.randrange(100), "size": r.choice([5, 6, 2**64 - 1]), "oshash": "0123",
+         "container": r.choice(["mkv", "mp4"]), "width": maybe(r.choice([1920, 1280, 2**32 - 1])), "height": maybe(r.choice([1080, 720, 2**32 - 1])), "overview": maybe(word(30), .2)}
+    for k, v in [("category", "x"), ("tags", ["a", "b\n"]), ("manual_override", True), ("media_type", "film"), ("folder_id", 3), ("episode_end", 4), ("edition", "Cut"), ("poster", "p.jpg"),
+                 ("backdrop", "b"), ("still", "s"), ("logo", "l"), ("episode_title", "e"), ("episode_overview", "o"), ("duration_ms", 2**63), ("video_codec", "h264"), ("hdr", "hlg"), ("unknown", {"a": [1, 2.5]})]:
+        if r.random() < .3:
+            i[k] = v
+    drop = [k for k in i if i[k] is None and r.random() < .5]
+    for k in drop:
+        del i[k]
+    return i
+
+
+def catalogs(n, now=1_700_000_000_000):
+    keys = r.sample("abcdef", r.randrange(1, 5))
+    return {"servers": [{"key": k, "name": k.upper(), "addrs": ["x:1"], "user": "u", "admin": False} for k in keys],
+            "catalogs": {k: [{"item": item(), "progress": progress(now * 2)} for _ in range(r.randrange(n))] for k in keys + ["z"] if r.random() < .9},
+            "latencies": {k: r.randrange(3) for k in keys if r.random() < .7}}
+
+
+def entries():
+    text = json.dumps([{"item": item(), "progress": progress(10**12)} for _ in range(r.randrange(4))], ensure_ascii=r.random() < .5, indent=maybe(1))
+    if r.random() < .5:
+        old = r.choice(["1", '"id"', "true", "null", "{", "}", "2020", '"size"', ",", "[", '"mkv"'])
+        text = text.replace(old, r.choice(["1.0", "1e2", "-1", "70000", "null", '"x"', "18446744073709551616", "[]", "{}", "tru", "01", '"\\u12"', '"\\ud83d\\ude00"', "", " "]), 1)
     return text
 
-def hide(text):
-    for name in HIDDEN: text = re.sub(r'"%s":("[^"]*"|\d+)' % name, '"%s":#' % name, text)
-    text = re.sub(r'token=[^"\n]+', "token=#", re.sub(r'"pairing":\d+', '"pairing":#', text))
-    return text.replace(work + "/lib", "{lib}").replace(s.folder, "{data}").replace(work + "/web", "{web}")
 
-def shown(raw, encoded):
-    """Every answer: its status, its headers in order, and its body, or what stands for it."""
-    out = []
-    for a in parse(raw):
-        if isinstance(a, bytes): out.append("junk " + a.decode("latin1")); continue
-        line, heads, body = a
-        lines = [line.split(" ", 1)[1]] + ["%s: %s" % x for x in heads if x not in USUAL and x != ("content-length", str(len(body)))] + ["no " + x[0] for x in USUAL if x not in heads]
-        try: text = body.decode()
-        except UnicodeDecodeError: text = None
-        # Names in order, as they needn't come in the same one.
-        try: text = json.dumps(json.loads(text), sort_keys=True, separators=(",", ":"), ensure_ascii=False) if ("content-type", "application/json") in heads else text
-        except ValueError: pass
-        if text is not None: text = hide(text)
-        if encoded and line[9:12] == "200": text = "~"
-        elif text is None or len(text) > 6000 or "\0" in text: text = "#%s %d" % (hashlib.sha256(body).hexdigest()[:16], len(body))
-        out.append("\n".join(lines) + "\n\n" + text)
-    return "\n---\n".join(out)
+def texts(n):
+    for _ in range(n):
+        yield 0, name().encode()
+        yield 1, addr().encode()
+        yield 2, link().encode()
+        label = lambda: r.choice(["a", "1", "a-b", "-a", "a-", "a_b", "_", "é", "", "a b", "x" * r.choice([62, 63, 64]), "x1", "1x", "A", "0"])
+        yield 10, r.choice([".".join(label() for _ in range(r.randrange(1, 5))) + r.choice(["", "", "", "."]), ".".join(["x" * 49] * 5) + "x" * r.randrange(2, 7) + r.choice(["", "."]), host()]).encode()
+        t = b64(r.randbytes(r.choice([0, 1, 2, 3, 16, 33, 62, 63, 64, 65, 66])))
+        yield 3, r.choice([t, t + "=", t[:-1], t + "A", t[:-1] + r.choice("ABCDwxyz-_+/ é")]).encode()
+        yield 4, entries().encode()
+        yield 5, json.dumps(catalogs(r.choice([4, 9, 30]))).encode()
+        yield 6, r.choice([r.randbytes(32), bytes(32), b"\xff" * 32, r.randbytes(31), bytes(31) + b"\1"])
+        p = point()
+        yield 7, r.choice([p, key_bytes(33), p[:32], p + b"\0", b"\4" + p[1:], b"\0", b"", b"\2" + b"\xff" * 32])
+        f = [r.choice([p, r.randbytes(r.randrange(40))]), word(9).encode(), word(30).encode(), word(9).encode(), r.randbytes(r.randrange(100)), struct.pack(">Q", r.randrange(2**64)), r.randbytes(16)]
+        yield 9, b"".join(struct.pack(">I", len(x)) + x for x in f)
 
-def hk(salt, ikm): return hmac.new(hmac.new(salt, ikm, hashlib.sha256).digest(), b"\1", hashlib.sha256).digest()
 
-def redeem(step):
-    """The request of a device that wants in, with one field changed."""
-    device = who[step["who"]]; code = unb64(kept["link"].split("code=")[1].split("&")[0]); tr = b"flicks-pair-v1\0" + lp(s.key.public) + lp(device.public) + lp(step["path"].encode())
-    proof = hmac.new(hk(b"flicks pair v1" + s.key.public, code), tr, hashlib.sha256).digest()
-    r = {"key": b64(device.public), "name": step["path"], "proof": b64(proof), "signature": b64(device.sign(b"flicks-pair-req-v1\0" + lp(tr) + proof))}
-    if step.get("to"): r[step["to"]] = step["body"]
-    b = json.dumps(r).encode(); return b"POST /pair/redeem HTTP/1.1\r\ncontent-length: %d\r\nconnection: close\r\n\r\n" % len(b) + b
+def chunked(body):
+    out, at = b"", 0
+    while at < len(body):
+        n = r.randrange(1, 2000)
+        part = body[at:at + n]
+        size = r.choice(["%x", "%X", "0%x", "%x ", "%x;a=b", "%x;a=\"b;\"", "%x\t"]) % len(part)
+        out += size.encode() + b"\r\n" + part + b"\r\n"
+        at += n
+    return out + r.choice([b"0", b"0", b"000", b"0;x"]) + b"\r\n" + r.choice([b"", b"", b"a: b\r\n", b"a: b\r\nc: d\r\n", b"a: " + b"x" * 17000 + b"\r\n"]) + b"\r\n"
 
-def request(step):
-    method, path, body, span = step.get("method", "GET"), fill(step["path"]), fill(step.get("body", "")).encode("latin1" if step.get("bytes") else "utf8"), step.get("range")
-    auth = s.signed(who[step["who"]], method, path, body, (span or "").encode(), step.get("at", 0))
-    if step.get("raw"): return fill(step["raw"]).replace("{auth}", auth).encode("latin1")
-    lines = [f"{method} {path} HTTP/1.1", "host: x", "connection: close", "authorization: " + auth]
-    if span is not None: lines.append("range: " + span)
-    if body: lines.append(f"content-length: {len(body)}")
-    return "\r\n".join(lines + ["", ""]).encode() + body
 
-def do(what, **step):
-    global last
-    step = {"what": what, **step}; path = fill(step.get("path", ""))
-    if what == "film":
-        data = open(f"{films}/{step['body']}", "rb").read(); n = step.get("pad", 0); os.makedirs(os.path.dirname(path), exist_ok=True)
-        # Room that holds nothing: a box of MP4 or an element of Matroska.
-        if n: data += (n.to_bytes(4, "big") + b"free" if step["body"].endswith("4") else b"\xec" + (n | 1 << 56).to_bytes(8, "big") + b"\0" * 8)  + b"\0" * (n - 8)
-        open(path, "wb").write(data)
-    elif what == "write": os.makedirs(os.path.dirname(path), exist_ok=True); open(path, "w").write(step["body"])
-    elif what == "move": os.rename(path, fill(step["to"]))
-    elif what == "link": os.symlink(fill(step["to"]), path)
-    elif what == "remove": os.remove(path)
-    elif what == "token": kept["token"] = kept["url"].split("?")[1]
-    elif what == "sql":
-        import sqlite3
-        c = sqlite3.connect(s.folder + "/flicks.db", timeout=10); c.execute(step["body"]); c.commit(); c.close()
-    elif what == "files": step["answer"] = "\n".join(sorted(f"{re.sub('^[.]flicks-upload-.*', 'an upload', os.path.relpath(os.path.join(a, f), work + '/lib'))} {os.lstat(os.path.join(a, f)).st_size}" for a, _, c in os.walk(work + "/lib") for f in c))
+def field():
+    if r.random() < .9:
+        return r.choice([b"server: x", b"Date: today", b"x:y", b"x: \t y \t", b"x:", b"x: \xff\x80", b"connection: close"])
+    return r.choice([b"server: x", b"Date: today", b"x:y", b"x: \t y \t", b"x:", b"x : y", b"x: \xff\x80", b" folded", b"x", b": y", b"content-type: application/json", b"Connection: keep-alive",
+                     b"connection: close", b"x: " + b"y" * r.choice([10, 9000]), b"!#$%&'*+-.^_`|~: 1", b"a b: c", b"a\"b: c", b"x: a\x01b", b"x: a\x7f"])
+
+
+def answer():
+    body = bytes(r.randbytes(r.choice([0, 1, 5, 700, 3000, 70000])))
+    status = r.choice([200] * 30 + [206, 201, 204, 304, 404, 503, 100, 101, 199, 299, 600, 999, 99, 1000, 0])
+    first = r.choice([b"HTTP/1.1"] * 30 + [b"HTTP/1.0", b"HTTP/2.0", b"http/1.1", b"HTTP/1.2"]) + b" %d" % status + r.choice([b" OK", b" OK", b" OK", b"", b" ", b" \xe9", b"  x", b" a\tb"])
+    fields = [field() for _ in range(r.choice([0, 1, 1, 2, 3, 20]) if r.random() < .97 else r.randrange(95, 105))]
+    how = r.randrange(12)
+    n = b"%d" % len(body)
+    payload = body
+    if how < 5:
+        fields.append(r.choice([b"content-length: ", b"Content-Length:", b"CONTENT-LENGTH: \t"]) + n)
+    elif how < 9:
+        fields.append(r.choice([b"transfer-encoding: chunked", b"Transfer-Encoding: Chunked", b"transfer-encoding: gzip, chunked", b"transfer-encoding: chunked, gzip", b"transfer-encoding: gzip"]) if r.random() < .3 else b"transfer-encoding: chunked")
+        payload = chunked(body)
+        if r.random() < .1:
+            fields.append(b"content-length: " + n)
+    elif how == 9:
+        fields.append(b"content-length: " + r.choice([n + b", " + n, b"+" + n, b"-1", b"", b"1x", b"99999999999999999999", b"16777217", b"16777216", b"0" + n, n + b" " + n, n + b"," + n + b"1"]))
+        if r.random() < .5:
+            fields.append(b"content-length: " + n)
+    r.shuffle(fields)
+    line = r.choice([b"\r\n"] * 6 + [b"\n"])
+    before = r.choice([b""] * 30 + [b"\r\n", b"\n", b"HTTP/1.1 100 Continue\r\n\r\n", b"HTTP/1.1 103 Early Hints\r\nlink: x\r\n\r\n", b" "])
+    out = before + line.join([first] + fields) + line + line + payload
+    if r.random() < .1:
+        out += r.randbytes(r.randrange(20))
+    if r.random() < .35:
+        cut = out.find(payload[:20]) + 60 if r.random() < .7 else len(out)
+        out = damage(out[:cut]) + out[cut:]
+    return bytes([r.choice([0, 0, 0, 1, 7, 200]) if len(out) < 5000 else r.choice([0, 0, 200]), r.random() < .2]) + out
+
+
+def large(n):
+    keys = "abc"
+    words = ["Night", "River", "Stone", "Glass", "Winter", "Paper", "Iron", "Quiet", "Golden", "Last"]
+    films = [(i, f"{r.choice(words)} {r.choice(words)} {i}", r.randrange(1950, 2027)) for i in range(n)]
+    lists = {}
+    for k in keys:
+        lists[k] = [{"item": {"id": i + 1, "title": t, "year": y, "tmdb_id": i if k != "c" else None, "tmdb_media": "movie", "added_at": i, "size": 10**9 + i, "oshash": "0" * 16, "container": "mkv", "width": 1920, "height": 1080,
+                              "overview": "x" * 300}, "progress": None} for i, t, y in films]
+    return {"servers": [{"key": k, "name": k, "addrs": ["x:1"], "user": "u", "admin": False} for k in keys], "catalogs": lists, "latencies": {"a": 1, "b": 2}}
+
+
+def main():
+    what, out = sys.argv[1], sys.argv[-1]
+    if what == "large":
+        records = [b"\5" + json.dumps(large(int(sys.argv[2]))).encode()]
     else:
-        if what != "again": last = redeem(step) if what == "redeem" else fill(step["body"]).encode("latin1") if what == "raw" else request(step)
-        time.sleep(3 if step.get("settle") else .11)
-        raw = ANSWER[0] = s.raw(last); step["answer"] = shown(raw, re.search(r"/v\d+/|/a\d+/\d+\.m4s", path))
-        for name in step.get("keep", []): kept[name.split(">")[-1]] = str(json.loads(parse(raw)[0][2])[name.split(">")[0]])
-    steps.append(step); return step.get("answer", "")
+        r.seed(int(sys.argv[2]))
+        n = int(sys.argv[3])
+        records = [bytes([k]) + d for k, d in texts(n)] if what == "text" else [answer() for _ in range(n)]
+    with open(out, "wb") as f:
+        for d in records:
+            f.write(struct.pack(">I", len(d)) + d)
 
-def ask(path, method="GET", who="root", body="", **more): return do("ask", who=who, method=method, path=path, body=body if isinstance(body, str) else json.dumps(body, ensure_ascii=False), **more)
 
-G = b"GET /info?probe=AAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\nhost: x\r\n"; C = b"connection: close\r\n\r\n"
-
-raws={
- 'info':G+C,'two':G+b'\r\n'+G+C,'old':b'GET /info HTTP/1.0\r\n\r\n','old keep':b'GET /info HTTP/1.0\r\nconnection: keep-alive\r\n\r\nGET /info HTTP/1.0\r\n\r\n',
- 'short probe':b'GET /info?probe=AAAA HTTP/1.1\r\n'+C,'no probe':b'GET /info HTTP/1.1\r\n'+C,'second':b'GET /info?x=1&probe=AAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\n'+C,'two probes':b'GET /info?probe=A&probe=AAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\n'+C,
- 'head':b'HEAD /info?probe=AAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\n'+C,'options':b'OPTIONS /x HTTP/1.1\r\n'+C,'options *':b'OPTIONS * HTTP/1.1\r\n'+C,
- 'none':b'GET /nothing HTTP/1.1\r\n'+C,'post':b'POST /pair/redeem HTTP/1.1\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}',
- 'junk':b'hello\r\n\r\n','h2':b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n','v':b'GET / HTTP/1.2\r\n\r\n','v9':b'GET /\r\n\r\n','lf':b'GET /info HTTP/1.1\nconnection: close\n\n','blank first':b'\r\n\r\n'+b'GET /info HTTP/1.1\r\n'+C,
- 'method':b'G(T / HTTP/1.1\r\n'+C,'space':b'GET  / HTTP/1.1\r\n'+C,'hname':b'GET /info HTTP/1.1\r\na b: c\r\n'+C,'hspace':b'GET /info HTTP/1.1\r\na : c\r\n'+C,'fold':b'GET /info HTTP/1.1\r\na: c\r\n d\r\n'+C,'nocolon':b'GET /info HTTP/1.1\r\nabc\r\n'+C,
- 'ctl':b'GET /info HTTP/1.1\r\na: \x01\r\n'+C,'tab':b'GET /info HTTP/1.1\r\na:\tx\t\r\n'+C,'high':b'GET /info HTTP/1.1\r\na: \xff\xe9\r\n'+C,'empty':b'GET /info HTTP/1.1\r\na:\r\n'+C,
- '100 h':b'GET /info HTTP/1.1\r\n'+b'a: b\r\n'*99+C,'101 h':b'GET /info HTTP/1.1\r\n'+b'a: b\r\n'*100+C,
- 'abs':b'GET http://a.b/info?probe=AAAAAAAAAAAAAAAAAAAAAA HTTP/1.1\r\n'+C,'abs bare':b'GET http://a.b HTTP/1.1\r\n'+C,'auth form':b'CONNECT a.b:1 HTTP/1.1\r\n'+C,'rel':b'GET info HTTP/1.1\r\n'+C,
- 'cl bad':b'POST /x HTTP/1.1\r\ncontent-length: -1\r\n'+C,'cl plus':b'POST /x HTTP/1.1\r\ncontent-length: +1\r\n'+C,'cl two':b'POST /x HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 2\r\n'+C,'cl same':b'POST /x HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 1\r\n'+C+b'x','te cl':b'POST /x HTTP/1.1\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n'+G+C,'te gzip':b'POST /x HTTP/1.1\r\ntransfer-encoding: gzip\r\n'+C,'te both':b'POST /x HTTP/1.1\r\ntransfer-encoding: gzip, chunked\r\nconnection: close\r\n\r\n0\r\n\r\n','te old':b'POST /x HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n',
- 'unread then next':b'POST /x HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello'+G+C,'ka':b'GET /nothing HTTP/1.1\r\nconnection: Keep-Alive, x\r\n\r\n'+G+C,'close wins':b'GET /nothing HTTP/1.1\r\nconnection: close\r\nconnection: keep-alive\r\n\r\n'+G+C,
-}
-for c in b'\x00\x01 "#%<>[]\\^`{|}~\x7f\x80\xc3\xa9?&=+':
-    raws['path %r'%bytes([c])]=b'GET /in'+bytes([c])+b'fo HTTP/1.1\r\n'+C; raws['query %r'%bytes([c])]=b'GET /info?a'+bytes([c])+b'b HTTP/1.1\r\n'+C
-raws['utf8']='GET /é?é HTTP/1.1\r\n'.encode()+C
-for v in raws.values(): do("raw", body=v.decode("latin1"))
-for n in ("a.js", "b.wasm", "c.css", "d.json", "e.png", "f.svg", "g.txt", "sub/x.js", "noext"): do("write", path="{web}/" + n, body=f"<{n}>")
-do("link", path="{web}/link.js", to="a.js")
-for p in ["/", "/a.js", "/b.wasm", "/c.css", "/d.json", "/e.png", "/f.svg", "/g.txt", "/sub/x.js", "/sub", "/sub/", "/noext", "/link.js", "/.x", "/a..js", "/a%2ejs", "/../w/a.js", "/a.js?x", "/none.js"]: do("raw", body=f"GET {p} HTTP/1.1\r\nconnection: close\r\n\r\n")
-do("raw", body="HEAD /a.js HTTP/1.1\r\nconnection: close\r\n\r\n"); ask("/a.js")
-
-# ---- who asks
-ask("/admin/status"); do("again"); ask("/nope"); ask("/admin/nope"); ask("/admin/status", who="cy")
-for at in (-62, -58, 58, 62): ask("/admin/status", at=at)
-ask("/admin/status", range="bytes=0-1")
-A = "GET /admin/status HTTP/1.1\r\nauthorization: {auth}%s\r\nconnection: close\r\n\r\n"
-for x in ["", "\r\nrange: a\r\nrange: b", "\r\nauthorization: {auth}", " x", "x", "\r\nrange: bytes=0-1"]: ask("/admin/status", raw=A % x)
-for a, b in [("GET /admin/status", "GET /admin/folders"), ("GET ", "DELETE "), ("status HTTP", "status?x=1 HTTP"), ("{auth}", "Basic x"), ("{auth}", "Flicks"), ("authorization", "AUTHORIZATION"), ("connection: close", "content-length: 2\r\nconnection: close")]: ask("/admin/status", raw=A.replace("%s", "").replace(a, b) + ("{}" if "length" in b else ""))
-
-# ---- users and folders
-for x in [{"name": "ana", "admin": False}, {"name": "ana", "admin": True}, {"name": ""}, {"name": " x", "admin": True}, {"name": "é" * 32, "admin": True}, {"name": "é" * 33, "admin": True}, {"name": "bo"}, "{", "", {"name": "zed", "admin": 1}, {"name": "zed", "admin": True, "more": [1, {}]}, '{"name":"q","name":"r","admin":true}', ' {"name":"sp","admin":true} ', '{"name":"sp2","admin":true}x']: ask("/admin/users", "POST", body=x)
-ask("/admin/users", "POST", body="\x07", bytes=True); ask("/admin/users", "PUT"); ask("/admin/users")
-do("film", path="{lib}/Movies/Arrival (2016).mkv", body="a.mkv", pad=2000000)
-do("film", path="{lib}/Show/Show.S01E02.mp4", body="b.mp4", pad=1200000)
-do("film", path="{lib}/Show/Show.S01E03E04.mp4", body="c.mp4")
-do("film", path="{lib}/home.mp4", body="c.mp4", pad=900000)
-do("write", path="{lib}/broken.mkv", body="not a film"); do("write", path="{lib}/note.txt", body="x"); do("write", path="{lib}/.hidden.mkv", body="x")
-do("link", path="{lib}/Show/linked.mp4", to="Show.S01E02.mp4")
-for p in ["{lib}/Movies/Arrival (2016).mkv", "{lib}/none", "/", "/etc", "/usr/bin", "/System/Library", "relative", "", "{data}", "{data}/artwork", "/Users"]: ask("/admin/folders", "POST", body={"path": p})
-ask("/admin/folders", "POST", body={"x": 1}); ask("/libraries"); ask("/items"); ask("/home", who="root"); ask("/admin/folders", "POST", body={"path": "{lib}"}); ask("/admin/folders", "POST", body={"path": "{lib}/"}); ask("/admin/folders")
-for d in ["folders/99", "folders/x", "folders/+7", "folders/-1", "folders", "folders/", "users/1", "devices/5", "folders/2/3", "folders/9223372036854775808"]: ask("/admin/" + d, "DELETE")
-ask("/admin/folders")
-
-# ---- pairing
-for x in [{"user": "", "admin": True}, {"user": "ana", "admin": True, "addrs": ["x"]}, {"user": "ana", "admin": True, "addrs": ["a:1"] * 17}, {"user": "ana"}]: ask("/admin/pair", "POST", body=x)
-ask("/admin/pair", "POST", body={"user": "ana", "admin": False, "addrs": ["nas.ts.net:7686", "[::1]:5"]}, keep=["link"]); ask("/admin/status")
-for who_, name, field, value in [("ana", "Mac", "proof", b64(b"\0" * 32)), ("ana", "Mac", "proof", b64(b"\0" * 31)), ("ana", "Mac", "name", "PC"), ("ana", " Mac", "", ""), ("ana", "Mac", "signature", b64(b"\1" * 64)), ("ana", "Mac", "key", b64(b"\2" * 33)), ("ana", "Mac", "", ""), ("ana", "Mac", "", ""), ("bo", "Mac", "", "")]: do("redeem", who=who_, path=name, to=field, body=value)
-for b in ["zz\r\n", "1\nx\n0\n\n", "fffff\r\n", "1\r\nxy\r\n", "2;a=b\r\n{}\r\n0\r\nx: y\r\n\r\n"]: do("raw", body="POST /pair/redeem HTTP/1.1\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n" + b)
-do("raw", body="POST /pair/redeem HTTP/1.1\r\nexpect: 100-continue\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
-ask("/admin/pair", "POST", body={"user": "bo", "admin": False}, keep=["link"]); do("redeem", who="bo", path="TV", to="", body=""); ask("/admin/pair", "POST", body={"user": "ann", "admin": True}, keep=["link"]); do("redeem", who="cy", path="Phone", to="", body="")
-ask("/admin/devices", who="cy"); ask("/admin/status", who="bo"); ask("/admin/users", who="bo"); ask("/nope", who="bo"); ask("/admin/status")
-
-# ---- the library
-ask("/items", who="ana", settle=True); do("sql", body="update library_files set added_at=id*10"); ids = [1, 2, 3, 4]
-for p in ["/items", "/home", "/search?q=e", "/search?q=", "/search", "/search?q=ARR", "/search?q=a+r", "/search?q=%73how", "/search?q=%", "/search?q=%ff", "/search?q=2016", "/progress", "/libraries", "/items?limit=2", "/items?limit=0", "/items?limit=201", "/items?limit=x", "/items?offset=1", "/items?library=1", "/items?library=9", "/items?library=x", "/items?sort=title", "/items?sort=added", "/items?sort=x", "/items?media_type=tv", "/items?limit=1&limit=2", "/home?limit=1", "/home?library=1", "/items/1", "/items/0", "/items/99", "/items/x", "/items/+1", "/items/1/", "/play/1", "/play/2", "/play/3", "/play/4", "/play/99", "/files/99", "/artwork/x.jpg"]:
-    for w in ("root", "ana"): ask(p, who=w)
-ask("/items", "POST"); ask("/items/1", "DELETE")
-for r in [None, "bytes=0-0", "bytes=7-", "bytes=0-99", "bytes=-5", "bytes=-0", "bytes=-9999999", "bytes=5-2", "bytes=1-2,4-5", "bytes= 1-2", "Bytes=1-2", "bytes=+1-2", "bytes=a-b", "", "bytes=-", "bytes=23110-99999", "bytes=23111-", "bytes=18446744073709551616-", "items=0-1"]: ask("/files/4", who="ana", **({} if r is None else {"range": r}))
-ask("/files/4", "HEAD", who="ana"); ask("/files/4", "PUT", who="ana")
-P = lambda position, played, at: {"position": position, "played": played, "updated_at": at}
-for i, w, b in [(1, "ana", P(5000, False, 1700000000000)), (1, "ana", P(6000, False, 1600000000000)), (1, "ana", P(7000, False, 1700000000001)), (2, "ana", P(0, True, 1700000000005)), (3, "ana", P(900, False, 1700000000009)), (1, "bo", P(10**12, False, 5)), (1, "root", P(1, True, 1)), (99, "ana", P(1, True, 1)), (1, "ana", "{}"), (1, "ana", "[1,2]"), (1, "ana", P(-1, True, 1)), (1, "ana", P(1, True, -1)), (1, "ana", P(1, True, 99999999999999)), (1, "ana", P(1, 1, 1)), (1, "ana", P(1.0, True, 1))]: ask(f"/progress/{i}", "PUT", who=w, body=b)
-for w in ("ana", "bo"):
-    for p in ["/home", "/progress", "/items", "/progress/1", "/progress/4", "/items/1", "/play/3", "/progress?library=1"]: ask(p, who=w)
-ask("/progress/1", "DELETE", who="ana"); ask("/progress/1", "POST", who="ana")
-do("write", path="{data}/artwork/one.jpg", body="a picture"); do("write", path="{data}/artwork/one.txt", body="x"); do("write", path="{data}/secret.jpg", body="x")
-for p in ["one.jpg", "one.txt", "../secret.jpg", "%6fne.jpg", "none.jpg", "", ".jpg"]: ask("/artwork/" + p, who="ana"); do("raw", body=f"GET /artwork/{p} HTTP/1.1\r\nconnection: close\r\n\r\n")
-
-# ---- streams
-for i in ids:
-    tracks = re.findall(r'^(?:.*URI=")?([av]?\d+)\.m3u8', ask(f"/hls/{i}/master.m3u8", who="ana"), re.M)
-    for t in dict.fromkeys(tracks + ["0", "1", "a1", "v480"]):
-        n = ask(f"/hls/{i}/{t}.m3u8", who="ana").count("#EXTINF"); ask(f"/hls/{i}/{t}/init.mp4", who="ana")
-        for k in range(n + 1): ask(f"/hls/{i}/{t}/{k}.m4s", who="ana")
-for p in ["/hls/", "/hls/1", "/hls/1/", "/hls/x/master.m3u8", "/hls/999/master.m3u8", "/hls/0/a", "/hls/1/x.m3u8", "/hls/1/+0.m3u8", "/hls/1/00.m3u8", "/hls/1/a+1.m3u8", "/hls/1/v0720.m3u8", "/hls/1/v.m3u8", "/hls/1/.m3u8", "/hls/1/0/init.mp4/", "/hls/1/0/x", "/hls/1/0/.m4s", "/hls/1/0/+0.m4s", "/hls/1/0/-1.m4s", "/hls/1/9.m3u8", "/hls/1/a0.m3u8", "/hls/1/master.m3u8"]:
-    for m in ("GET", "POST", "HEAD"): ask(p, m, who="ana")
-    do("raw", body=f"GET {p} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
-ask("/hls/1/master.m3u8", who="ana", range="bytes=0-"); ask("/hls/1/token", "POST"); ask("/hls/999/token", "POST", who="ana"); ask("/hls/1/token", who="ana"); ask("/hls/2/token", "POST", who="bo", keep=["url"]); ask("/hls/1/token", "POST", who="ana", keep=["url"])
-def un(url, method="GET", more=""): do("raw", body=f"{method} {url} HTTP/1.1\r\nhost: x\r\n{more}connection: close\r\n\r\n")
-un("{url}"); un("{url}", "HEAD"); un("{url}", "POST"); un("{url}", more="authorization: x\r\n"); un("{url}&x=1"); un("{url}."); un("{url}A")
-do("token")
-for p in ["/hls/1/0.m3u8", "/hls/1/v480.m3u8", "/hls/1/0/init.mp4", "/hls/1/0/0.m4s", "/hls/1/0/9.m4s", "/hls/2/master.m3u8", "/hls/1/token", "/files/1", "/hls/1/x", "/items"]: un(p + "?{token}")
-un("/hls/1/master.m3u8?"); un("/hls/1/master.m3u8?token="); un("/hls/1/master.m3u8?token=1.2.3.4")
-
-# ---- edits
-E = lambda i, x, **k: ask(f"/admin/items/{i}", "PATCH", body=x, **k)
-for x in [{"title": "New"}, {"title": " "}, {"title": ""}, {"title": "é" * 5}, {"title": None}, {"title": 5}, {"title": " x "}, {"year": 1999}, {"year": None}, {"year": 65536}, {"year": -1}, {"year": 1.5}, {"media_type": "tv"}, {"media_type": "other"}, {"media_type": "Movie"}, {"season": 1}, {"season": 1, "episode": 3}, {"media_type": "tv", "season": 2, "episode": 4}, {"media_type": "movie"}, {"category": "kids"}, {"category": None}, {"category": ""}, {"tags": ["a", "b \"c\""]}, {"tags": []}, {"tags": [1]}, {"tags": "a"}, {"reset_override": False}, {"zzz": 1}, {}, {"tmdb_id": 5}, {"tmdb_id": 0}, {"tmdb_id": "1"}, {"tmdb_media": "x"}, {"tmdb_id": 5, "tmdb_media": "movie"}, {"title": "Mine", "year": 2001, "tags": ["z"]}, {"title": "a", "reset_override": True}, "", "{", "null", '{"title":"a","title":"b"}', '{"year":1e3}', '{"year":-0}', '{"title":"\\u00e9"}', '{"tags":null}', ' {"title":"z"} ', '{"title":"z"}x', '{"tmdb_id":null}', '{"tmdb_media":null}']: E(1, x); ask("/items/1")
-E(99, {"title": "x"}); E("x", {"title": "x"}); E(1, {"title": "x"}, **{"range": "a"}); ask("/admin/items/1", "PATCH", who="ana", body={"title": "x"}); E(2, {"title": "Named", "season": 7}); E(1, {"reset_override": True}); ask("/items", settle=True)
-for p in ["/admin/items/", "/admin/items/0", "/admin/items/1/2", "/admin/tmdb/search?q=a", "/admin/tmdb/search", "/admin/tmdb/x"]:
-    for m in ("GET", "PATCH", "POST"): ask(p, m)
-for q in ["?delete_file=maybe", "?", "?x", "?delete_file=false&x", "?delete_file=true&delete_file=true"]: ask("/admin/items/4" + q, "DELETE")
-ask("/admin/items/4", "DELETE", who="ana"); ask("/admin/items/99", "DELETE"); ask("/items", settle=True); do("files")
-
-# ---- uploads
-B = lambda d, **k: ask("/admin/uploads", "POST", body=d, **k)
-def begin(name, to="upload_id", **d):
-    if not B({"folder_id": 1, "filename": name, "size": 10, **d}).startswith("200"): return False
-    steps[-1]["keep"] = ["upload_id>" + to]; kept[to] = json.loads(parse(ANSWER[0])[0][2])["upload_id"]; return True
-def up(method, rest="", body="", **k): return ask("/admin/uploads/{upload_id}" + rest, method, body=body, **k)
-for name in ["a.mkv", "A.MKV", ".a.mkv", "a.txt", "a", "", "a..mkv", "a/b.mkv", "a\\b.mkv", "a:b.mkv", "con.mkv", "COM1.x.mkv", "com¹.mkv", "lpt0.mkv", "CONIN$.mkv", "a .mkv", "a.mkv ", "a.mkv.", "x" * 251 + ".mkv", "x" * 252 + ".mkv", "é" * 125 + ".mkv", "a\x7f.mkv", "a\x85.mkv", "a\u200b.mkv", "a.avi", "a.webm", "a.mov", "a.m4v", "a.ts", "nul .mkv", "a|.mkv", "..mkv"]:
-    if begin(name): up("DELETE")
-for d in [{"size": 0}, {"size": 200 * 2**30}, {"size": 200 * 2**30 + 1}, {"size": -1}, {"size": 1.0}, {"size": "1"}, {"folder_id": 9}, {"folder_id": None}, {"x": 1}, {"title": ""}, {"title": "T", "year": 1990, "media_type": "movie"}, {"title": "T", "season": None, "media_type": "tv"}, {"title": "T", "season": 7}, {"season": 12, "episode": 4}, {"media_type": "other"}, {"title": " ..a/b: c.. "}, {"title": ".."}, {"title": "con"}, {"title": "é" * 200, "media_type": "movie"}]:
-    if begin("Some.Film.2001.S01E02.mkv", **d): up("DELETE")
-B({"folder_id": 1, "filename": "a.mkv", "size": 10}, who="ana"); begin("a.mkv")
-for r, b in [("?offset=0", ""), ("?offset=1", "x"), ("?offset=0", "x" * 11), ("?offset=0", "abcd"), ("?offset=0", "abcd"), ("?offset=+4", "ef"), ("?offset=x", "e"), ("", "e"), ("?offset=-1", "e"), ("?offset=6&x", "e"), ("?offset=99999999999999999999", "e")]: up("PUT", r, b)
-up("PUT", "?offset=6", "1", who="bo"); up("POST", "/finish"); up("POST", "/x"); up("GET"); up("PUT", "?offset=6", "1234"); up("POST", "/finish"); do("files"); up("DELETE"); up("DELETE"); up("PUT", "?offset=0", "x")
-ask("/admin/uploads/x?offset=0", "PUT", body="x"); ask("/admin/uploads/?offset=0", "PUT", body="x"); ask("/admin/uploads")
-ids = []
-for i in range(9):
-    if begin("a.mkv", f"up{i}"): ids.append(i)
-for i in ids: ask(f"/admin/uploads/{{up{i}}}", "DELETE")
-data = open(films + "/c.mp4", "rb").read().decode("latin1")
-def send(name, **d):
-    if not begin(name, size=len(data), **d): return
-    for at in range(0, len(data), 12000): up("PUT", f"?offset={at}", data[at:at + 12000], bytes=True); steps[-1].update(body=f"{{c.mp4}}{at}")
-    up("POST", "/finish")
-send("Dune.2021.mp4"); send("Dune.2021.mp4"); send("Dune.2021.mp4", title="Other", tags=["a"], category="k"); send("Show.S03E01.mp4"); send("Show.S03E02E03.mp4", title="My Show", season=4); send("beach.mp4", media_type="other")
-do("files"); ask("/items", settle=True); ask("/items/7"); ask("/admin/items/7?delete_file=true", "DELETE"); ask("/admin/items/7?delete_file=true", "DELETE"); do("files")
-
-# ---- what goes
-do("remove", path="{lib}/Show/Show.S01E03E04.mp4"); ask("/files/4", who="ana", settle=True); ask("/play/4", who="ana", settle=True); ask("/hls/4/0/0.m4s", who="ana", settle=True); ask("/hls/4/0.m3u8", who="ana", settle=True)
-do("move", path="{lib}/Show/Show.S01E02.mp4", to="{lib}/real.bin"); do("link", path="{lib}/Show/Show.S01E02.mp4", to="../real.bin"); ask("/files/3", who="ana", settle=True); ask("/hls/3/0/0.m4s", who="ana", settle=True); ask("/items", settle=True)
-ask("/admin/devices/1", "DELETE"); ask("/items", who="ana"); un("{url}"); ask("/admin/folders/1", "DELETE"); ask("/items", settle=True); ask("/items/1"); ask("/admin/status"); ask("/home", who="bo")
-
-s.stop()
-for name in ("a.mkv", "b.mp4", "c.mp4"): print(json.dumps({"what": "data", "path": name, "body": base64.b64encode(open(f"{films}/{name}", "rb").read()).decode()}))
-for x in steps: print(json.dumps({k: v for k, v in x.items() if v not in ("", [], None) or k in ("answer", "range") and v is not None}, ensure_ascii=False))
-print(len(steps), "steps", file=sys.stderr)
+main()

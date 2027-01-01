@@ -26,8 +26,8 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
-| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | `metadata`, `subtitle` and `library` done, tested on macOS |
-| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface" |
+| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`server.main`), tested on macOS. On Linux, `server` can't encode yet |
+| 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface". Of `audio`, the speakers and the mix are done (`sound`) |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
 
 ## Measured
@@ -247,6 +247,31 @@ Different from Rust:
 - A folder given to `scan_changed` with a slash at its end gives other rows for folders.
 
 `compare/names.py`, `compare/cues.py` and `compare/folders.py` make what both halves read.
+
+The server (`server`), asked the same things as the server in Rust (31/12/2026). Both give the same answers, files and tables, but for what is listed below:
+
+- HLS: 5,742 requests for 132 good films and 48 damaged ones, with the pictures and sound that are encoded compared by what they show.
+- The library: 1,282 requests to folders that change meanwhile, 1,294 edits and uploads, and 3,102 edits and searches with a made-up TMDB.
+- Pictures taken from films: 1,004 of 1,005 damaged films give the same file or the same refusal.
+- The `flicks` command: 116 command lines, with what is left on the disk. So do `service install` and `uninstall`, with a made-up `launchctl`.
+- `server/answers.txt` has 869 steps with what Rust answered. `blood test server` asks them again.
+
+A reviewer found what none of this did: a chunk of exactly the most allowed, without its last byte, ended the program, for anyone who could connect. That is fixed and tested.
+
+Different from Rust:
+
+- 200 connections at once, not 256: each has a thread. On Ctrl-C the program ends by the signal, not with status 0.
+- The command has one page of help, and words of its own for commands that are wrong and for errors of the system.
+- A folder that changed, and an edit, are seen up to 250 ms later. Until then a film that was removed answers 403, not 404.
+- A part of HLS goes on when the player has left, and its limit of 12 seconds is checked between steps.
+- JSON: names come in another order, a list for an object and `{"movie":null}` for a name are refused, and half a surrogate pair is read.
+- A film in AV1 whose head says by mistake that it has no colours gives no picture.
+- After a body that was refused before it was read, up to 1 MB, the connection can be used again. Rust closes it unless the body was there at once. A head between 408 KB and about twice that is refused, as in `client`.
+- The file for `launchd` can be read by its owner only.
+
+`compare/requests.py` runs both servers, and `compare/record.py` writes down what Rust answers.
+
+The speakers and the mix (`sound`): the tests notice all breaks that change the output.
 
 ## The interface
 `trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):

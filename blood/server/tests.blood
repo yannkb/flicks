@@ -57,7 +57,7 @@ test "only whole files below a folder open" {
     }
 }
 
-/// Something done to both servers, by `compare/answers.py` to the one in Rust: a request and its answer, or a change to
+/// Something done to both servers, by `compare/record.py` to the one in Rust: a request and its answer, or a change to
 /// their files.
 @derive(std.Json)
 struct Did {
@@ -151,7 +151,7 @@ fn Ran.hide(r: Ran, text: str) -> str {
     out.replace("${r.dir}/lib", "{lib}").replace("${r.dir}/data", "{data}").replace("${r.dir}/web", "{web}")
 }
 
-/// The answers of a connection as `answers.py` writes them.
+/// The answers of a connection as `record.py` writes them.
 fn Ran.shown(r: Ran, raw: [u8], encoded: bool) -> str {
     let out: Vec<str> = []
     let left = raw.to_vec()
