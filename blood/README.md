@@ -26,7 +26,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
-| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | |
+| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | `metadata`, `subtitle` and `library` done, tested on macOS |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface" |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
 
@@ -224,6 +224,29 @@ Different from Rust:
 - Paths have to be UTF-8, and the texts of errors of the system and of TLS differ.
 
 `compare/answers.py` makes and damages what is read, `compare/certificates.py` makes the certificates and runs both halves.
+
+Names and TMDB (`metadata`), against the same functions in Rust (31/12/2026). The tests notice all 292 random breaks that change the output. Different from Rust:
+
+- JSON with half a surrogate pair, or with a number too large for a float, is read and not refused.
+- TMDB is asked over TLS 1.3 only, without redirects, gzip or a proxy from the environment.
+- Pictures are stored with the rights 0644 before the umask, not 0666.
+
+Subtitles (`subtitle`), the same way (31/12/2026). The tests notice all 283 random breaks that change the output; 28 change nothing, 5 don't compile and 1 never ends. Files that aren't valid UTF-8 take 3.4 to 4.5 times as long as in Rust: that time is spent in `std.text.from_utf8_lossy`.
+
+The films of the folders (`library`), against the same functions in Rust (31/12/2026):
+
+- After each of 720 random changes to folders with films, good and damaged, both have the same tables. So do 24,000 steps of an earlier version.
+- A first scan of 4,000 folders with one film each takes 2.7 to 2.9 s (Rust 1.9). One new film beside 16,000 folders takes 0.68 s (Rust 0.64).
+
+Different from Rust:
+
+- A scan doesn't wait for the disk at each commit (`synchronous=normal`): after a power cut the last writes can be missing, which the next scan finds again.
+- On macOS a file name keeps the case it was asked with, and a folder under `/System/Volumes/Data` is stored by its short path.
+- Half a surrogate pair in tags that were edited by hand is read as U+FFFD.
+- A time past the year 2262 is stored as the largest number, not as 0.
+- A folder given to `scan_changed` with a slash at its end gives other rows for folders.
+
+`compare/names.py`, `compare/cues.py` and `compare/folders.py` make what both halves read.
 
 ## The interface
 `trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):
