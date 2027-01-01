@@ -178,6 +178,14 @@ fn later(best: Option<(i64, u64)>, time: i64, index: u64) -> Option<(i64, u64)> 
     if best is .Some(b) && (b.0 > time || b.0 == time && b.1 > index) { .Some((b.0, b.1)) } else { .Some((time, index)) }
 }
 
+/// Which of them need no other, in order.
+pub fn Samples.starts(s: Samples) -> Vec<u32> {
+    if s.some_need { return s.sync.clone() }
+    let out: Vec<u32> = Vec.with_capacity(s.sizes.len())
+    for i in 0..s.sizes.len() { out.push(i.to_u32()) }
+    out
+}
+
 /// The nearest one at or before `index` that needs no other; the first if there is none.
 pub fn Samples.sync_before(s: Samples, index: u64) -> u64 {
     if s.some_need {

@@ -1,0 +1,810 @@
+namespace library
+
+// ---------------------------------------------------------------- films
+
+/// An element of Matroska: what it is, how long in 8 bytes, and what is in it.
+fn el(id: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u64 { if id >> (24 - i * 8) != 0 { out.push((id >> (24 - i * 8) & 0xff).to_u8()) } }
+    out.push(1)
+    for i in 0..7u64 { out.push((body.len() >> (48 - i * 8) & 0xff).to_u8()) }
+    out.push_bytes(body)
+    out
+}
+
+fn num(id: u64, n: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for i in 0..8u64 { body.push((n >> (56 - i * 8) & 0xff).to_u8()) }
+    el(id, body)
+}
+
+fn word(id: u64, s: str) -> Vec<u8> { el(id, std.bytes.of_str(s)) }
+
+fn all_of(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// A track of Matroska: 1 is a picture, 2 sound, 17 subtitles, and 33 something else.
+fn track(number: u64, kind: u64, codec: str, more: [Vec<u8>]) -> Vec<u8> { el(0xAE, all_of([num(0xD7, number), num(0x73C5, number), num(0x83, kind), word(0x86, codec), all_of(more)])) }
+
+/// The picture of a track, with how its light is coded if that isn't 0.
+fn picture(width: u64, height: u64, transfer: u64) -> Vec<u8> {
+    el(0xE0, all_of([num(0xB0, width), num(0xBA, height), if transfer == 0 { [] } else { el(0x55B0, num(0x55BA, transfer)) }]))
+}
+
+/// A film in Matroska with these tracks and a cue for track 1 at each of these milliseconds.
+fn matroska(tracks: [Vec<u8>], length: Vec<u8>, cues: [u64]) -> Vec<u8> {
+    let head = el(0x1A45DFA3, all_of([num(0x4286, 1), num(0x42F7, 1), word(0x4282, "matroska"), num(0x4287, 4), num(0x4285, 2)]))
+    let before = all_of([el(0x1549A966, all_of([num(0x2AD7B1, 1_000_000), length.clone()])), el(0x1654AE6B, all_of(tracks))])
+    // Twice, since where the clusters are depends on how long the cues are.
+    let (table, clusters): (Vec<u8>, Vec<u8>) = ([], [])
+    for _ in 0..2 {
+        let start = before.len() + table.len()
+        let points: Vec<Vec<u8>> = []
+        clusters = []
+        for c in cues {
+            points.push(el(0xBB, all_of([num(0xB3, c), el(0xB7, all_of([num(0xF7, 1), num(0xF1, start + clusters.len())]))])))
+            clusters.push_bytes(el(0x1F43B675, all_of([num(0xE7, c), el(0xA3, [0x81u8, 0, 0, 0x80, 1, 2, 3])])))
+        }
+        table = if points.is_empty() { [] } else { el(0x1C53BB6B, all_of(points)) }
+    }
+    all_of([head, el(0x18538067, all_of([before, table, clusters]))])
+}
+
+/// 8 bytes of a number with a fraction, as the length of a film is written.
+fn length(millis: f64) -> Vec<u8> { num(0x4489, millis.to_bits()) }
+
+fn avc(width: u16, height: u16) -> container.mp4.Entry {
+    container.mp4.Entry.avc(container.mp4.Avc { profile: 100, compatibility: 0, level: 40, length_size: 4, sps: [[0x67, 0x64, 0, 0x28, 1, 2]], pps: [[0x68, 3]], more: [] }, width, height)
+}
+
+/// A film in MP4 whose pictures come every `step` units, `timescale` of them being a second.
+fn mp4(entry: container.mp4.Entry, timescale: u32, step: u32, count: u64, start: Option<i64>) -> Vec<u8> fails { container.Error } {
+    let w = container.mp4.FilmWriter.new(container.mp4.Plan { brand: .Mp4 })
+    let v = w.add_track(container.mp4.TrackPlan { entry: entry.clone(), timescale, start })?
+    let a = w.add_track(container.mp4.TrackPlan { entry: container.mp4.Entry.aac([0x11, 0x90], 2, 48000), timescale: 48000, language: "fra", name: .Some("Son") })?
+    for i in 0..count {
+        w.write(v, [i.to_u8(), 1, 2, 3, 4], step, if i % 2 == 0 { step.to_i32() } else { 0 }, i % 3 != 1)?
+        w.write(a, [7u8, 7, 7], 48000, 0, true)?
+    }
+    w.finish(false)?
+}
+
+fn small_mkv(seconds: u64) -> Vec<u8> {
+    let cues: Vec<u64> = []
+    for i in 0..seconds { cues.push(i * 1000) }
+    let sound = track(2, 2, "A_AAC", [el(0xE1, all_of([num(0x9F, 6)])), word(0x22B59C, "eng")])
+    let words = track(3, 17, "S_TEXT/UTF8", [word(0x22B59C, "fre"), word(0x536E, "Français"), num(0x88, 0), num(0x55AA, 1)])
+    matroska([track(1, 1, "V_MPEG4/ISO/AVC", [picture(1920, 1080, 0)]), sound, words], length((seconds * 1000).to_f64()), cues)
+}
+
+/// Every kind of film and of odd one.
+fn films() -> Vec<(str, Vec<u8>)> fails { container.Error } {
+    let bright = avc(3840, 2160)
+    let pq = avc(3840, 2160)
+    let gamma = avc(640, 360)
+    if bright.video is .Some(v) {
+        bright.video = .Some(container.mp4.Video { mastering: .Some(container.mp4.Mastering { green: (1, 2), blue: (3, 4), red: (5, 6), white: (7, 8), brightest: 9, darkest: 1 }), ..v.clone() })
+    }
+    if pq.video is .Some(v) {
+        pq.video = .Some(container.mp4.Video { color: .Some(.Nclx { primaries: 9, transfer: 16, matrix: 9, full_range: false }), ..v.clone() })
+    }
+    if gamma.video is .Some(v) {
+        gamma.video = .Some(container.mp4.Video { color: .Some(.Nclc { primaries: 9, transfer: 18, matrix: 9 }), ..v.clone() })
+    }
+    let odd = container.mp4.Entry.of_video(container.mp4.FourCc.of("XyZ "), .Unknown { raw: [0u8 for _ in 0..78] }, 320, 200)
+    let packets: Vec<u8> = []
+    for _ in 0..6 {
+        packets.push(0x47)
+        for i in 1..188u64 { packets.push((i % 7).to_u8()) }
+    }
+    let riff = all_of([std.bytes.of_str("RIFF"), [1, 2, 3, 4], std.bytes.of_str("AVI "), [9u8 for _ in 0..40]])
+    let plain = track(1, 1, "V_VP9", [picture(1280, 720, 1)])
+    [
+        ("Movie (2010).mkv", small_mkv(5))
+        ("Bright.S01E02.mkv", matroska([track(1, 1, "V_MPEGH/ISO/HEVC", [picture(3840, 2160, 16)])], length(1999.9), [0, 999, 1000, 1500, 1999, 2000, 2500, 3000, 5_000_000_000]))
+        ("Broadcast.webm", matroska([track(1, 2, "A_OPUS", [el(0xE1, num(0x9F, 2))]), track(2, 1, "V_VP9", [picture(1280, 720, 18)]), track(3, 33, "X", [])], [], [0]))
+        ("No picture.mkv", matroska([track(1, 2, "A_FLAC", [el(0xE1, num(0x9F, 1)), num(0x88, 0), num(0x55AA, 1)]), track(2, 17, "S_HDMV/PGS", [word(0x22B59C, "jpn")])], length(0.0), []))
+        ("No cues.MKV", matroska([plain.clone()], length(60_000.0), []))
+        ("No size.mkv", matroska([track(1, 1, "V_ODD/ONE", [])], length(7.0), [3]))
+        ("Two films.mkv", matroska([plain, track(2, 1, "V_AV1", [picture(1, 1, 16)])], length(-4.0), [0, 70_000, 4_294_967_295]))
+        ("Clip.mp4", mp4(avc(1280, 720), 1000, 1000, 4, .None)?)
+        ("Every frame.m4v", mp4(avc(1280, 720), 24, 1, 120, .None)?)
+        ("Late 1999.mp4", mp4(avc(1280, 720), 90000, 45000, 9, .Some(300_000))?)
+        ("Early.mov", mp4(avc(1280, 720), 600, 500, 9, .Some(-700))?)
+        ("Mastered.mp4", mp4(bright, 1000, 600, 3, .None)?)
+        ("Wide.mp4", mp4(pq, 1000, 600, 3, .None)?)
+        ("Hlg.mp4", mp4(gamma, 1000, 600, 3, .None)?)
+        ("Odd.mp4", mp4(odd, 1000, 600, 3, .None)?)
+        ("Old.avi", riff.clone())
+        ("Old.ts", riff.clone())
+        ("Old.mp4", riff.clone())
+        ("Almost.avi", all_of([std.bytes.of_str("RIFF"), [1, 2, 3, 4], std.bytes.of_str("AVI")]))
+        ("Stream.ts", packets.clone())
+        ("Stream.TS.avi", packets.clone())
+        ("Stream.mkv", packets.clone())
+        ("Nothing.mkv", [])
+        ("Three.mp4", [1, 2, 3])
+        ("Not a film.txt", small_mkv(1))
+        (".Hidden.mkv", small_mkv(1))
+    ]
+}
+
+// ---------------------------------------------------------------- tables
+
+/// Nobody is asked.
+layer NoWeb: metadata.Web { fn get(_url: str) -> Vec<u8> fails { metadata.Error } { fail .Http { why: "asked for nothing" } } }
+
+fn o(s: Option<str>) -> str { if s is .Some(s) { "+$s" } else { "-" } }
+
+fn n(v: Option<u64>) -> str { if v is .Some(v) { "+$v" } else { "-" } }
+
+fn w(v: Option<u32>) -> str { if v is .Some(v) { "+$v" } else { "-" } }
+
+fn s16(v: Option<u16>) -> str { if v is .Some(v) { "+$v" } else { "-" } }
+
+fn shown(mut db: bsqlite.Database, id: i64, root: str) -> str needs { std.sys.Fs } fails { Error } {
+    let Option.Some(i) = item(mut db, id)? else { return "" }
+    let out = "${i.id}|${below(i.path, root)}|${i.size}|${i.oshash}|${i.container}|${n(i.duration_ms)}|${o(i.video_codec)}|${w(i.width)}|${w(i.height)}|${o(i.hdr)}|${i.title}|${s16(i.year)}|${s16(i.season)}|${s16(i.episode)}|${s16(i.episode_end)}|${o(i.edition)}"
+    out.push("|${n(i.tmdb_id)}|${o(i.tmdb_media)}|${o(i.poster)}|${o(i.backdrop)}|${o(i.still)}|${o(i.overview)}|${o(i.logo)}|${o(i.episode_title)}|${o(i.episode_overview)}|${o(i.category)}|${std.text.join(i.tags, ",")}|${i.manual_override}|${i.media_type}\n")
+    for s in streams(mut db, id)? { out.push("  ${s.kind.name()}|${s.codec}|${s.language}|${s.title}|${s.channels}|${s.default}|${s.forced}\n") }
+    let keys: Vec<str> = []
+    for k in keyframes(mut db, id)? { keys.push("${k.time_ms}@${k.offset}") }
+    out.push("  ${std.text.join(keys, " ")}\n")
+    out
+}
+
+fn put(path: str, film: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    std.sys.Fs.write(path, film.to_vec())?
+}
+
+/// Changes who may open a file or folder, through the one that is open.
+fn rights(path: str, fd: std.os.Fd, mode: u32) needs { std.os.Libc } fails { std.sys.IoError } { try { std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) } }
+
+fn plain() -> Scanner { Scanner { tmdb: .None, artwork_dir: "unused" } }
+
+fn count(mut db: bsqlite.Database, from: str) -> i64 needs { std.sys.Fs } fails { Error } { int_at(ask(mut db, "SELECT COUNT(*) FROM $from", [])?, 0, 0)? }
+
+fn waiting(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { Error } { count(mut db, "library_files WHERE matched = 0")? }
+
+/// New tables in `dir`, next to an empty folder `films`.
+fn tables_in(dir: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    std.sys.Fs.create_dir("$dir/films")?
+    let db = open_tables("$dir/tables.db")?
+    let r = try migrate(mut db)
+    if r is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    move db
+}
+
+fn got(mut db: bsqlite.Database, id: i64) -> Item needs { std.sys.Fs } fails { Error, std.NotFound } { item(mut db, id)? ?? { fail std.NotFound {} } }
+
+/// `films.txt` is what Rust says about the same films.
+test "films as Rust reads them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            for f in films()? { put("$top/${f.0}", f.1)? }
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1, opened: 24, added: 18, failed: 6 }
+            let all = ""
+            for id in 0..30i64 { all.push(shown(mut db, id, top)?) }
+            std.test.assert_eq_str("films", all, std.sys.Fs.read_text("library/films.txt")?)
+        }?
+    }
+}
+
+test "the same folder again opens nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            for show in 0..3u64 { for e in 0..4u64 { put("$top/Show $show/Season 01/Show $show - S01E0$e.mkv", small_mkv(2 + e))? } }
+            assert plain().scan(mut db, top)? == ScanReport { listed: 7, opened: 12, added: 12 }
+            assert plain().scan(mut db, top)? == ScanReport { listed: 7 }
+            put("$top/Show 1/Season 01/Show 1 - S01E02.mkv", small_mkv(9))?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 7, opened: 1, updated: 1 }
+            assert count(mut db, "library_files")? == 12 && count(mut db, "library_streams")? == 24
+            // Only when it was written changes.
+            std.sys.Fs.set_times("$top/Show 1/Season 01/Show 1 - S01E02.mkv", .Now, .At { value: std.time.Timestamp { ns: 5_000_000_007 } })?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 7, opened: 1, updated: 1 }
+            // Only its size does.
+            put("$top/Show 1/Season 01/Show 1 - S01E02.mkv", small_mkv(20))?
+            std.sys.Fs.set_times("$top/Show 1/Season 01/Show 1 - S01E02.mkv", .Now, .At { value: std.time.Timestamp { ns: 5_000_000_007 } })?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 7, opened: 1, updated: 1 }
+            // A time before 1970 is none.
+            std.sys.Fs.set_times("$top/Show 1/Season 01/Show 1 - S01E02.mkv", .Now, .At { value: std.time.Timestamp { ns: -5_000_000_000 } })?
+            assert plain().scan(mut db, top)?.updated == 1 && count(mut db, "library_files WHERE mtime_ns=0")? == 1
+            std.sys.Fs.remove("$top/Show 0/Season 01/Show 0 - S01E00.mkv")?
+            std.sys.Fs.remove_tree("$top/Show 2")?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 5, removed: 5 }
+            assert count(mut db, "library_files")? == 7 && count(mut db, "library_streams")? == 14 && count(mut db, "library_dirs")? == 5
+            assert plain().scan(mut db, top)? == ScanReport { listed: 5 }
+        }?
+    }
+}
+
+test "only what changed is scanned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            let inner = "$top/Shows"
+            put("$top/A.mkv", small_mkv(1))?
+            put("$inner/S/B S01E01.mkv", small_mkv(2))?
+            put("${top}x/C.mkv", small_mkv(3))?
+            // In the innermost folder of the library, and none outside of it.
+            assert plain().scan_changed(mut db, [top.clone(), inner.clone()], ["$inner/S", "${top}x", "/"])? == ScanReport { listed: 1, opened: 1, added: 1 }
+            assert got(mut db, 1)?.root == inner && got(mut db, 1)?.path == "$inner/S/B S01E01.mkv"
+            assert plain().scan_changed(mut db, [inner.clone(), top.clone()], [top.clone()])? == ScanReport { listed: 3, opened: 1, added: 1 }
+            assert got(mut db, 2)?.root == top
+            put("$inner/S/B S01E02.mkv", small_mkv(2))?
+            assert plain().scan_changed(mut db, [inner.clone(), top.clone()], ["$inner/S"])?.added == 1 && got(mut db, 3)?.root == inner
+            // One that is gone is forgotten with all under it, and no other whose name starts the same.
+            put("$top/Shows 2/D.mkv", small_mkv(4))?
+            put("$top/Shows0/E.mkv", small_mkv(5))?
+            put("$inner/été/F.mkv", small_mkv(6))?
+            assert plain().scan(mut db, top)?.added == 3
+            std.sys.Fs.remove_tree(inner)?
+            assert plain().scan_changed(mut db, [top.clone()], [inner.clone(), "$inner/S"])? == ScanReport { removed: 3 }
+            assert count(mut db, "library_files")? == 3 && count(mut db, "library_dirs")? == 3
+            assert (try plain().scan_changed(mut db, [top.clone(), inner.clone()], [])) is .Err(.Io { .. })
+        }?
+    }
+}
+
+test "no link is followed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            let away = "${folder_of(top)}/away"
+            put("$away/Secret.mkv", small_mkv(1))?
+            put("$away/dir/Hidden.mkv", small_mkv(1))?
+            put("$top/Inside.mkv", small_mkv(1))?
+            put("$top/Real/Kept.mkv", small_mkv(1))?
+            for (target, link) in [("$away/Secret.mkv", "Link.mkv"), ("$away/dir", "Folder"), ("$top/Inside.mkv", "Alias.mkv"), (top.clone(), "Loop"), ("nowhere", "Gone.mkv")] { std.sys.Fs.symlink(target, "$top/$link")? }
+            assert plain().scan(mut db, top)? == ScanReport { listed: 2, opened: 2, added: 2 }
+            assert plain().scan_changed(mut db, [top.clone()], ["$top/Folder", "$top/Loop", "$top/Loop/Real"])? == ScanReport {}
+            assert resolve(top, "$top/Alias.mkv") == .Some("$top/Inside.mkv") && resolve(top, "$top/Loop/Real/../Inside.mkv") == .Some("$top/Inside.mkv")
+            for path in ["$top/Link.mkv", "$top/Folder/Hidden.mkv", "$away/Secret.mkv", "$top/Gone.mkv", "$top/None.mkv", "$top/../away/Secret.mkv"] { assert resolve(top, path) is .None }
+            assert resolve("$top/None", "$top/Inside.mkv") is .None
+            // A folder that became a link takes its films with it.
+            std.sys.Fs.remove_tree("$top/Real")?
+            std.sys.Fs.symlink("$away/dir", "$top/Real")?
+            assert plain().scan_changed(mut db, [top.clone()], ["$top/Real"])? == ScanReport { removed: 1 }
+            assert count(mut db, "library_files")? == 1
+        }?
+    }
+}
+
+/// A disk that isn't there must not empty the tables.
+test "a library that can't be read keeps its films" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/A.mkv", small_mkv(1))?
+            put("$top/Sub/B.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)?.added == 2
+            let sub = std.sys.Fs.open("$top/Sub", .Read)?
+            defer std.sys.Fs.close_quiet(move sub)
+            rights("$top/Sub", sub, 0)?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1 }
+            rights("$top/Sub", sub, 493)?
+            std.sys.Fs.rename(top, "${top}2")?
+            assert (try plain().scan(mut db, top)) is .Err(.Io { .. })
+            std.sys.Fs.write(top, [1u8])?
+            assert (try plain().scan(mut db, top)) is .Err(.Io { .. })
+            assert count(mut db, "library_files")? == 2
+        }?
+    }
+}
+
+test "a file that is no film is tried again" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/Broken.mkv", std.bytes.of_str("not a matroska file at all"))?
+            put("$top/Good.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1, opened: 2, added: 1, failed: 1 }
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1, opened: 1, failed: 1 }
+            let broken = std.sys.Fs.open("$top/Broken.mkv", .Read)?
+            defer std.sys.Fs.close_quiet(move broken)
+            rights("$top/Broken.mkv", broken, 0)?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1, failed: 1 }
+            std.sys.Fs.remove("$top/Broken.mkv")?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1 } && count(mut db, "library_dirs")? == 1
+            // One that may not be opened yet.
+            put("$top/Sub/Later.mkv", small_mkv(1))?
+            let later = std.sys.Fs.open("$top/Sub/Later.mkv", .Read)?
+            defer std.sys.Fs.close_quiet(move later)
+            rights("$top/Sub/Later.mkv", later, 0)?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 2, failed: 1 }
+            rights("$top/Sub/Later.mkv", later, 420)?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 2, opened: 1, added: 1 }
+        }?
+    }
+}
+
+/// What an upload writes down, or the owner deletes, between the listing of a folder and its transaction.
+test "a listing that is out of date" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/Old.mkv", small_mkv(1))?
+            put("$top/Going.mkv", small_mkv(2))?
+            let before = list(top)?
+            put("$top/New.mkv", small_mkv(3))?
+            let fd = std.sys.Fs.open("$top/New.mkv", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert probe(fd, "New.mkv")?.insert(mut db, top, "$top/New.mkv", 77, metadata.parse("New.mkv"))? == 1
+            let report = ScanReport {}
+            assert sync_dir(mut db, top, top, before, mut report)? && report == ScanReport { opened: 2, added: 2 }
+            assert count(mut db, "library_files WHERE dir='$top' AND mtime_ns=77")? == 1
+            // It is in the listing, but another was written over it since it was read.
+            let stale: Vec<Entry> = [Entry { name: "Going.mkv", path: "$top/Going.mkv", is_dir: false, size: 1, mtime_ns: 1 }]
+            std.sys.Fs.remove("$top/Old.mkv")?
+            report = ScanReport {}
+            assert sync_dir(mut db, top, top, stale, mut report)? && report == ScanReport { opened: 1, updated: 1, removed: 1 }
+            assert count(mut db, "library_files")? == 2 && count(mut db, "library_streams")? == 4
+        }?
+    }
+}
+
+/// What TMDB says about one show and one film. The details of the film are out of order.
+layer Tmdb(asked: std.sync.Mutex<str>): metadata.Web {
+    fn get(url: str) -> Vec<u8> fails { metadata.Error } {
+        asked.with { mut a => a.push("$url\n") }
+        if url.contains("image.tmdb.org/t/p/w500/") { return [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0] }
+        if url.contains("image.tmdb.org") { return [0xff, 0xd8, 0xff, 0xe0, 1] }
+        if url.contains("/episode/3?") { fail .NotFound }
+        if url.contains("/movie/27205?") || url.contains("Down") { fail .Http { why: "503" } }
+        std.bytes.of_str(if url.contains("search/tv") && url.contains("Severance") {
+            r#"{"results":[{"id":95396,"name":"Severance","original_name":"Severance","first_air_date":"2022-02-17","poster_path":"/p1.jpg","backdrop_path":"/b1.jpg"}]}"#
+        } else if url.contains("search/movie") && url.contains("Inception") {
+            r#"{"results":[{"id":27205,"title":"Inception","original_title":"Inception","release_date":"2010-07-15","poster_path":"/p2.jpg","backdrop_path":"/b2.jpg"}]}"#
+        } else if url.contains("/tv/95396?") {
+            r#"{"id":95396,"overview":"Mark leads a team of office workers.","images":{"logos":[{"file_path":"/vector.svg","iso_639_1":"en"},{"file_path":"/logo1.png","iso_639_1":"en"}]}}"#
+        } else if url.contains("/episode/1?") {
+            r#"{"still_path":"/e1.jpg","name":"Good News About Hell","overview":"Mark is promoted."}"#
+        } else if url.contains("/episode/2?") {
+            r#"{"still_path":"/e2.jpg","name":"Half Loop","overview":""}"#
+        } else {
+            r#"{"results":[]}"#
+        })
+    }
+}
+
+/// Scans, with the answers above. `dirs` are those that changed, or none for all.
+fn scan_asking(asked: std.sync.Mutex<str>, mut db: bsqlite.Database, top: str, dirs: [str]) -> ScanReport needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let s = Scanner { tmdb: .Some(metadata.Tmdb { key: "k" }), artwork_dir: "${folder_of(top)}/art" }
+    provide { Tmdb(asked) } { if dirs.is_empty() { s.scan(mut db, top)? } else { s.scan_changed(mut db, [top.clone()], dirs)? } }
+}
+
+fn requests(asked: std.sync.Mutex<str>) -> u64 { asked.with { mut a => a.split("\n").len() - 1 } }
+
+test "TMDB is asked once for each name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let asked = std.sync.Mutex.new("")
+        defer { let _ = asked.into_inner() }
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            for e in 1..4u64 { put("$top/Severance (2022)/Season 01/Severance - S01E0$e.mkv", small_mkv(1))? }
+            put("$top/Home Video 2019.mkv", small_mkv(1))?
+            put("$top/Inception (2010).mkv", small_mkv(1))?
+            provide { NoWeb } {
+                // Without a key they wait.
+                assert plain().scan(mut db, top)?.added == 5 && waiting(mut db)? == 5 && requests(asked) == 0
+                run_plain(mut db, "UPDATE library_files SET still='still-1.jpg', backdrop='still-1.jpg' WHERE season=1")?
+                // The name nobody knows is searched with its year and without. The film: a search, its details, a poster
+                // and a backdrop in two sizes, which is its still too. The show: a search, its details, a poster, a
+                // backdrop in two sizes and a logo, then three episodes and two pictures of them.
+                assert scan_asking(asked, mut db, top, [])? == ScanReport { listed: 3 } && requests(asked) == 18 && waiting(mut db)? == 0
+                assert scan_asking(asked, mut db, top, [])? == ScanReport { listed: 3 } && requests(asked) == 18
+            }
+            let home = got(mut db, 1)?
+            assert home.title == "Home Video" && home.tmdb_id is .None && home.media_type == "movie" && home.still is .None
+            let film = got(mut db, 2)?
+            assert film.title == "Inception" && film.tmdb_id == .Some(27205) && film.tmdb_media == .Some("movie") && film.still == .Some("/b2.jpg") && film.overview is .None && film.logo is .None
+            let titles: Vec<Option<str>> = [.Some("Good News About Hell"), .Some("Half Loop"), .None]
+            let plots: Vec<Option<str>> = [.Some("Mark is promoted."), .None, .None]
+            let stills: Vec<Option<str>> = [.Some("/e1.jpg"), .Some("/e2.jpg"), .Some("still-1.jpg")]
+            for i in 0..3u64 {
+                let e = got(mut db, 3 + i.to_i64())?
+                assert e.tmdb_id == .Some(95396) && e.tmdb_media == .Some("tv") && e.year == .Some(2022) && e.episode == .Some(i.to_u16() + 1)
+                assert e.poster == .Some("/p1.jpg") && e.backdrop == .Some("/b1.jpg") && e.logo == .Some("/logo1.png") && e.overview == .Some("Mark leads a team of office workers.")
+                assert e.episode_title == titles[i] && e.episode_overview == plots[i] && e.still == stills[i]
+            }
+            let pictures: Vec<str> = []
+            for e in std.sys.Fs.list("${folder_of(top)}/art")? { pictures.push(e.name.clone()) }
+            pictures.sort_by { a, b => a.cmp(b) }
+            assert pictures == ["logo-w500-logo1.png", "w1280-b1.jpg", "w1280-b2.jpg", "w342-p1.jpg", "w342-p2.jpg", "w780-b1.jpg", "w780-b2.jpg", "w780-e1.jpg", "w780-e2.jpg"]
+        }?
+    }
+}
+
+test "when TMDB doesn't answer the rest waits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let asked = std.sync.Mutex.new("")
+        defer { let _ = asked.into_inner() }
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            for name in ["A Inception (2010)/Inception (2010).mkv", "B Down/Down.mkv", "C Severance (2022)/Severance S01E01.mkv"] { put("$top/$name", small_mkv(1))? }
+            provide { NoWeb } {
+                assert scan_asking(asked, mut db, top, [])?.added == 3 && waiting(mut db)? == 2
+                assert got(mut db, 1)?.tmdb_id == .Some(27205) && got(mut db, 3)?.tmdb_id is .None
+                let first = requests(asked)
+                // Only what is in the folders that are scanned is asked about.
+                std.sys.Fs.remove_tree("$top/B Down")?
+                put("${top}2/Kept.mkv", small_mkv(1))?
+                assert plain().scan(mut db, "${top}2")?.added == 1
+                assert scan_asking(asked, mut db, top, ["$top/B Down"])? == ScanReport { removed: 1 }
+                assert waiting(mut db)? == 1 && got(mut db, 3)?.tmdb_id == .Some(95396) && requests(asked) > first
+            }
+        }?
+    }
+}
+
+test "two films of one name, and a picture that doesn't come" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let asked = std.sync.Mutex.new("")
+        defer { let _ = asked.into_inner() }
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            for year in [1984u64, 2021] { put("$top/Dune ($year).mkv", small_mkv(1))? }
+            provide { NoWeb } {
+                let _ = scan_asking(asked, mut db, top, [])?
+                for year in [1984u64, 2021] { assert asked.with { mut a => a.contains("query=Dune&year=$year") || a.contains("year=$year") } }
+                put("$top/Inception (2010).mkv", small_mkv(1))?
+                // Its backdrop can't be written: there is a folder in its place.
+                std.sys.Fs.make_dir_all("${folder_of(top)}/art/w780-b2.jpg/x")?
+                assert scan_asking(asked, mut db, top, [])?.added == 1 && waiting(mut db)? == 1
+                std.sys.Fs.remove_tree("${folder_of(top)}/art/w780-b2.jpg")?
+                let _ = scan_asking(asked, mut db, top, [])?
+                assert waiting(mut db)? == 0
+            }
+        }?
+    }
+}
+
+/// So deep that no library has it.
+test "how deep a scan goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            let dir = top.clone()
+            for _ in 0..64u64 { dir.push("/d") }
+            put("$dir/In.mkv", small_mkv(1))?
+            put("$dir/d/Out.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)? == ScanReport { listed: 65, opened: 1, added: 1 }
+        }?
+    }
+}
+
+test "roots that aren't wanted any more" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/a/x/Old.mkv", small_mkv(1))?
+            put("$top/a2/Kept.mkv", small_mkv(1))?
+            for dir in ["$top/a", "$top/a2"] { assert plain().scan(mut db, dir)?.added == 1 }
+            assert count(mut db, "library_dirs")? == 3
+            retain_roots(mut db, ["$top/a", "$top/a2"])?
+            assert count(mut db, "library_files")? == 2 && count(mut db, "library_dirs")? == 3
+            retain_roots(mut db, ["$top/a/", "$top/.//a2/."])?
+            assert count(mut db, "library_files")? == 2 && count(mut db, "library_dirs")? == 3
+            retain_roots(mut db, ["$top/a2"])?
+            assert count(mut db, "library_files WHERE title='Kept'")? == 1 && count(mut db, "library_files")? == 1 && count(mut db, "library_streams")? == 2 && count(mut db, "library_dirs")? == 1
+            retain_roots(mut db, [])?
+            assert count(mut db, "library_files")? == 0 && count(mut db, "library_streams")? == 0 && count(mut db, "library_dirs")? == 0
+        }?
+    }
+}
+
+test "older tables get what they lack, once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/Home Video.mkv", small_mkv(2))?
+            put("$top/Show.S01E01.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)?.added == 2
+            run_plain(mut db, "ALTER TABLE library_files DROP COLUMN still")?
+            run_plain(mut db, "UPDATE library_files SET matched=1, tmdb_media='tv', backdrop='still-1.jpg' WHERE id=2")?
+            run_plain(mut db, "UPDATE library_files SET matched=1, tmdb_media='movie', backdrop='/b.jpg' WHERE id=1")?
+            migrate(mut db)?
+            assert got(mut db, 2)?.still == .Some("still-1.jpg") && got(mut db, 1)?.still == .Some("/b.jpg") && waiting(mut db)? == 1
+            run_plain(mut db, "UPDATE library_files SET matched=1, still='/s.jpg'")?
+            migrate(mut db)?
+            assert waiting(mut db)? == 0 && got(mut db, 2)?.still == .Some("/s.jpg")
+            for column in ["overview", "logo", "episode_title", "episode_overview", "category", "tags", "manual_override", "media_type"] { run_plain(mut db, "ALTER TABLE library_files DROP COLUMN $column")? }
+            run_plain(mut db, "UPDATE library_files SET tmdb_id=7 WHERE id=2")?
+            migrate(mut db)?
+            // Only the one that was found is looked up again.
+            assert waiting(mut db)? == 1 && count(mut db, "library_files WHERE matched=0 AND id=2")? == 1
+            let i = got(mut db, 1)?
+            assert i.logo is .None && i.tags.is_empty() && !i.manual_override && i.category is .None && i.media_type == "movie"
+            run_plain(mut db, "UPDATE library_files SET matched=1")?
+            migrate(mut db)?
+            assert waiting(mut db)? == 0
+        }?
+    }
+}
+
+test "what the owner set stays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/First.mkv", small_mkv(1))?
+            put("$top/Second.mkv", small_mkv(1))?
+            put("$top/Third.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)?.added == 3
+            run_plain(mut db, "UPDATE library_files SET title='Edited',year=2002,season=3,episode=2,episode_end=4,tmdb_id=42,tmdb_media='tv',tmdb_title='Fixed',tmdb_year=2003,poster='/p.jpg',backdrop='still-1.jpg',still='still-1.jpg',logo='/l.png',overview='Plot',episode_title='E',episode_overview='F',category='Anime',tags='[\"A\",\"B\"]',manual_override=1 WHERE id=1")?
+            run_plain(mut db, "UPDATE library_files SET title='Edited', backdrop='still-1.jpg', still='still-1.jpg' WHERE id=2")?
+            run_plain(mut db, "UPDATE library_files SET backdrop='/b.jpg', still='/s.jpg', media_type='tv' WHERE id=3")?
+            let before = got(mut db, 1)?
+            assert before.title == "Fixed" && before.year == .Some(2003) && before.tags == ["A", "B"] && before.media_type == "tv"
+            for name in ["First", "Second", "Third"] { put("$top/$name.mkv", small_mkv(4))? }
+            assert plain().scan(mut db, top)? == ScanReport { listed: 1, opened: 3, updated: 3 }
+            // An answer that was on its way when the owner made the change.
+            set_match(mut db, 1, .None, metadata.Details {}, metadata.Episode {}, .Some("/x.jpg"))?
+            let after = got(mut db, 1)?
+            assert after.oshash != before.oshash && after.duration_ms == .Some(4000)
+            assert after == Item { size: after.size, oshash: after.oshash.clone(), duration_ms: after.duration_ms, ..before.clone() }
+            // A picture made from a film goes with it. TMDB's stay, and so do names.
+            let second = got(mut db, 2)?
+            assert second.title == "Edited" && second.still is .None && second.backdrop is .None
+            let third = got(mut db, 3)?
+            assert third.still == .Some("/s.jpg") && third.backdrop == .Some("/b.jpg") && third.media_type == "tv"
+            set_match(mut db, 3, .None, metadata.Details { overview: .Some("o"), logo: .Some("l") }, metadata.Episode { title: .Some("t"), overview: .Some("v") }, .None)?
+            third = got(mut db, 3)?
+            assert third.still == .Some("/s.jpg") && third.backdrop is .None && third.overview == .Some("o") && third.logo == .Some("l") && third.episode_title == .Some("t") && third.episode_overview == .Some("v")
+        }?
+    }
+}
+
+test "what TMDB will be asked about" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            let names = ["A (1999) S03E02-E05 Extended Edition.mkv", "Heat.1995.Directors.Cut.mkv"]
+            for name in names { put("$top/$name", small_mkv(1))? }
+            assert plain().scan(mut db, top)?.added == 2
+            let all = pending(mut db, top)?
+            assert all.len() == 2
+            for i in 0..2u64 { assert all[i].parsed == metadata.parse(names[i]) }
+            assert all[0].parsed.year == .Some(1999) && all[0].parsed.episode_end == .Some(5) && all[1].parsed.edition is .Some(_)
+            let film = "$top/${names[1]}"
+            let size = std.sys.Fs.stat(film)?.len
+            assert is_file(film, .None) && is_file(film, .Some(size)) && !is_file(film, .Some(size + 1)) && !is_file(top, .None) && !is_file("$film.", .None)
+        }?
+    }
+}
+
+test "numbers and texts that can't be" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/A S01E02-E03.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)?.added == 1
+            run_plain(mut db, "UPDATE library_files SET size=-1, width=4294967296, height=-1, year=65536, season=-1, episode=70000, episode_end=-9, duration_ms=-1, tmdb_id=-1")?
+            let i = got(mut db, 1)?
+            assert i.size == 0 && i.width is .None && i.height is .None && i.year is .None && i.season is .None && i.episode is .None && i.episode_end is .None && i.duration_ms is .None && i.tmdb_id is .None
+            run_plain(mut db, "UPDATE library_files SET width=4294967295, height=0, year=65535, season=0, tmdb_id=9223372036854775807")?
+            i = got(mut db, 1)?
+            assert i.width == .Some(4_294_967_295) && i.height == .Some(0) && i.year == .Some(65535) && i.season == .Some(0) && i.tmdb_id == .Some(9_223_372_036_854_775_807)
+            run_plain(mut db, "UPDATE library_streams SET kind='x', channels=-2, is_default=7 WHERE idx=0")?
+            let s = streams(mut db, 1)?
+            assert s.len() == 2 && s[0].kind == .Subtitle && s[0].channels == 0 && s[0].default && !s[0].forced && s[1].forced && !s[1].default
+            run_plain(mut db, "UPDATE library_files SET keyframes=x'01000000020000000000000099'")?
+            assert keyframes(mut db, 1)? == [Keyframe { time_ms: 1, offset: 2 }] && keyframes(mut db, 9)?.is_empty() && streams(mut db, 9)?.is_empty() && item(mut db, 9)? is .None
+            for (tags, good) in [("NULL", true), ("'[]'", true), ("'[1]'", false), ("'{}'", false), ("'['", false), ("''", false), ("7", false)] {
+                run_plain(mut db, "UPDATE library_files SET tags=$tags")?
+                assert (try item(mut db, 1)).is_ok() == good
+            }
+            assert (try item(mut db, 1)) is .Err(.Row { column: 28 })
+            assert (try run_plain(mut db, "nonsense")) is .Err(.Db { .. }) && (try run(mut db, "DELETE FROM nothing", [])) is .Err(.Db { .. }) && (try ask(mut db, "SELECT 1 FROM nothing", [])) is .Err(.Db { .. })
+            assert number(std.u64.MAX).as_i64() == .Some(std.i64.MAX) && number(7).as_i64() == .Some(7)
+        }?
+    }
+}
+
+test "all of a change or nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            let r = try at_once(mut db, |d| {
+                set_dir_hash(mut d, "/a", "/", 1)?
+                run_plain(mut d, "nonsense")?
+            })
+            assert r.is_err() && !db.is_in_transaction() && dir_hash(mut db, "/a")? is .None
+            at_once(mut db, |d| { set_dir_hash(mut d, "/a", "/", -7)? })?
+            assert dir_hash(mut db, "/a")? == .Some(-7)
+            at_once(mut db, |d| { set_dir_hash(mut d, "/a", "/b", 8)? })?
+            assert dir_hash(mut db, "/a")? == .Some(8) && child_dirs(mut db, "/b")? == ["/a"] && child_dirs(mut db, "/")?.is_empty()
+        }?
+    }
+}
+
+fn add_one(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } { at_once(mut db, |d| { run_plain(mut d, "UPDATE n SET n=n+1")? })? }
+
+/// Adds 1 to a number `times` times, on a connection of its own. Says how often it couldn't.
+fn add_up(path: str, times: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let failed: u64 = 0
+    match move try open_tables(path) {
+        .Err(_) => times
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            for _ in 0..times { if (try add_one(mut db)).is_err() { failed += 1 } }
+            failed
+        }
+    }
+}
+
+test "connections wait for each other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            let path = "${folder_of(top)}/tables.db"
+            run_plain(mut db, "PRAGMA journal_mode=wal")?
+            run_plain(mut db, "CREATE TABLE n(n INTEGER)")?
+            run_plain(mut db, "INSERT INTO n VALUES(0)")?
+            let jobs: Vec<u64> = [50, 50, 50, 50]
+            let failed = std.tasks.par_map(jobs, { times: u64 => add_up(path, times) })
+            assert failed == [0, 0, 0, 0] && int_at(ask(mut db, "SELECT n FROM n", [])?, 0, 0)? == 200
+            // A folder isn't tables.
+            assert add_up(top, 1) == 1
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- changes
+
+test "a new film shows within two seconds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, NoWeb } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/Shows/Old.mkv", small_mkv(1))?
+            assert plain().scan(mut db, top)?.added == 1
+            let watcher = Watcher.start([top.clone()])?
+            defer Watcher.close(move watcher)
+            // Changes from just before it started can still come.
+            while !watcher.next(1000)?.is_empty() {}
+            let start = std.sys.Clock.now()
+            put("$top/Shows/New (2024).mkv", small_mkv(2))?
+            put("$top/Other/Deep/Newer.mkv", small_mkv(3))?
+            while count(mut db, "library_files")? < 3 && std.sys.Clock.now() - start < 20_000_000_000 {
+                let dirs = watcher.next(1000)?
+                for d in dirs { assert is_within(d, top) }
+                let _ = plain().scan_changed(mut db, [top.clone()], dirs)?
+            }
+            assert count(mut db, "library_files")? == 3 && std.sys.Clock.now() - start < 2_000_000_000
+            std.sys.Fs.remove_tree("$top/Other")?
+            let dirs = watcher.next(5000)?
+            let report = plain().scan_changed(mut db, [top.clone()], dirs)?
+            assert report.removed == 1 && count(mut db, "library_files")? == 2
+            // Nothing else happens, and it says so in time.
+            start = std.sys.Clock.now()
+            while !watcher.next(200)?.is_empty() {}
+            assert std.sys.Clock.now() - start < 3_000_000_000
+            // A disk that goes and comes back.
+            std.sys.Fs.rename(top, "${top}2")?
+            start = std.sys.Clock.now()
+            while watcher.next(1000)?.is_empty() && std.sys.Clock.now() - start < 10_000_000_000 {}
+            while !watcher.next(300)?.is_empty() {}
+            // Until then it isn't looked at over and over.
+            for _ in 0..3u64 { assert watcher.next(5000)?.is_empty() }
+            put("$top/Back.mkv", small_mkv(1))?
+            start = std.sys.Clock.now()
+            while !watcher.next(1000)?.contains(top) && std.sys.Clock.now() - start < 10_000_000_000 {}
+            while !watcher.next(1000)?.is_empty() {}
+            put("$top/Again/Later.mkv", small_mkv(1))?
+            start = std.sys.Clock.now()
+            while watcher.next(1000)?.is_empty() && std.sys.Clock.now() - start < 10_000_000_000 {}
+            assert std.sys.Clock.now() - start < 3_000_000_000
+        }?
+    }
+}
+
+test "a folder that isn't there can't be watched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            match move try Watcher.start([top.clone(), "$top/none"]) {
+                .Ok(w) => {
+                    Watcher.close(move w)
+                    assert false
+                }
+                .Err(e) => assert e is .Io { .. }
+            }
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- small things
+
+test "paths as the disk has them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.test.with_temp_dir("library") { given =>
+            let top = "${real_path(given)?}/films"
+            let db = tables_in(given)?
+            defer bsqlite.Database.close(move db)
+            put("$top/CaseDir/Sub/a.mkv", [1])?
+            std.sys.Fs.symlink("CaseDir", "$top/link")?
+            assert real_path("$top/link/Sub")? == "$top/CaseDir/Sub" && real_path("$top/CaseDir//Sub/../Sub/")? == "$top/CaseDir/Sub" && real_path("/")? == "/"
+            // On a disk where case doesn't matter.
+            if (try std.sys.Fs.lstat("$top/casedir")).is_ok() { assert real_path("$top/casedir/SUB")? == "$top/CaseDir/Sub" && real_path("$top/casedir/SUB/a.mkv")? == "$top/CaseDir/Sub/a.mkv" }
+            assert (try real_path("$top/none")) is .Err(.Io { .. })
+        }?
+    }
+}
+
+test "names and folders" {
+    for (path, extension) in [("a.mkv", "mkv"), ("/x.y/a", ""), ("/x/.mkv", ""), (".mkv", ""), ("a.", ""), ("a.b.TS", "TS"), ("", ""), ("/a/b.c.d", "d"), ("/a/b.ts", "ts")] { assert extension_of(path) == extension }
+    for (path, dir) in [("/a/b", "/a"), ("/a", "/"), ("/", ""), ("", ""), ("a", ""), ("/a/b/c.mkv", "/a/b")] { assert folder_of(path) == dir }
+    for name in ["a.mkv", "a.MKV", "a.WebM", "a.mp4", "a.m4v", "a.mov", "a.ts", "a.avi", "a.txt.avi"] { assert is_film(name) }
+    for name in ["a.mk", "mkv", ".mkv", "a.mkv.part", "a.mkv ", "a.srt", "a"] { assert !is_film(name) }
+    for (path, dir, within) in [("/a/b", "/a", true), ("/a", "/a", true), ("/ab", "/a", false), ("/a", "/", true), ("/a", "/a/b", false)] { assert is_within(path, dir) == within }
+    assert below("/a/b/c", "/a") == "b/c" && below("/a/b", "/") == "a/b" && below("/a", "/a") == ""
+    assert hash_text(0) == "0000000000000000" && hash_text(0x0123_4567_89ab_cdef) == "0123456789abcdef" && hash_text(std.u64.MAX) == "ffffffffffffffff"
+}
+
+/// As in Rust, or every folder would be looked at again once.
+test "the hash of a listing" {
+    assert listing_hash([]) == -3750763034362895579
+    let film = Entry { name: "Dune é.mkv", path: "", is_dir: false, size: 4_000_000_001, mtime_ns: 1_700_000_000_123_456_789 }
+    assert listing_hash([film, Entry { name: "Extras", path: "", is_dir: true }]) == -3170653460418046395
+}
+
+test "the hash of OpenSubtitles" {
+    for (size, want) in [(0u64, 0u64), (7u64, 7u64), (8u64, 1012195045828461064u64), (4096u64, 9760249594094230796u64), (65535u64, 11843644407301990755u64), (65536u64, 15315405329625058694u64), (65537u64, 8372162709207297324u64), (131072u64, 13797675672063113334u64), (200003u64, 14665757746120038083u64)] {
+        let data: Vec<u8> = []
+        for i in 0..size { data.push((i % 251).to_u8()) }
+        provide { container.Source.Memory(data) } { assert hash_of(size)? == want }
+    }
+}
+
+test "what errors say" {
+    assert Error.Row { column: 28 }.message() == "database: bad value in column 28"
+    assert Error.Db { why: .Busy }.message().starts_with("database: ") && Error.Io { why: std.sys.io_of(std.os.ENOENT, "x") }.message().starts_with("io: ")
+}

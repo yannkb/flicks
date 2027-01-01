@@ -1,0 +1,9 @@
+/// Finds the films in folders and keeps what is known about them in tables. Ported from `crates/library`, whose rights
+/// stay with Anomaly.
+Package {
+    name: "library"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Scheduler, .Net, .Random]
+    ffi: Ffi { symbols: ["cl_*"] }
+    deps: [Dep { name: "container", source: .Path { path: "../container" }, caps: [] }, Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }, Dep { name: "metadata", source: .Path { path: "../metadata" }, caps: [], allow_ffi: true }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }]
+}

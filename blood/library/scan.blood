@@ -1,0 +1,285 @@
+/// The walk: a folder is listed, and looked at closer only if its listing isn't what it was. No link is followed, to a
+/// file or a folder.
+namespace library
+
+/// Deeper than any real library.
+priv const MAX_DEPTH: u64 = 64
+priv const EXTENSIONS: [str; 7] = ["mkv", "webm", "mp4", "m4v", "mov", "ts", "avi"]
+
+@derive(Copy, Eq, Show)
+pub struct ScanReport {
+    /// Folders listed.
+    pub listed: u32 = 0
+    /// Films opened, read and hashed.
+    pub opened: u32 = 0
+    pub added: u32 = 0
+    pub updated: u32 = 0
+    pub removed: u32 = 0
+    /// Files that can't be read. They aren't in the tables, and the next scan looks at their folder again.
+    pub failed: u32 = 0
+}
+
+/// `tmdb` is `metadata.Tmdb.from_env()`. Without it, films keep the names of their files. Pictures go to `artwork_dir`.
+pub struct Scanner { pub tmdb: Option<metadata.Tmdb>, pub artwork_dir: str }
+
+priv const UNSURE: str = "PRAGMA synchronous=normal"
+
+/// Scans a whole folder of the library: adds and changes files, and forgets those that are gone. Folders are read
+/// outside of transactions and each is one short write, so a scan needs a connection of its own, in WAL mode. If the
+/// power goes its last writes can be lost, which the next scan finds again; to be sure of each took 5 times as long.
+pub fn Scanner.scan(s: Scanner, mut db: bsqlite.Database, root: str) -> ScanReport needs { std.sys.Fs, std.sys.Clock, metadata.Web } fails { Error } {
+    run_plain(mut db, UNSURE)?
+    let real = real_path(root)?
+    let report = ScanReport {}
+    walk(mut db, real, real, 0, mut report)?
+    s.match_pending(mut db, [real])?
+    report
+}
+
+/// Scans only `dirs`, which `Watcher` gives, and what is under them. Those outside of `roots` are left out.
+pub fn Scanner.scan_changed(s: Scanner, mut db: bsqlite.Database, roots: [str], dirs: [str]) -> ScanReport needs { std.sys.Fs, std.sys.Clock, metadata.Web } fails { Error } {
+    run_plain(mut db, UNSURE)?
+    let real: Vec<str> = []
+    for r in roots { real.push(real_path(r)?) }
+    let report = ScanReport {}
+    for dir in dirs {
+        // The innermost, when a folder of the library is in another.
+        let root: Option<str> = .None
+        for r in real { if is_within(dir, r) && r.len() >= (if root is .Some(x) { x.len() } else { 0 }) { root = .Some(r.clone()) } }
+        if root is .Some(r) { walk(mut db, r, dir, 0, mut report)? }
+    }
+    s.match_pending(mut db, real)?
+    report
+}
+
+fn walk(mut db: bsqlite.Database, root: str, dir: str, depth: u64, mut report: ScanReport) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if depth > MAX_DEPTH { return }
+    // One that is watched can have become a link since the last scan.
+    let part = dir.clone()
+    while part != root && part.len() > 1 {
+        if (try std.sys.Fs.lstat(part)) is .Ok(s) && s.kind == .Symlink {
+            report.removed += remove_subtree(mut db, dir)?
+            return
+        }
+        part = folder_of(part)
+    }
+    let entries = match move try list(dir) {
+        .Ok(entries) => entries
+        .Err(why) => {
+            // When it is the folder of the library itself, a disk isn't there or the path is wrong: nothing is forgotten.
+            if dir == root { fail .Io { why } }
+            if why.kind == .NotFound { report.removed += remove_subtree(mut db, dir)? }
+            return
+        }
+    }
+    report.listed += 1
+    let hash = listing_hash(entries)
+    if dir_hash(mut db, dir)? != .Some(hash) {
+        let complete = sync_dir(mut db, root, dir, entries, mut report)?
+        let there: std.Set<str> = std.Set.new()
+        for e in entries { if e.is_dir { let _ = there.insert(e.path.clone()) } }
+        for gone in child_dirs(mut db, dir)? {
+            if !there.contains(gone) { report.removed += remove_subtree(mut db, gone)? }
+        }
+        if complete { set_dir_hash(mut db, dir, folder_of(dir), hash)? }
+    }
+    for e in entries { if e.is_dir { walk(mut db, root, e.path, depth + 1, mut report)? } }
+}
+
+/// A film that was read, to be written down.
+struct Found { path: str, mtime_ns: i64, probed: Probed, parsed: metadata.Parsed }
+
+/// Makes the tables say what is in a folder. False if one of its files can't be read.
+fn sync_dir(mut db: bsqlite.Database, root: str, dir: str, entries: [Entry], mut report: ScanReport) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let known = files_in(mut db, dir)?
+    let now = unix_now()
+    let found: Vec<Found> = []
+    let complete = true
+    for e in entries {
+        if e.is_dir { continue }
+        if (try known.get(e.path)) is .Ok(k) && k.size == to_int(e.size) && k.mtime_ns == e.mtime_ns { continue }
+        // Once more, since a link can have taken its place.
+        let Option.Some(real) = resolve(root, e.path) else { continue }
+        match move try std.sys.Fs.open(real, .Read) {
+            .Err(_) => {
+                report.failed += 1
+                complete = false
+            }
+            .Ok(fd) => {
+                defer std.sys.Fs.close_quiet(move fd)
+                report.opened += 1
+                match move try probe(fd, e.path) {
+                    .Ok(probed) => found.push(Found { path: e.path.clone(), mtime_ns: e.mtime_ns, probed, parsed: metadata.parse(below(e.path, root)) })
+                    .Err(_) => {
+                        report.failed += 1
+                        complete = false
+                    }
+                }
+            }
+        }
+    }
+    let listed: std.Set<str> = std.Set.new()
+    for e in entries { if !e.is_dir { let _ = listed.insert(e.path.clone()) } }
+    at_once(mut db, |d| {
+        // An upload or the owner may have changed the tables since the folder was listed: what is new must stay, and what
+        // was just deleted must not come back.
+        for x in known.entries() {
+            let (path, k) = (x.0.clone(), x.1)
+            if listed.contains(path) || is_file(path, .None) { continue }
+            if run(mut d, "DELETE FROM library_files WHERE id=?1 AND path=?2", [.Int(k.id), text(path)])? != 0 {
+                let _ = run(mut d, "DELETE FROM library_streams WHERE file_id=?1", [.Int(k.id)])?
+                report.removed += 1
+            }
+        }
+        for f in found {
+            if !is_file(f.path, .Some(f.probed.size)) {
+                complete = false
+                continue
+            }
+            let _ = upsert(mut d, NewFile { path: f.path.clone(), dir: dir.clone(), root: root.clone(), mtime_ns: f.mtime_ns, probed: f.probed.clone(), parsed: f.parsed.clone() }, now)?
+            if known.contains(f.path) { report.updated += 1 } else { report.added += 1 }
+        }
+    })?
+    complete
+}
+
+/// Whether there is a file, not a link, and of this size if one is given.
+fn is_file(path: str, size: Option<u64>) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(s) { s.kind == .File && s.len == (size ?? s.len) } else { false }
+}
+
+/// What a search of TMDB gave.
+struct Lookup { m: Option<metadata.Match>, details: metadata.Details }
+
+struct Settled { id: i64, m: Option<metadata.Match>, details: metadata.Details, episode: metadata.Episode, still: Option<str> }
+
+/// Asks TMDB about the files it wasn't asked about. When it doesn't answer, the rest waits for the next scan.
+fn Scanner.match_pending(s: Scanner, mut db: bsqlite.Database, roots: [str]) needs { std.sys.Fs, metadata.Web } fails { Error } {
+    let Option.Some(tmdb) = s.tmdb else { return }
+    let lookups: std.Map<str, Lookup> = std.Map.new()
+    let done: Vec<Settled> = []
+    let waiting: Vec<Pending> = []
+    for root in roots { for p in pending(mut db, root)? { waiting.push(p.clone()) } }
+    for p in waiting {
+        let Result.Ok(settled) = try s.look_up(tmdb, p, mut lookups) else { break }
+        done.push(settled)
+    }
+    at_once(mut db, |d| { for x in done { set_match(mut d, x.id, x.m, x.details, x.episode, x.still)? } })?
+}
+
+/// Each name is searched once.
+priv fn Scanner.look_up(s: Scanner, tmdb: metadata.Tmdb, p: Pending, mut lookups: std.Map<str, Lookup>) -> Settled needs { std.sys.Fs, metadata.Web } fails { metadata.Error } {
+    let key = "${metadata.normalize(p.parsed.title)}|${p.parsed.year}|${p.parsed.is_episode()}"
+    if !lookups.contains(key) {
+        let m = tmdb.find(p.parsed)?
+        let details = metadata.Details {}
+        if m is .Some(m) {
+            // Without them the file has its match all the same.
+            if (try tmdb.details(m)) is .Ok(d) { details = d }
+            s.keep_pictures(m, details)
+        }
+        let _ = lookups.insert(key.clone(), Lookup { m, details })
+    }
+    let Result.Ok(found) = try lookups.get(key) else { fail .NotFound }
+    let episode = metadata.Episode {}
+    let still: Option<str> = .None
+    if found.m is .Some(m) {
+        if p.parsed.season is .Some(season) && p.parsed.episode is .Some(number) {
+            episode = tmdb.episode(m.id, season, number)?
+            still = episode.still.clone()
+        } else { still = m.backdrop.clone() }
+    }
+    if still is .Some(path) { let _ = metadata.cache_artwork(s.artwork_dir, .Backdrop, path)? }
+    Settled { id: p.id, m: found.m.clone(), details: found.details.clone(), episode, still }
+}
+
+/// A picture that can't be had is asked for later, by who shows it.
+priv fn Scanner.keep_pictures(s: Scanner, m: metadata.Match, details: metadata.Details) needs { std.sys.Fs, metadata.Web } {
+    for x in [(metadata.ArtworkKind.Poster, m.poster.clone()), (.Backdrop, m.backdrop.clone()), (.LargeBackdrop, m.backdrop.clone()), (.Logo, details.logo.clone())] {
+        if x.1 is .Some(path) { let _ = try metadata.cache_artwork(s.artwork_dir, x.0, path) }
+    }
+}
+
+/// `path` without any links, if it is in this folder of the library. To ask each time a film is opened, not only when it
+/// is found.
+pub fn resolve(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let Result.Ok(real) = try real_path(path) else { return .None }
+    let Result.Ok(top) = try real_path(root) else { return .None }
+    if is_within(real, top) { .Some(real) } else { .None }
+}
+
+/// The path without links, written as the disk has it. `Fs.resolve` keeps the case it is given, and what changes in a
+/// folder that is watched comes with that of the disk.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let (real, kind) = try {
+        let real = std.sys.Fs.resolve(path)?
+        // `resolve` doesn't say when there is nothing there.
+        (real, std.sys.Fs.lstat(real)?.kind)
+    } catch { why => fail .Io { why } }
+    if std.os.target_os() != MACOS { return real }
+    // That knows folders only. The name of a file stays as it is given.
+    if kind == .Dir { return std.sys.pal_watch_darwin_canonical(real) ?? real }
+    let dir = folder_of(real)
+    let top = std.sys.pal_watch_darwin_canonical(dir) ?? dir
+    if top.ends_with("/") { "$top${real[1..]}" } else { "$top${real[dir.len()..]}" }
+}
+
+const MACOS: u8 = 1
+
+struct Entry { name: str, path: str, is_dir: bool, size: u64 = 0, mtime_ns: i64 = 0 }
+
+/// The films and folders in `dir`, by name, without hidden ones and links.
+fn list(dir: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Entry> = []
+    for e in std.sys.Fs.list_lossless(dir)?.entries {
+        if e.name.starts_with(".") { continue }
+        let path = if dir.ends_with("/") { "$dir${e.name}" } else { "$dir/${e.name}" }
+        if e.kind == .Dir {
+            out.push(Entry { name: e.name.clone(), path, is_dir: true })
+        } else if e.kind == .File && is_film(e.name) {
+            let Result.Ok(s) = try std.sys.Fs.lstat(path) else { continue }
+            out.push(Entry { name: e.name.clone(), path, is_dir: false, size: s.len, mtime_ns: std.num.max<i64>(s.modified.ns, 0) })
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+fn is_film(name: str) -> bool {
+    let extension = std.text.ascii_lower_str(extension_of(name))
+    EXTENSIONS.any({ x => x == extension })
+}
+
+/// What comes after the last dot of a name, unless it starts with that one.
+fn extension_of(path: str) -> str {
+    let name = if (try path.rfind("/")) is .Ok(at) { path[at + 1..] } else { path[0..] }
+    if (try name.rfind(".")) is .Ok(at) && at > 0 { name[at + 1..].clone() } else { "" }
+}
+
+/// The folder a path is in; empty for the top.
+fn folder_of(path: str) -> str {
+    let Result.Ok(at) = try path.rfind("/") else { return "" }
+    if at > 0 { path[0..at].clone() } else if path.len() > 1 { "/" } else { "" }
+}
+
+/// `path` as seen from `root`, which it is in.
+fn below(path: str, root: str) -> str { path[std.num.min<u64>(if root.ends_with("/") { root.len() } else { root.len() + 1 }, path.len())..].clone() }
+
+/// FNV-1a of names, kinds, sizes and times.
+fn listing_hash(entries: [Entry]) -> i64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for e in entries {
+        h = fnv(h, std.bytes.of_str(e.name))
+        h = fnv(h, [0, if e.is_dir { 1 } else { 0 }])
+        for n in [e.size, e.mtime_ns.cast_unsigned()] { for i in 0..8u64 { h = fnv(h, [(n >> (i * 8) & 0xff).to_u8()]) } }
+    }
+    h.cast_signed()
+}
+
+fn fnv(start: u64, bytes: [u8]) -> u64 {
+    let h = start
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    h
+}
+
+fn unix_now() -> i64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns, 0) / 1_000_000_000 }

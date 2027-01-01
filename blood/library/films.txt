@@ -1,0 +1,49 @@
+1|Bright.S01E02.mkv|1370|64d01e6385f29a9e|mkv|+1999|+hevc|+3840|+2160|+hdr10|Bright|-|+1|+2|-|-|-|-|-|-|-|-|-|-|-|-||false|tv
+  0@965 1000@1055 2000@1190 3000@1280 4294967295@1325
+2|Broadcast.webm|602|a31cef13e4ca4a1a|mkv|-|+vp9|+1280|+720|+hlg|Broadcast|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|opus|eng||2|true|false
+  
+3|Clip.mp4|1217|b2c34e6e43891751|mp4|+4000|+h264|+1280|+720|-|Clip|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  1000@52 3000@68
+4|Early.mov|1385|ceff46adf40ca457|mp4|+9000|+h264|+1280|+720|-|Early|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  2000@52 3666@68 5333@92 7000@100 8666@116
+5|Every frame.m4v|4309|7248c868b2749719|mp4|+120000|+h264|+1280|+720|-|Every frame|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  41@52 1041@244 2041@436 3041@628 4041@820
+6|Hlg.mp4|1207|37a78fe42403d743|mp4|+3000|+h264|+640|+360|+hlg|Hlg|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  600@52 1800@68
+7|Late 1999.mp4|1385|134f40d61370b859|mp4|+9000|+h264|+1280|+720|-|Late|+1999|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  0@52 1166@116
+8|Mastered.mp4|1221|6a5819998491da59|mp4|+3000|+h264|+3840|+2160|+hdr10|Mastered|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  600@52 1800@68
+9|Movie (2010).mkv|1149|69cf165ea4ee9a95|mkv|+5000|+h264|+1920|+1080|-|Movie|+2010|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|eng||6|true|false
+  subtitle|subrip|fre|Français|0|false|true
+  0@924 1000@969 2000@1014 3000@1059 4000@1104
+10|No cues.MKV|321|8c4d8e0dba54bba9|mkv|+60000|+vp9|+1280|+720|-|No cues|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  
+11|No picture.mkv|406|795701fbf7512b50|mkv|+0|-|-|-|-|No picture|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|flac|eng||1|false|true
+  subtitle|S_HDMV/PGS|jpn||0|true|false
+  
+12|No size.mkv|380|342bd8f6478a1246|mkv|+7|-|-|-|-|No size|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  3@335
+13|Odd.mp4|1162|ec76b4b815e6a9dc|mp4|+3000|+xyz|+0|+0|-|Odd|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  600@52 1800@68
+14|Old.avi|52|62605e5d156787a2|avi|-|-|-|-|-|Old|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  
+15|Stream.TS.avi|1128|45515ee94551634e|ts|-|-|-|-|-|Stream TS|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  
+16|Stream.ts|1128|45515ee94551634e|ts|-|-|-|-|-|Stream|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  
+17|Two films.mkv|821|2edb475f2d42a723|mkv|-|+vp9|+1280|+720|-|Two films|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  0@686 70000@731 4294967295@776
+18|Wide.mp4|1208|045e10bda439c386|mp4|+3000|+h264|+3840|+2160|+hdr10|Wide|-|-|-|-|-|-|-|-|-|-|-|-|-|-|-||false|movie
+  audio|aac|fra|Son|2|false|false
+  600@52 1800@68

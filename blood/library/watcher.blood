@@ -1,0 +1,102 @@
+/// Tells which folders of the library changed: FSEvents on macOS, inotify on Linux.
+///
+/// inotify takes one watch for each folder, and how many there can be has a limit (`fs.inotify.max_user_watches`). When
+/// it is reached this says so once, and all folders are given every `RESCAN_NS` instead.
+namespace library
+
+/// A change is told once nothing has come for this long...
+priv const QUIET_MS: u64 = 100
+/// ...or this long after the first, so that a long copy shows while it runs.
+priv const MAX_WAIT_NS: u64 = 500_000_000
+/// A folder that is as it was costs one listing.
+priv const RESCAN_NS: u64 = 30_000_000_000
+/// How often to look for a folder of the library that is gone: a disk can come back.
+priv const RETRY_MS: u64 = 1000
+
+pub linear struct Watcher {
+    priv watch: watch.Watch
+    priv roots: Vec<str>
+    priv limited: bool
+    /// The roots that may not be watched: one that is moved or removed stops being so, even if it is made again.
+    priv loose: Vec<str>
+    /// When all was last given because of the limit.
+    priv rescanned: u64
+}
+
+pub fn Watcher.start(roots: [str]) -> Watcher needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let real: Vec<str> = []
+    for r in roots { real.push(real_path(r)?) }
+    let config = watch.Config { ignore: [], coalesce_ms: QUIET_MS, gitignore: false }
+    let w = Watcher { watch: try { watch.Watch.open(move config)? } catch { why => fail .Io { why } }, roots: real.clone(), limited: false, loose: [], rescanned: std.sys.Clock.now() }
+    for r in real {
+        if w.watch.attach(r).is_some() { continue }
+        // FSEvents has no such limit.
+        if std.os.target_os() == MACOS {
+            Watcher.close(move w)
+            fail .Io { why: std.sys.io_of(std.os.ENOENT, "watch") }
+        }
+    }
+    w.note_limit()
+    move w
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { watch: inner, .. } = move w
+    watch.Watch.close(move inner)
+}
+
+/// The folders where something changed, without links, as `Scanner.scan_changed` wants them. Empty when nothing did for
+/// `wait_ms`, or sooner: call it again.
+pub fn Watcher.next(mut w: Watcher, wait_ms: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let dirs: std.Set<str> = std.Set.new()
+    let everything = w.attach_again()
+    let wait = wait_ms
+    if everything { wait = 0 }
+    if !w.loose.is_empty() { wait = std.num.min<u64>(wait, RETRY_MS) }
+    if w.limited { wait = std.num.min<u64>(wait, w.rescanned.saturating_add(RESCAN_NS).saturating_sub(std.sys.Clock.now()) / 1_000_000) }
+    let end: Option<u64> = .None
+    loop {
+        let events: Vec<watch.Event> = []
+        try { let _ = w.watch.next_batch(mut events, wait)? } catch { why => fail .Io { why } }
+        for e in events { let _ = dirs.insert(folder_of(e.path)) }
+        // Changes were lost, or a folder is somewhere else now: all has to be looked at.
+        let lost: Vec<watch.Overflow> = []
+        if w.watch.take_overflow(mut lost) > 0 {
+            everything = true
+            w.loose = w.roots.clone()
+        }
+        w.note_limit()
+        let now = std.sys.Clock.now()
+        if end is .None { end = .Some(now.saturating_add(MAX_WAIT_NS)) }
+        if events.is_empty() || now >= (end ?? now) { break }
+        wait = QUIET_MS
+    }
+    if w.limited && std.sys.Clock.now().saturating_sub(w.rescanned) >= RESCAN_NS { everything = true }
+    if everything {
+        w.rescanned = std.sys.Clock.now()
+        return w.roots.clone()
+    }
+    let out: Vec<str> = []
+    for d in dirs.items_view() { out.push(d.clone()) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Watches those that are there again. True if there is one: nothing was told of it for a while.
+priv fn Watcher.attach_again(mut w: Watcher) -> bool needs { std.sys.Fs } {
+    let loose = std.mem.take(mut w.loose)
+    let count = loose.len()
+    for r in loose {
+        // One that is still watched is left as it is.
+        let there = (try std.sys.Fs.stat(r)) is .Ok(s) && s.kind == .Dir
+        if !there || w.watch.attach(r) is .None { w.loose.push(r.clone()) }
+    }
+    w.loose.len() < count
+}
+
+priv fn Watcher.note_limit(mut w: Watcher) needs { std.sys.Stdio } {
+    // FSEvents has none.
+    if w.limited || std.os.target_os() == MACOS || w.watch.watch_errors() == 0 { return }
+    w.limited = true
+    std.sys.Stdio.eprintln("catalog watch: the OS watch limit is reached (raise fs.inotify.max_user_watches); rescanning the folders every ${RESCAN_NS / 1_000_000_000} s instead")
+}

@@ -1,0 +1,508 @@
+/// The tables of films and what is asked of them. One file is one item; a show is its episodes with the same `tmdb_id`,
+/// or the same title when TMDB doesn't know it.
+namespace library
+
+pub enum Error {
+    Io { why: std.sys.IoError }
+    Db { why: bsqlite.Error }
+    /// A row that this program can't have written.
+    Row { column: u64 }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { why } => "io: $why"
+        .Db { why } => "database: $why"
+        .Row { column } => "database: bad value in column $column"
+    }
+}
+
+/// How long to wait for another connection.
+priv const BUSY_NS: u64 = 5_000_000_000
+
+/// A connection to the file at `path`, which is made if there is none. The engine fails at once when another connection
+/// opens or writes, where SQLite waits.
+pub fn open_tables(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now().saturating_add(BUSY_NS)
+    loop {
+        match move try bsqlite.Database.open_writer(path, "") {
+            .Ok(db) => {
+                db.set_busy_timeout(std.time.nanos(BUSY_NS))
+                return move db
+            }
+            .Err(why) => if why != .Busy || std.sys.Clock.now() > end { fail .Db { why } }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+pub fn text(s: str) -> bsqlite.OwnedVal { .text(s) }
+
+pub fn text_or_null(s: Option<str>) -> bsqlite.OwnedVal { if s is .Some(s) { .text(s) } else { .Null } }
+
+/// Up to the largest number a column holds.
+pub fn number(n: u64) -> bsqlite.OwnedVal { .Int(to_int(n)) }
+
+pub fn number_or_null(n: Option<u64>) -> bsqlite.OwnedVal { if n is .Some(n) { number(n) } else { .Null } }
+
+fn small_or_null(n: Option<u16>) -> bsqlite.OwnedVal { if n is .Some(n) { .Int(n.to_i64()) } else { .Null } }
+
+fn to_int(n: u64) -> i64 { std.num.min<u64>(n, std.i64.MAX.to_u64()).to_i64() }
+
+pub fn run(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    try { db.exec_params(sql, values)? } catch { why => fail .Db { why } }
+}
+
+/// For statements without values, and those that change the tables.
+pub fn run_plain(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    try { let _ = db.exec(sql)? } catch { why => fail .Db { why } }
+}
+
+pub fn ask(mut db: bsqlite.Database, sql: str, values: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    try { db.query_params(sql, values)? } catch { why => fail .Db { why } }
+}
+
+/// All of `work` or nothing. `transaction_immediate` of the engine does the same, but takes the compiler minutes.
+@inline
+pub fn at_once<T>(mut db: bsqlite.Database, work: |mut bsqlite.Database| -> T from { work } fails E) -> T needs { std.sys.Fs } fails { Error, E } {
+    run_plain(mut db, "BEGIN IMMEDIATE")?
+    let done = false
+    defer { if !done && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+    let got = work(mut db)?
+    run_plain(mut db, "COMMIT")?
+    done = true
+    got
+}
+
+pub fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { Error } {
+    if rows.cell(row, column) is .Some(v) && v.as_str() is .Some(s) { s } else { fail .Row { column } }
+}
+
+pub fn text_if_any(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> fails { Error } {
+    if rows.cell(row, column) is .Some(.Null) { .None } else { .Some(text_at(rows, row, column)?) }
+}
+
+pub fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { Error } {
+    if rows.cell(row, column) is .Some(.Int(n)) { n } else { fail .Row { column } }
+}
+
+/// `.None` as well for one below 0 or above `most`.
+fn number_if_any(rows: bsqlite.RowSet, row: u64, column: u64, most: u64) -> Option<u64> fails { Error } {
+    if rows.cell(row, column) is .Some(.Null) { return .None }
+    let n = int_at(rows, row, column)?
+    if n >= 0 && n.to_u64() <= most { .Some(n.to_u64()) } else { .None }
+}
+
+fn small_if_any(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<u16> fails { Error } {
+    if number_if_any(rows, row, column, 65535)? is .Some(n) { .Some(n.to_u16()) } else { .None }
+}
+
+// ---------------------------------------------------------------- tables
+
+priv const TABLES: [str; 7] = [
+    "CREATE TABLE IF NOT EXISTS library_dirs (path TEXT PRIMARY KEY, parent TEXT NOT NULL, hash INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS library_dirs_parent ON library_dirs(parent)",
+    "CREATE TABLE IF NOT EXISTS library_files (
+            id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL UNIQUE,
+            dir TEXT NOT NULL,
+            root TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            oshash TEXT NOT NULL,
+            container TEXT NOT NULL,
+            duration_ms INTEGER,
+            video_codec TEXT,
+            width INTEGER,
+            height INTEGER,
+            hdr TEXT,
+            keyframes BLOB NOT NULL,
+            title TEXT NOT NULL,
+            year INTEGER,
+            season INTEGER,
+            episode INTEGER,
+            episode_end INTEGER,
+            edition TEXT,
+            matched INTEGER NOT NULL DEFAULT 0,
+            tmdb_id INTEGER,
+            tmdb_media TEXT,
+            tmdb_title TEXT,
+            tmdb_year INTEGER,
+            poster TEXT,
+            backdrop TEXT,
+            added_at INTEGER NOT NULL
+        )",
+    "CREATE INDEX IF NOT EXISTS library_files_dir ON library_files(dir)",
+    "CREATE INDEX IF NOT EXISTS library_files_root ON library_files(root)",
+    "CREATE INDEX IF NOT EXISTS library_files_oshash ON library_files(oshash)",
+    "CREATE INDEX IF NOT EXISTS library_files_added ON library_files(added_at)",
+]
+
+priv const STREAMS: str = "CREATE TABLE IF NOT EXISTS library_streams (
+            file_id INTEGER NOT NULL,
+            idx INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            codec TEXT NOT NULL,
+            language TEXT NOT NULL,
+            title TEXT NOT NULL,
+            channels INTEGER NOT NULL,
+            is_default INTEGER NOT NULL,
+            forced INTEGER NOT NULL,
+            PRIMARY KEY (file_id, idx)
+        )"
+
+/// Makes the tables that aren't there. To run at every start. A later change adds steps here and changes none.
+pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    for sql in TABLES { run_plain(mut db, sql)? }
+    run_plain(mut db, STREAMS)?
+    if !has_column(mut db, "still")? {
+        at_once(mut db, |d| {
+            run_plain(mut d, "ALTER TABLE library_files ADD COLUMN still TEXT")?
+            run_plain(mut d, "UPDATE library_files SET still=backdrop WHERE backdrop LIKE 'still-%' OR tmdb_media='movie'")?
+            run_plain(mut d, "UPDATE library_files SET matched=0 WHERE tmdb_media='tv'")?
+        })?
+    }
+    if !has_column(mut db, "logo")? {
+        at_once(mut db, |d| {
+            for column in ["overview", "logo", "episode_title", "episode_overview"] { run_plain(mut d, "ALTER TABLE library_files ADD COLUMN $column TEXT")? }
+            // Those that were found are looked up once more, for what is new and larger pictures.
+            run_plain(mut d, "UPDATE library_files SET matched=0 WHERE tmdb_id IS NOT NULL")?
+        })?
+    }
+    at_once(mut db, |d| {
+        for column in [("category", "TEXT"), ("tags", "TEXT DEFAULT '[]'"), ("manual_override", "INTEGER NOT NULL DEFAULT 0"), ("media_type", "TEXT")] {
+            if !has_column(mut d, column.0)? { run_plain(mut d, "ALTER TABLE library_files ADD COLUMN ${column.0} ${column.1}")? }
+        }
+    })?
+}
+
+fn has_column(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "PRAGMA table_info(library_files)", [])?
+    for i in 0..rows.len() { if text_at(rows, i, 1)? == name { return true } }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamKind { Audio, Subtitle }
+
+pub fn StreamKind.name(k: StreamKind) -> str { match k { .Audio => "audio", .Subtitle => "subtitle" } }
+
+@derive(Eq, Show)
+pub struct Stream {
+    pub kind: StreamKind
+    pub codec: str
+    pub language: str
+    pub title: str
+    /// 0 for subtitles.
+    pub channels: u32
+    pub default: bool
+    pub forced: bool
+}
+
+/// Where the first picture track can be played from, at most once a second. `offset` is where to start to read: the bytes
+/// of the frame in an MP4, the start of its cluster in Matroska.
+@derive(Copy, Eq, Show)
+pub struct Keyframe { pub time_ms: u32, pub offset: u64 }
+
+/// A file. `title`, `year` and `poster` are TMDB's if it knows it.
+@derive(Eq, Show)
+pub struct Item {
+    pub id: i64
+    pub path: str
+    /// The folder of the library it was found under.
+    pub root: str
+    pub size: u64
+    /// 16 hex digits.
+    pub oshash: str
+    pub container: str
+    pub duration_ms: Option<u64>
+    pub video_codec: Option<str>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    /// `hdr10` or `hlg`.
+    pub hdr: Option<str>
+    pub title: str
+    pub year: Option<u16>
+    pub season: Option<u16>
+    pub episode: Option<u16>
+    pub episode_end: Option<u16>
+    pub edition: Option<str>
+    pub tmdb_id: Option<u64>
+    /// `movie` or `tv` if TMDB knows it.
+    pub tmdb_media: Option<str>
+    /// Paths of pictures at TMDB, for `metadata.cache_artwork`. A backdrop can be a `still-*.jpg` made here.
+    pub poster: Option<str>
+    pub backdrop: Option<str>
+    /// The picture of this episode or film: TMDB's, or else one made from it.
+    pub still: Option<str>
+    pub overview: Option<str>
+    /// The title as a picture at TMDB (`.png`).
+    pub logo: Option<str>
+    pub episode_title: Option<str>
+    pub episode_overview: Option<str>
+    pub category: Option<str>
+    pub tags: Vec<str>
+    pub manual_override: bool
+    pub media_type: str
+    pub added_at: i64
+}
+
+/// What `item_at` reads, `library_files` being `f`.
+pub const ITEM_COLUMNS: str = "f.id, f.path, f.root, f.size, f.oshash, f.container, f.duration_ms, f.video_codec, f.width, f.height, f.hdr,
+    COALESCE(f.tmdb_title, f.title), COALESCE(f.tmdb_year, f.year), f.season, f.episode, f.episode_end, f.edition,
+    f.tmdb_id, f.tmdb_media, f.poster, f.backdrop, f.added_at, f.still, f.overview, f.logo, f.episode_title, f.episode_overview,
+    f.category, f.tags, f.manual_override, COALESCE(f.media_type, f.tmdb_media, CASE WHEN f.season IS NOT NULL OR f.episode IS NOT NULL THEN 'tv' ELSE 'movie' END)"
+
+/// How many columns that is. What a query asks for besides comes after them.
+pub const ITEM_WIDTH: u64 = 31
+
+pub fn item_at(rows: bsqlite.RowSet, row: u64) -> Item fails { Error } {
+    let u32_max: u64 = 0xffff_ffff
+    let width = number_if_any(rows, row, 8, u32_max)?
+    let height = number_if_any(rows, row, 9, u32_max)?
+    Item {
+        id: int_at(rows, row, 0)?
+        path: text_at(rows, row, 1)?
+        root: text_at(rows, row, 2)?
+        size: std.num.max<i64>(int_at(rows, row, 3)?, 0).to_u64()
+        oshash: text_at(rows, row, 4)?
+        container: text_at(rows, row, 5)?
+        duration_ms: number_if_any(rows, row, 6, std.u64.MAX)?
+        video_codec: text_if_any(rows, row, 7)?
+        width: if width is .Some(n) { .Some(n.to_u32()) } else { .None }
+        height: if height is .Some(n) { .Some(n.to_u32()) } else { .None }
+        hdr: text_if_any(rows, row, 10)?
+        title: text_at(rows, row, 11)?
+        year: small_if_any(rows, row, 12)?
+        season: small_if_any(rows, row, 13)?
+        episode: small_if_any(rows, row, 14)?
+        episode_end: small_if_any(rows, row, 15)?
+        edition: text_if_any(rows, row, 16)?
+        tmdb_id: number_if_any(rows, row, 17, std.u64.MAX)?
+        tmdb_media: text_if_any(rows, row, 18)?
+        poster: text_if_any(rows, row, 19)?
+        backdrop: text_if_any(rows, row, 20)?
+        added_at: int_at(rows, row, 21)?
+        still: text_if_any(rows, row, 22)?
+        overview: text_if_any(rows, row, 23)?
+        logo: text_if_any(rows, row, 24)?
+        episode_title: text_if_any(rows, row, 25)?
+        episode_overview: text_if_any(rows, row, 26)?
+        category: text_if_any(rows, row, 27)?
+        tags: tags_of(text_if_any(rows, row, 28)? ?? "[]")?
+        manual_override: int_at(rows, row, 29)? != 0
+        media_type: text_at(rows, row, 30)?
+    }
+}
+
+fn tags_of(json: str) -> Vec<str> fails { Error } {
+    let Result.Ok(.List { items }) = try std.json.decode_value_bytes(std.bytes.of_str(json), 127) else { fail .Row { column: 28 } }
+    let tags: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else { fail .Row { column: 28 } }
+        tags.push(value.clone())
+    }
+    tags
+}
+
+pub fn item(mut db: bsqlite.Database, id: i64) -> Option<Item> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT $ITEM_COLUMNS FROM library_files f WHERE f.id = ?1", [.Int(id)])?
+    if rows.is_empty() { .None } else { .Some(item_at(rows, 0)?) }
+}
+
+/// The sound and subtitles of a file, in its order.
+pub fn streams(mut db: bsqlite.Database, id: i64) -> Vec<Stream> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT kind, codec, language, title, channels, is_default, forced FROM library_streams WHERE file_id = ?1 ORDER BY idx", [.Int(id)])?
+    let out: Vec<Stream> = []
+    for r in 0..rows.len() {
+        out.push(Stream {
+            kind: if text_at(rows, r, 0)? == "audio" { .Audio } else { .Subtitle }
+            codec: text_at(rows, r, 1)?
+            language: text_at(rows, r, 2)?
+            title: text_at(rows, r, 3)?
+            channels: (number_if_any(rows, r, 4, 0xffff_ffff)? ?? 0).to_u32()
+            default: int_at(rows, r, 5)? != 0
+            forced: int_at(rows, r, 6)? != 0
+        })
+    }
+    out
+}
+
+/// By time.
+pub fn keyframes(mut db: bsqlite.Database, id: i64) -> Vec<Keyframe> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT keyframes FROM library_files WHERE id = ?1", [.Int(id)])?
+    let out: Vec<Keyframe> = []
+    if rows.is_empty() { return out }
+    let Option.Some(.Blob(b)) = rows.cell(0, 0) else { fail .Row { column: 0 } }
+    for i in 0..b.len() / KEY_BYTES { out.push(Keyframe { time_ms: little(b, i * KEY_BYTES, 4).to_u32(), offset: little(b, i * KEY_BYTES + 4, 8) }) }
+    out
+}
+
+/// 4 bytes of time and 8 of place.
+priv const KEY_BYTES: u64 = 12
+
+fn encode_keyframes(keys: [Keyframe]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(keys.len() * KEY_BYTES)
+    for k in keys {
+        for i in 0..4u64 { out.push((k.time_ms.to_u64() >> (i * 8) & 0xff).to_u8()) }
+        for i in 0..8u64 { out.push((k.offset >> (i * 8) & 0xff).to_u8()) }
+    }
+    out
+}
+
+/// `count` bytes from `at` on as a number, the lowest first.
+fn little(b: [u8], at: u64, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count { n |= b[at + i].to_u64() << (i * 8) }
+    n
+}
+
+/// Forgets what is under none of these folders.
+pub fn retain_roots(mut db: bsqlite.Database, roots: [str]) needs { std.sys.Fs } fails { Error } {
+    let roots = [plain_path(r) for r in roots]
+    at_once(mut db, |d| {
+        let files = ask(mut d, "SELECT id, root FROM library_files", [])?
+        for i in 0..files.len() {
+            let root = text_at(files, i, 1)?
+            if !roots.any({ r => r == root }) { delete_file(mut d, int_at(files, i, 0)?)? }
+        }
+        let dirs = ask(mut d, "SELECT path FROM library_dirs", [])?
+        for i in 0..dirs.len() {
+            let dir = text_at(dirs, i, 0)?
+            if !roots.any({ r => is_within(dir, r) }) { let _ = run(mut d, "DELETE FROM library_dirs WHERE path = ?1", [text(dir)])? }
+        }
+    })?
+}
+
+/// Without what says nothing in it, as the tables have it: `/a//b/./` is `/a/b`.
+fn plain_path(path: str) -> str {
+    let out = ""
+    for part in path.split("/") { if !part.is_empty() && part != "." { out.push("/$part") } }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// Whether `path` is this folder or in it.
+pub fn is_within(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir } else { "$dir/" }) }
+
+fn delete_file(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "DELETE FROM library_streams WHERE file_id = ?1", [.Int(id)])?
+    let _ = run(mut db, "DELETE FROM library_files WHERE id = ?1", [.Int(id)])?
+}
+
+// ---------------------------------------------------------------- for the scanner
+
+/// A file to write down.
+struct NewFile { path: str, dir: str, root: str, mtime_ns: i64, probed: Probed, parsed: metadata.Parsed }
+
+priv const UPSERT: str = "INSERT INTO library_files (path, dir, root, size, mtime_ns, oshash, container, duration_ms, video_codec,
+             width, height, hdr, keyframes, title, year, season, episode, episode_end, edition, added_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+         ON CONFLICT(path) DO UPDATE SET
+             dir = excluded.dir, root = excluded.root, size = excluded.size, mtime_ns = excluded.mtime_ns,
+             oshash = excluded.oshash, container = excluded.container, duration_ms = excluded.duration_ms,
+             video_codec = excluded.video_codec, width = excluded.width, height = excluded.height,
+             hdr = excluded.hdr, keyframes = excluded.keyframes,
+             backdrop = CASE WHEN manual_override=0 AND oshash != excluded.oshash AND backdrop LIKE 'still-%'
+                 THEN NULL ELSE backdrop END,
+             still = CASE WHEN manual_override=0 AND oshash != excluded.oshash AND still LIKE 'still-%'
+                 THEN NULL ELSE still END
+         RETURNING id"
+
+/// Adds a file or changes what is known of it. Its names stay as they are, since someone may have put them right.
+fn upsert(mut db: bsqlite.Database, f: NewFile, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let (codec, width, height, hdr) = (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null)
+    if f.probed.video is .Some(v) {
+        codec = text(v.codec)
+        width = .Int(v.width.to_i64())
+        height = .Int(v.height.to_i64())
+        hdr = text_or_null(v.hdr)
+    }
+    let values: Vec<bsqlite.OwnedVal> = [text(f.path), text(f.dir), text(f.root), number(f.probed.size), .Int(f.mtime_ns), text(hash_text(f.probed.oshash)), text(f.probed.container), number_or_null(f.probed.duration_ms), codec, width, height, hdr, .Blob(encode_keyframes(f.probed.keyframes)), text(f.parsed.title), small_or_null(f.parsed.year), small_or_null(f.parsed.season), small_or_null(f.parsed.episode), small_or_null(f.parsed.episode_end), text_or_null(f.parsed.edition), .Int(now)]
+    let rows = try { db.returning_params(UPSERT, values)? } catch { why => fail .Db { why } }
+    let id = int_at(rows, 0, 0)?
+    let _ = run(mut db, "DELETE FROM library_streams WHERE file_id = ?1", [.Int(id)])?
+    let idx: i64 = 0
+    for s in f.probed.streams {
+        let _ = run(mut db, "INSERT INTO library_streams (file_id, idx, kind, codec, language, title, channels, is_default, forced) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [.Int(id), .Int(idx), text(s.kind.name()), text(s.codec), text(s.language), text(s.title), .Int(s.channels.to_i64()), .bool(s.default), .bool(s.forced)])?
+        idx += 1
+    }
+    id
+}
+
+fn hash_text(h: u64) -> str {
+    let out = ""
+    for i in 0..16u64 { out.push("0123456789abcdef"[(h >> (60 - i * 4)) & 15..((h >> (60 - i * 4)) & 15) + 1]) }
+    out
+}
+
+/// What is known of a file.
+@derive(Copy)
+struct Known { id: i64, size: i64, mtime_ns: i64 }
+
+/// The files right in `dir`, by path.
+fn files_in(mut db: bsqlite.Database, dir: str) -> std.Map<str, Known> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT path, id, size, mtime_ns FROM library_files WHERE dir = ?1", [text(dir)])?
+    let out: std.Map<str, Known> = std.Map.new()
+    for r in 0..rows.len() { let _ = out.insert(text_at(rows, r, 0)?, Known { id: int_at(rows, r, 1)?, size: int_at(rows, r, 2)?, mtime_ns: int_at(rows, r, 3)? }) }
+    out
+}
+
+fn dir_hash(mut db: bsqlite.Database, dir: str) -> Option<i64> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT hash FROM library_dirs WHERE path = ?1", [text(dir)])?
+    if rows.is_empty() { .None } else { .Some(int_at(rows, 0, 0)?) }
+}
+
+fn set_dir_hash(mut db: bsqlite.Database, dir: str, parent: str, hash: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = run(mut db, "INSERT INTO library_dirs (path, parent, hash) VALUES (?1, ?2, ?3) ON CONFLICT(path) DO UPDATE SET parent = excluded.parent, hash = excluded.hash", [text(dir), text(parent), .Int(hash)])?
+}
+
+fn child_dirs(mut db: bsqlite.Database, dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT path FROM library_dirs WHERE parent = ?1", [text(dir)])?
+    let out: Vec<str> = []
+    for r in 0..rows.len() { out.push(text_at(rows, r, 0)?) }
+    out
+}
+
+/// Forgets `dir` and all under it, and says how many files that was. Paths under it sort between `dir/` and `dir0`, so
+/// the indexes find them.
+fn remove_subtree(mut db: bsqlite.Database, dir: str) -> u32 needs { std.sys.Fs } fails { Error } {
+    let range: Vec<bsqlite.OwnedVal> = [text(dir), text("$dir/"), text("${dir}0")]
+    let rows = ask(mut db, "SELECT id FROM library_files WHERE dir = ?1 OR (dir >= ?2 AND dir < ?3)", range)?
+    for r in 0..rows.len() { delete_file(mut db, int_at(rows, r, 0)?)? }
+    let _ = run(mut db, "DELETE FROM library_dirs WHERE path = ?1 OR (path >= ?2 AND path < ?3)", range)?
+    rows.len().to_u32()
+}
+
+/// A file that TMDB wasn't asked about yet.
+struct Pending { id: i64, parsed: metadata.Parsed }
+
+fn pending(mut db: bsqlite.Database, root: str) -> Vec<Pending> needs { std.sys.Fs } fails { Error } {
+    let rows = ask(mut db, "SELECT id, title, year, season, episode, episode_end, edition FROM library_files WHERE manual_override=0 AND matched = 0 AND root = ?1", [text(root)])?
+    let out: Vec<Pending> = []
+    for r in 0..rows.len() {
+        out.push(Pending {
+            id: int_at(rows, r, 0)?
+            parsed: metadata.Parsed { title: text_at(rows, r, 1)?, year: small_if_any(rows, r, 2)?, season: small_if_any(rows, r, 3)?, episode: small_if_any(rows, r, 4)?, episode_end: small_if_any(rows, r, 5)?, edition: text_if_any(rows, r, 6)? }
+        })
+    }
+    out
+}
+
+/// Writes down what TMDB said: `.None` if it has nothing by that name. Without a `still` of its own, a file keeps the one
+/// made here.
+pub fn set_match(mut db: bsqlite.Database, id: i64, m: Option<metadata.Match>, details: metadata.Details, episode: metadata.Episode, still: Option<str>) needs { std.sys.Fs } fails { Error } {
+    let (tmdb, media, title, year, poster, backdrop) = (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null)
+    if m is .Some(m) {
+        tmdb = number(m.id)
+        media = text(m.media.name())
+        title = text(m.title)
+        year = small_or_null(m.year)
+        poster = text_or_null(m.poster)
+        backdrop = text_or_null(m.backdrop)
+    }
+    let _ = run(mut db, "UPDATE library_files SET matched = 1, tmdb_id = ?2, tmdb_media = ?3, tmdb_title = ?4, tmdb_year = ?5,
+             poster = ?6, backdrop = ?7, still = COALESCE(?8, still), overview = ?9, logo = ?10,
+             episode_title = ?11, episode_overview = ?12 WHERE id = ?1 AND manual_override=0", [.Int(id), tmdb, media, title, year, poster, backdrop, text_or_null(still), text_or_null(details.overview), text_or_null(details.logo), text_or_null(episode.title), text_or_null(episode.overview)])?
+}

@@ -1,0 +1,105 @@
+/// The other half is `crates/library/examples/library.rs`; `folders.py` runs both.
+namespace compare.library
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn fnv(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    h
+}
+
+/// An answer for every address, which depends on nothing but the address.
+layer Answers: metadata.Web needs { std.sys.Stdio } {
+    fn get(url: str) -> Vec<u8> fails { metadata.Error } {
+        say("asked $url")
+        let h = fnv(url) >> 8
+        if url.contains("image.tmdb.org") {
+            if h % 12 == 0 { fail .NotFound }
+            if h % 12 == 1 { return std.bytes.of_str("junk") }
+            return if url.contains("/w500/") { [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0] } else { [0xff, 0xd8, 0xff, 1] }
+        }
+        if h % 60 == 0 { fail .Http { why: "503" } }
+        std.bytes.of_str(page(url, h)?)
+    }
+}
+
+fn page(url: str, h: u64) -> str fails { metadata.Error } {
+    if url.contains("/episode/") {
+        if h % 5 == 0 { fail .NotFound }
+        return if h % 5 == 1 { "{}" } else { "{\"still_path\":\"/e${h % 40}.jpg\",\"name\":\"Part ${h % 5}\",\"overview\":\"What happens in $h.\"}" }
+    }
+    if url.contains("/search/") {
+        let after = url.split("query=")
+        let name = if after.len() > 1 { after[1].split("&")[0].replace("%20", " ").replace("+", " ") } else { "" }
+        let year = 1990 + h % 35
+        if h % 6 == 0 { return "{\"results\":[]}" }
+        let backdrop = if h % 6 == 1 { "null" } else { "\"/b${h % 30}.jpg\"" }
+        return "{\"results\":[{\"id\":${h % 90 + 1},\"title\":\"$name\",\"name\":\"$name\",\"release_date\":\"$year-01-02\",\"first_air_date\":\"$year-01-02\",\"poster_path\":\"/p${h % 30}.jpg\",\"backdrop_path\":$backdrop}]}"
+    }
+    if h % 4 == 0 { fail .NotFound }
+    "{\"overview\":\"About $h\",\"images\":{\"logos\":[{\"file_path\":\"/l${h % 9}.png\",\"iso_639_1\":\"en\"}]}}"
+}
+
+fn report(r: Result<library.ScanReport, library.Error>) needs { std.sys.Stdio } {
+    match r {
+        .Ok(r) => say("listed ${r.listed} opened ${r.opened} added ${r.added} updated ${r.updated} removed ${r.removed} failed ${r.failed}")
+        .Err(_) => say("error")
+    }
+}
+
+fn o(s: Option<str>) -> str { if s is .Some(s) { "+$s" } else { "-" } }
+
+fn n(v: Option<u64>) -> str { if v is .Some(v) { "+$v" } else { "-" } }
+
+fn w(v: Option<u32>) -> str { if v is .Some(v) { "+$v" } else { "-" } }
+
+fn small(v: Option<u16>) -> str { if v is .Some(v) { "+$v" } else { "-" } }
+
+fn show(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs, std.sys.Stdio } fails { library.Error } {
+    let Result.Ok(it) = try library.item(mut db, id) else { return say("$id error") }
+    let Option.Some(i) = it else { return }
+    let first = "${i.id}|${i.path}|${i.root}|${i.size}|${i.oshash}|${i.container}|${n(i.duration_ms)}|${o(i.video_codec)}|${w(i.width)}|${w(i.height)}|${o(i.hdr)}|${i.title}|${small(i.year)}|${small(i.season)}|${small(i.episode)}|${small(i.episode_end)}|${o(i.edition)}"
+    say("$first|${n(i.tmdb_id)}|${o(i.tmdb_media)}|${o(i.poster)}|${o(i.backdrop)}|${o(i.still)}|${o(i.overview)}|${o(i.logo)}|${o(i.episode_title)}|${o(i.episode_overview)}|${o(i.category)}|${std.text.join(i.tags, ",")}|${i.manual_override}|${i.media_type}")
+    for s in library.streams(mut db, id)? { say("  ${s.kind.name()}|${s.codec}|${s.language}|${s.title}|${s.channels}|${s.default}|${s.forced}") }
+    let keys: Vec<str> = []
+    for k in library.keyframes(mut db, id)? { keys.push("${k.time_ms}@${k.offset}") }
+    say("  ${std.text.join(keys, " ")}")
+}
+
+fn number(s: str) -> u64 {
+    let n: Option<u64> = try std.text.parse_u64(s)
+    n ?? 0
+}
+
+fn obey(mut db: bsqlite.Database, art: str, c: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, metadata.Web } fails { library.Error } {
+    let plain = library.Scanner { tmdb: .None, artwork_dir: art.clone() }
+    match c[0] {
+        "migrate" => say(if (try library.migrate(mut db)).is_ok() { "ok" } else { "error" })
+        "scan" => report(try plain.scan(mut db, c[1]))
+        "match" => report(try library.Scanner { tmdb: .Some(metadata.Tmdb { key: "k" }), artwork_dir: art.clone() }.scan(mut db, c[1]))
+        "changed" => {
+            let count = number(c[1])
+            report(try plain.scan_changed(mut db, c[2..2 + count], c[2 + count..]))
+        }
+        "retain" => say(if (try library.retain_roots(mut db, c[1..])).is_ok() { "ok" } else { "error" })
+        "resolve" => say(o(library.resolve(c[1], c[2])))
+        "items" => for id in 1..number(c[1]) { show(mut db, id.to_i64())? }
+        _ => say("?")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, library.Error } {
+    provide { std.sys.Host, Answers } {
+        let args = std.os.args()
+        let db = library.open_tables(args[0])?
+        defer bsqlite.Database.close(move db)
+        library.run_plain(mut db, "PRAGMA journal_mode=wal")?
+        // What to do is in a file here: `folders.py` gives Rust the same as its input.
+        for line in std.sys.Fs.read_text(args[2])?.lines() {
+            let c = line.split("\t")
+            say("> ${c[0]}")
+            obey(mut db, args[1], c)?
+        }
+    }
+}

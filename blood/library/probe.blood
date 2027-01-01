@@ -1,0 +1,129 @@
+/// What the head of a film says, and its hash. It is opened once, by the caller.
+namespace library
+
+struct Video { codec: str, width: u32, height: u32, hdr: Option<str> }
+
+pub struct Probed {
+    size: u64
+    oshash: u64
+    container: str
+    duration_ms: Option<u64> = .None
+    video: Option<Video> = .None
+    streams: Vec<Stream> = []
+    keyframes: Vec<Keyframe> = []
+}
+
+/// A place to start from every second is enough. A film where every frame is one would fill the tables.
+priv const KEY_GAP_MS: u64 = 1000
+
+priv const HASHED: u64 = 64 * 1024
+
+/// Reads an open file. The end of `name` tells which of the kinds without a mark of their own it can be.
+pub fn probe(fd: std.os.Fd, name: str) -> Probed needs { std.sys.Fs } fails { container.Error } {
+    let length = try { std.sys.Fs.stat_fd(fd)?.len } catch { why => fail container.Error.Io { message: "$why" } }
+    provide { container.Source.File(fd, length) } { probe_source(name)? }
+}
+
+/// Puts a file with these names into the tables, or changes what is known of it.
+pub fn Probed.insert(p: Probed, mut db: bsqlite.Database, root: str, path: str, mtime_ns: i64, parsed: metadata.Parsed) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    upsert(mut db, NewFile { path: path.clone(), dir: folder_of(path), root: root.clone(), mtime_ns, probed: p.clone(), parsed: parsed.clone() }, unix_now())?
+}
+
+fn probe_source(name: str) -> Probed needs { container.Source } fails { container.Error } {
+    let size = container.Source.size()
+    let oshash = hash_of(size)?
+    let magic = container.Source.read_at(0, 4)?
+    let extension = std.text.ascii_lower_str(extension_of(name))
+    let found = if magic == [0x1A, 0x45, 0xDF, 0xA3] {
+        of_mkv()?
+    } else if extension == "ts" || extension == "avi" {
+        // These are served as files. Nothing here says where they can be played from.
+        let head = container.Source.read_at(0, std.num.min<u64>(size, 1024))?
+        let is_avi = extension == "avi" && head.len() >= 12 && head[0..4] == std.bytes.of_str("RIFF") && head[8..12] == std.bytes.of_str("AVI ")
+        if !is_avi && !(container.mpeg.sniff(head) is .Some(.Transport { .. })) { fail container.Error.Invalid { message: "unrecognized media header" } }
+        Probed { size, oshash, container: if is_avi { "avi" } else { "ts" } }
+    } else {
+        of_mp4()?
+    }
+    found.size = size
+    found.oshash = oshash
+    found
+}
+
+/// The hash of OpenSubtitles: the size and every 8 bytes of the first and last 64 KiB, added up.
+fn hash_of(size: u64) -> u64 needs { container.Source } fails { container.Error } {
+    let n = std.num.min<u64>(size, HASHED)
+    let hash = size
+    for at in [0u64, size - n] {
+        let part = container.Source.read_at(at, n)?
+        for i in 0..n / 8 { hash = hash.wrapping_add(little(part, i * 8, 8)) }
+    }
+    hash
+}
+
+fn add_key(mut keys: Vec<Keyframe>, time_ms: u64, offset: u64) {
+    if !keys.is_empty() && time_ms < keys[keys.len() - 1].time_ms.to_u64() + KEY_GAP_MS { return }
+    keys.push(Keyframe { time_ms: std.num.min<u64>(time_ms, 0xffff_ffff).to_u32(), offset })
+}
+
+/// By how its light is coded.
+fn hdr_name(transfer: u64) -> Option<str> { match transfer { 16 => .Some("hdr10"), 18 => .Some("hlg"), _ => .None } }
+
+fn of_mkv() -> Probed needs { container.Source } fails { container.Error } {
+    let film = container.mkv.open()?
+    let out = Probed { size: 0, oshash: 0, container: "mkv" }
+    if film.duration_nanos() is .Some(d) { out.duration_ms = .Some(d / 1_000_000) }
+    let first: Option<u64> = film.tracks.find_index { t => t.kind == .Video }
+    if first is .Some(i) {
+        let t = film.tracks.view_of()[i]
+        if t.video is .Some(v) {
+            let transfer = if v.color is .Some(c) { c.transfer } else { Option<u64>.None }
+            out.video = .Some(Video { codec: t.codec.name(), width: v.width, height: v.height, hdr: if transfer is .Some(x) { hdr_name(x) } else { .None } })
+        }
+        // Only what the cues say: without them, all of the file would have to be read.
+        for k in film.cue_keyframes(i) { add_key(mut out.keyframes, std.num.max<i64>(k.pts_nanos, 0).to_u64() / 1_000_000, k.cluster) }
+    }
+    for t in film.tracks {
+        let kind = match t.kind { .Audio => StreamKind.Audio, .Subtitle => StreamKind.Subtitle, _ => continue }
+        let channels = if t.audio is .Some(a) && a.channels <= 0xffff_ffff { a.channels.to_u32() } else { 0 }
+        out.streams.push(Stream { kind, codec: t.codec.name(), language: t.language.clone(), title: t.name.clone(), channels, default: t.default, forced: t.forced })
+    }
+    out
+}
+
+fn millis(ticks: u64, timescale: u32) -> Option<u64> { if timescale == 0 { .None } else { .Some(ticks.saturating_mul(1000) / timescale.to_u64()) } }
+
+fn entry_name(e: container.mp4.Entry) -> str {
+    if e.codec is .Unknown { .. } { std.text.ascii_lower_str(e.format.text().trim()) } else { e.codec.name() }
+}
+
+fn of_mp4() -> Probed needs { container.Source } fails { container.Error } {
+    let film = container.mp4.open()?
+    let out = Probed { size: 0, oshash: 0, container: "mp4", duration_ms: millis(film.duration, film.timescale) }
+    if film.tracks.find_index({ t => t.kind == .Video }) is .Some(i) {
+        let t = film.tracks.view_of()[i]
+        if !t.entries.is_empty() {
+            let e = t.entries.view_of()[0]
+            let v = Video { codec: entry_name(e), width: t.width, height: t.height, hdr: .None }
+            if e.video is .Some(p) {
+                v.width = p.width.to_u32()
+                v.height = p.height.to_u32()
+                v.hdr = match p.color { .Some(.Nclx { transfer, .. }) => hdr_name(transfer.to_u64()), .Some(.Nclc { transfer, .. }) => hdr_name(transfer.to_u64()), _ => .None }
+                if v.hdr.is_none() && p.mastering.is_some() { v.hdr = .Some("hdr10") }
+            }
+            out.video = .Some(v)
+        }
+        for index in t.samples.starts() {
+            let Option.Some(s) = t.samples.get(index.to_u64()) else { continue }
+            let pts = s.pts.saturating_add(t.edit_offset)
+            add_key(mut out.keyframes, millis(std.num.max<i64>(pts, 0).to_u64(), t.timescale) ?? 0, s.offset)
+        }
+    }
+    for t in film.tracks {
+        let kind = match t.kind { .Audio => StreamKind.Audio, .Subtitle => StreamKind.Subtitle, _ => continue }
+        if t.entries.is_empty() { continue }
+        let channels = if t.entries[0].audio is .Some(a) { a.channels } else { 0 }
+        out.streams.push(Stream { kind, codec: entry_name(t.entries[0]), language: t.language.clone(), title: t.name.clone(), channels, default: false, forced: false })
+    }
+    out
+}
