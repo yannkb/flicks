@@ -174,7 +174,7 @@ priv fn Mp4.edit_end(m: Mp4, t: container.mp4.Track) -> Option<i64> fails { No }
 }
 
 /// Ticks in microseconds, rounded down.
-priv fn micros(ticks: i64, timescale: u32) -> i64 fails { No } {
+fn micros(ticks: i64, timescale: u32) -> i64 fails { No } {
     let w = ticks.unsigned_abs().mul_wide(1_000_000)
     let (n, rest) = std.u64.div_rem_wide(w, timescale.to_u64()) ?? fail BAD
     if n >= 1 << 63 { fail BAD }

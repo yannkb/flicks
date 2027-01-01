@@ -79,6 +79,8 @@ struct Did {
     settle: bool = false
     to: str = ""
     pad: u64 = 0
+    /// `from>to` in hex: what to change in a film.
+    swap: Vec<str> = []
     answer: Option<str> = .None
 }
 
@@ -177,7 +179,7 @@ fn Ran.shown(r: Ran, raw: [u8], encoded: bool) -> str {
         for h in USUAL { if !heads.contains(h) { code.push("\nno ${h[..h.find(":") ?? 0]}") } }
         if !heads.contains("date: -") { code.push("\nno date") }
         let text = match try std.text.from_utf8(body) { .Ok(t) => r.hide(if heads.contains("content-type: application/json") && (try std.json.decode_value_bytes(body, 127)) is .Ok(v) { sorted(v) } else { t }), .Err(_) => "\0" }
-        if encoded && code.starts_with("200") { text = "~" } else if text.contains("\0") || letters(text) > 6000 { text = "#${std.enc.hex_str(std.crypto.sha256(body)[0..8])} ${body.len()}" }
+        if encoded && code.starts_with("200") { text = "~" } else if text.contains("\0") || letters(text) > 60000 { text = "#${std.enc.hex_str(std.crypto.sha256(body)[0..8])} ${body.len()}" }
         out.push("$code\n\n$text")
     }
     std.text.join(out, "\n---\n")
@@ -241,6 +243,14 @@ fn Ran.go(mut r: Ran, s: State, port: u16, d: Did) -> Option<str> needs { World 
         "data" => r.data.insert(d.path.clone(), std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard) ?? [])
         "film" => {
             let film = r.data.lookup(d.body) ?? []
+            for x in d.swap {
+                let std.text.Pair { before: from, after: to } = std.text.split_once(x, ">")?
+                let (old, new): (Vec<u8>, Vec<u8>) = ([], [])
+                let _ = std.Vec.push_hex_decoded(mut old, from) ?? 0
+                let _ = std.Vec.push_hex_decoded(mut new, to) ?? 0
+                let at = std.bytes.find(film, 0, film.len(), old)
+                for i in 0..new.len() { film[at + i] = new[i] }
+            }
             if d.pad > 0 {
                 // Room that holds nothing: a box of MP4 or an element of Matroska.
                 if d.body.ends_with("4") {
@@ -344,7 +354,7 @@ test "everything as Rust answers it" {
                         if bad < 40 { std.sys.Stdio.eprintln("step $n: ${d.what} ${d.who} ${d.method} ${d.path} ${d.range ?? ""} ${d.body[..std.num.min<u64>(d.body.len(), 150)]}\n  wanted ${d.answer ?? ""}\n  got ${got ?? ""}") }
                     }
                 }
-                assert n > 800
+                assert n > 980
                 assert bad == 0
             })?
         }?
@@ -420,7 +430,7 @@ fn plane_of(v: [u16], more: u64) -> Plane { if more == 0 { .Small([x.to_u8() for
 
 test "pictures that were made up" {
     // Width, height, bits, whether the range is full, matrix, black lines above, below, left and right, the darkest light,
-    // how many more there are, and how many of 100 samples aren't black.
+    // how many more there are, and how many of 100 samples aren't black. Then the place of one that is lit in any case.
     for (numbers, want) in [
         ("64 36 8 0 1 0 0 0 0 40 180 100", "64x36 1fa4799f useful")
         ("64 36 10 0 1 0 0 0 0 40 180 100", "64x36 02892888 useful")
@@ -462,6 +472,24 @@ test "pictures that were made up" {
         ("160 96 8 1 1 0 0 0 0 20 200 70", "160x90 7c411d69 useful")
         ("160 96 8 1 1 0 0 0 0 20 200 25", "160x90 3019598d useful")
         ("160 96 8 1 1 0 0 0 0 13 36 100", "160x90 695e311c useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 18 2", "160x90 e35cb8d0 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 19 2", "160x90 e35cb8d0 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 20 2", "160x90 efd564e6 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 21 2", "160x90 efd564e6 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 22 2", "160x90 e35cb8d0 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 23 2", "160x90 efd564e6 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 137 2", "160x90 efd564e6 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 138 2", "160x90 e35cb8d0 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 139 2", "160x90 efd564e6 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 140 2", "160x90 e35cb8d0 useful")
+        ("160 100 8 1 1 6 0 0 0 40 1 100 141 2", "160x90 e35cb8d0 useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 11", "144x81 141f6790 useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 12", "144x81 a7c78df9 useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 13", "144x81 30ba70d3 useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 14", "144x81 3b280f4a useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 86", "144x81 c9927d7e useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 87", "144x81 141f6790 useful")
+        ("160 100 8 1 1 0 0 8 0 40 1 100 3 88", "144x81 141f6790 useful")
     ] {
         let c: Vec<u64> = []
         for x in numbers.split(" ") { c.push(std.text.parse_u64(x) ?? 0) }
@@ -470,7 +498,8 @@ test "pictures that were made up" {
         let light: Vec<u16> = []
         for y in 0..h {
             for x in 0..w {
-                let v = if y < c[5] || y + c[6] >= h || x < c[7] || x + c[8] >= w { (if c[3] == 1 { 0u64 } else { 16 }) + next(mut n) % 11 } else if next(mut n) % 100 >= c[11] { 0 } else { c[9] + next(mut n) % c[10] }
+                let lit = c.len() > 12 && x == c[12] && y == c[13]
+                let v = if !lit && (y < c[5] || y + c[6] >= h || x < c[7] || x + c[8] >= w) { (if c[3] == 1 { 0u64 } else { 16 }) + next(mut n) % 11 } else if next(mut n) % 100 >= c[11] { 0 } else { c[9] + next(mut n) % c[10] }
                 light.push((v << s | next(mut n) % (1 << s)).to_u16())
             }
         }
@@ -482,6 +511,15 @@ test "pictures that were made up" {
             .Err(why) => why.message().replace("unsupported: ", "")
         }
         assert "$numbers $got" == "$numbers $want"
+    }
+}
+
+test "pictures with too few samples" {
+    let of = [64u64 * 36, 32 * 18, 32 * 18]
+    for short in 0..3u64 {
+        let n: Vec<Vec<u8>> = [Vec.filled(of[i] - (if i == short { 1 } else { 0 }), 90) for i in 0..3u64]
+        let d = Decoded { width: 64, height: 36, bits: 8, planes: [.Small(n[0].clone()), .Small(n[1].clone()), .Small(n[2].clone())], full_range: false, matrix: 1 }
+        assert (try to_rgb(d)).is_err()
     }
 }
 
@@ -518,6 +556,13 @@ test "the header of a request" {
             }
         }
         assert parse_signed("$value extra") is .None
+        // One part that is too short or too long is enough.
+        let parts = value.split(" ")
+        for (i, text) in [(1u64, client.encode([2; 32])), (1, client.encode([2; 34])), (2, "000000000001800000000"), (3, client.encode([1; 15])), (3, client.encode([1; 17])), (4, client.encode([1; 63])), (4, client.encode([1; 65]))] {
+            let bad = parts.clone()
+            bad[i] = text.clone()
+            assert parse_signed(std.text.join(bad, " ")) is .None
+        }
         assert parse_signed(value.replace("1800000000", "1800000000 ")) is .None
         assert is_fresh(1000, 1060) && is_fresh(1060, 1000) && !is_fresh(1000, 1061) && !is_fresh(1061, 1000)
     }
@@ -702,7 +747,7 @@ test "command lines" {
         ("folder rm 3", "folder rm|3"), ("folder rm +3", "folder rm|+3"), ("folder ls", "folder ls"), ("user add bo --admin", "user add|bo|admin="), ("user --admin", "! unexpected option '--admin'."), ("user add --admin bo", "user add|bo|admin=")
         ("user ls", "user ls"), ("device ls", "device ls"), ("device rm 1", "device rm|1"), ("pair --user a --addr x:1 --addr=y:2 --admin", "pair|user=a|addr=x:1|addr=y:2|admin="), ("connect l", "connect|l"), ("ls --per-server", "ls|per-server=")
         ("get 5 --range 1-2 -o f", "get|5|range=1-2|out=f"), ("get -of 5 --range=1-2", "get|5|out=f|range=1-2"), ("get -o=f 5 --range=1-2 --server s", "get|5|out=f|range=1-2|server=s"), ("download 1 --server s", "download|1|server=s")
-        ("downloads", "downloads"), ("downloads rm 1", "downloads rm|1"), ("-h", "help"), ("folder add --help", "help"), ("--version", "version"), ("-V", "version"), ("serve -- -h", "! unexpected '-h'.")
+        ("downloads", "downloads"), ("downloads rm 1", "downloads rm|1"), ("-h", "help"), ("folder add --help", "help"), ("--version", "version"), ("-V", "version"), ("version", "version"), ("help", "help"), ("serve -- -h", "! unexpected '-h'.")
         ("nope", "! unknown command 'nope'."), ("folder", "! 'folder' needs another word."), ("folder nope", "! unknown command 'folder nope'."), ("folder add", "! 'folder add' needs a value."), ("user add a b", "! unexpected 'b'."), ("serve x", "! unexpected 'x'.")
         ("status -V", "! unexpected option '-V'."), ("status --name x", "! unexpected option '--name'."), ("pair --admin=1", "! unexpected option '--admin=1'."), ("pair --user", "! --user needs a value."), ("pair --user a --user b", "! --user can't be given twice.")
         ("folder rm x", "! 'x' is not an id."), ("folder rm -1", "! unexpected option '-1'."), ("device rm 9223372036854775808", "! '9223372036854775808' is not an id."), ("get 1", "! 'get' needs --range."), ("get x --range 0-1", "! 'x' is not an id."), ("downloads rm", "! 'downloads rm' needs a value.")
@@ -1042,6 +1087,61 @@ test "old pictures and uploads go" {
             s.uploads.expire(now + 1801 * SECOND)
             assert s.uploads.ids.with({ mut ids => ids.all({ x => x.is_empty() }) })
             assert std.sys.Fs.list("$dir/lib")?.len() == 3 + kept.len() + 1
+        }?
+    }
+}
+
+// ---------------------------------------------------------------- TMDB
+
+/// What TMDB says about one show, as in the test of the server in Rust.
+layer OneShow: metadata.Web {
+    fn get(url: str) -> Vec<u8> fails { metadata.Error } {
+        let show = r#"{"id":27,"name":"Correct Show","first_air_date":"2021-02-03","overview":"Series overview","poster_path":"/poster.jpg","backdrop_path":"/back.jpg","images":{"logos":[{"file_path":"/logo.png"}]}}"#
+        if url.ends_with(".jpg") { return [0xff, 0xd8, 0xff, 1] }
+        if url.ends_with(".png") { return [0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'] }
+        if url.contains("/search/tv?") && url.contains("query=Show%20%26%20Name") { return std.bytes.of_str("{\"results\":[$show]}") }
+        if url.contains("/search/") { return std.bytes.of_str("{\"results\":[]}") }
+        if url.contains("/tv/27/season/3/episode/5?") { return std.bytes.of_str(r#"{"name":"Pilot","overview":"Episode plot","still_path":"/still.jpg"}"#) }
+        if url.contains("/tv/27?") { return std.bytes.of_str(show) }
+        if url.contains("/tv/28?") { fail .Http { why: "503" } }
+        fail .NotFound
+    }
+}
+
+/// The status and the body of what an admin gets.
+fn told(s: State, method: str, path: str, query: Option<str>, body: str) -> (u16, str) needs { World } fails { library.Error } {
+    let r = s.manage(Head { method: method.clone(), target: "", path: "", query: query.clone() }, path, std.bytes.of_str(body))?
+    let out = (r.status, std.text.from_utf8_lossy(r.body))
+    Reply.drop(move r)
+    out
+}
+
+test "films get what TMDB says" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, client.Native, OneShow, platform.Mac, System } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            std.sys.Fs.make_dir_all("$dir/lib")?
+            let d = std.json.decode<Did>(std.text.from_utf8(std.sys.Fs.read("server/answers.txt")?)?.split("\n")[1])?
+            std.sys.Fs.write("$dir/lib/Wrong (2010).mp4", std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard)?)?
+            let s = State.open("$dir/data", 1, .Some("Den"), .None)?
+            defer State.close(move s)
+            s.tmdb = .None
+            assert told(s, "GET", "tmdb/search", .Some("q=a"), "")? == (503u16, "{\"error\":\"FLICKS_TMDB_KEY is not set on this server\"}")
+            s.tmdb = .Some(metadata.Tmdb { key: "test" })
+            assert told(s, "GET", "tmdb/search", .Some("q=Show+%26+Name&media=tv&year=2021"), "")? == (200u16, r#"{"results":[{"tmdb_id":27,"media":"tv","title":"Correct Show","year":2021,"overview":"Series overview","poster_url":"https://image.tmdb.org/t/p/w342/poster.jpg","backdrop_url":"https://image.tmdb.org/t/p/w780/back.jpg"}]}"#)
+            for (query, status) in [("q=x", 200u16), ("q=x&media=all&year=65535", 200), ("q=x&year=65536", 400), ("q=x&media=x", 400), ("q=x&", 400), ("=x", 400), ("media=tv", 400), ("q=+", 400)] { assert told(s, "GET", "tmdb/search", .Some(query.clone()), "")?.0 == status }
+            s.db.with({ mut db => add_folder(mut db, "$dir/lib")? })
+            let scanner = library.Scanner { tmdb: .None, artwork_dir: "$dir/data/artwork" }
+            s.db.with({ mut db => scanner.scan(mut db, "$dir/lib")? })
+            for (body, status) in [("{\"tmdb_id\":0,\"tmdb_media\":\"tv\"}", 400u16), ("{\"tmdb_id\":-1,\"tmdb_media\":\"tv\"}", 400), ("{\"tmdb_id\":27}", 400), ("{\"tmdb_id\":1,\"tmdb_media\":\"movie\"}", 404), ("{\"tmdb_id\":28,\"tmdb_media\":\"tv\"}", 502)] { assert told(s, "PATCH", "items/1", .None, body)?.0 == status }
+            let (status, text) = told(s, "PATCH", "items/1", .None, r#"{"tmdb_id":27,"tmdb_media":"tv","season":3,"episode":5,"category":"Anime","tags":["Subtitled","HD"]}"#)?
+            assert status == 200
+            for x in ["\"title\":\"Correct Show\"", "\"overview\":\"Series overview\"", "\"poster\":\"w342-poster.jpg\"", "\"backdrop\":\"w780-back.jpg\"", "\"logo\":\"logo-w500-logo.png\"", "\"still\":\"w780-still.jpg\"", "\"episode_title\":\"Pilot\"", "\"episode_overview\":\"Episode plot\"", "\"category\":\"Anime\"", "\"media_type\":\"tv\"", "\"tags\":[\"Subtitled\",\"HD\"]", "\"tmdb_id\":27", "\"manual_override\":true"] { assert (if text.contains(x) { x } else { text }) == x }
+            for name in ["w342-poster.jpg", "w780-back.jpg", "w1280-back.jpg", "logo-w500-logo.png", "w780-still.jpg"] { assert is_file("$dir/data/artwork/$name") }
+            let (_, edited) = told(s, "PATCH", "items/1", .None, "{\"title\":\"Edited\",\"year\":null,\"category\":null,\"tags\":[]}")?
+            for x in ["\"title\":\"Edited\"", "\"year\":null", "\"category\":null", "\"tags\":[]", "\"season\":3"] { assert (if edited.contains(x) { x } else { edited }) == x }
+            let (_, reset) = told(s, "PATCH", "items/1", .None, "{\"reset_override\":true}")?
+            for x in ["\"title\":\"Wrong\"", "\"year\":2010", "\"manual_override\":false", "\"tmdb_id\":null", "\"still\":null"] { assert (if reset.contains(x) { x } else { reset }) == x }
         }?
     }
 }

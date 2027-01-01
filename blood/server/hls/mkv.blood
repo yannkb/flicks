@@ -66,7 +66,7 @@ priv fn channels_of(t: container.mkv.Track) -> u32 fails { No } {
     a.channels.to_u32()
 }
 
-priv fn color_code(n: Option<u64>) -> u16 { if n is .Some(x) && x < 65536 { x.to_u16() } else { 2 } }
+fn color_code(n: Option<u64>) -> u16 { if n is .Some(x) && x < 65536 { x.to_u16() } else { 2 } }
 
 /// Goes to the last place to start from by then.
 priv fn Mkv.seek(mut m: Mkv, ms: u64, sound: bool) needs { container.Source } fails { No } {

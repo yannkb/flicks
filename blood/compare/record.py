@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """record.py SERVER FILMS WORK > server/answers.txt: what the server in Rust (`crates/server/examples/server.rs`) answers to
-a list of requests, one JSON object a line, for `server/tests.blood` to ask again. FILMS has a.mkv, b.mp4 and c.mp4, small
-films made for this. Needs a Python with TLS 1.3, which the one of macOS lacks."""
+a list of requests, one JSON object a line, for `server/tests.blood` to ask again. FILMS has a.mkv, b.mp4, c.mp4, d.mkv,
+e.mkv and e.mp4, small films made for this. Needs a Python with TLS 1.3, which the one of macOS lacks."""
 import base64, hashlib, hmac, json, os, re, shutil, sys, time
 sys.dont_write_bytecode = True
 from requests import Key, Server, b64, lp, parse, unb64
@@ -42,7 +42,7 @@ def shown(raw, encoded):
         except ValueError: pass
         if text is not None: text = hide(text)
         if encoded and line[9:12] == "200": text = "~"
-        elif text is None or len(text) > 6000 or "\0" in text: text = "#%s %d" % (hashlib.sha256(body).hexdigest()[:16], len(body))
+        elif text is None or len(text) > 60000 or "\0" in text: text = "#%s %d" % (hashlib.sha256(body).hexdigest()[:16], len(body))
         out.append("\n".join(lines) + "\n\n" + text)
     return "\n---\n".join(out)
 
@@ -70,6 +70,7 @@ def do(what, **step):
     step = {"what": what, **step}; path = fill(step.get("path", ""))
     if what == "film":
         data = open(f"{films}/{step['body']}", "rb").read(); n = step.get("pad", 0); os.makedirs(os.path.dirname(path), exist_ok=True)
+        for x in step.get("swap", []): a, b = map(bytes.fromhex, x.split(">")); assert len(a) == len(b) and data.count(a) == 1, x; data = data.replace(a, b)
         # Room that holds nothing: a box of MP4 or an element of Matroska.
         if n: data += (n.to_bytes(4, "big") + b"free" if step["body"].endswith("4") else b"\xec" + (n | 1 << 56).to_bytes(8, "big") + b"\0" * 8)  + b"\0" * (n - 8)
         open(path, "wb").write(data)
@@ -217,7 +218,23 @@ do("remove", path="{lib}/Show/Show.S01E03E04.mp4"); ask("/files/4", who="ana", s
 do("move", path="{lib}/Show/Show.S01E02.mp4", to="{lib}/real.bin"); do("link", path="{lib}/Show/Show.S01E02.mp4", to="../real.bin"); ask("/files/3", who="ana", settle=True); ask("/hls/3/0/0.m4s", who="ana", settle=True); ask("/items", settle=True)
 ask("/admin/devices/1", "DELETE"); ask("/items", who="ana"); un("{url}"); ask("/admin/folders/1", "DELETE"); ask("/items", settle=True); ask("/items/1"); ask("/admin/status"); ask("/home", who="bo")
 
+# ---- films with odd heads, and sound that ends where a part does
+M, T, P, R = "55b181%02x", "55ba81%02x", "55bb81%02x", "55b981%02x"
+odd = [("d.mkv", []), *[("d.mkv", [f"{x % 1}>{x % n}"]) for x, ns in ((M, (2, 9)), (T, (2, 16, 18)), (P, (2, 9)), (R, (0, 2, 3))) for n in ns], ("e.mkv", []), ("e.mp4", []),
+    ("e.mp4", ["7061737000000004>7061737000000000"]), ("e.mp4", ["706173700000000400000003>706173700000000400000000"]), ("e.mp4", ["000040000001400055c4>000000000001400055c4"]),
+    ("e.mp4", ["000000010000000a00002000>000000010000000a00000000"]), ("e.mp4", ["000000010000009d00000600>000000010000009d00000000"])]
+for i, (name, swap) in enumerate(odd): do("film", path="{lib}/odd/%02d.%s" % (i, name[2:]), body=name, swap=swap)
+ask("/admin/folders", "POST", body={"path": "{lib}/odd"}); ask("/items", settle=True)
+for i in [x["item"]["id"] for x in json.loads(ANSWER[0].split(b"\r\n\r\n", 1)[1])]:
+    for t in re.findall(r'^(?:.*URI=")?(\d+)\.m3u8', ask(f"/hls/{i}/master.m3u8"), re.M):
+        n = ask(f"/hls/{i}/{t}.m3u8").count("#EXTINF"); ask(f"/hls/{i}/{t}/init.mp4")
+        for k in range(n): ask(f"/hls/{i}/{t}/{k}.m4s")
+# ---- pictures
+for n in ("w342-a.jpg", "w780-B9.jpg", "w1280-c.jpg", "logo-w500-d.png", "w500-e.jpg", "w342-a-b.jpg"): do("write", path="{data}/artwork/" + n, body=f"a picture, {n}"); ask("/artwork/" + n)
+# ---- odd addresses
+for x in ("a+b://x/info", "a-b.c://x/info", "+://x/info", "a_b://x/info", "://x/info"): do("raw", body=f"GET {x} HTTP/1.1\r\nconnection: close\r\n\r\n")
+
 s.stop()
-for name in ("a.mkv", "b.mp4", "c.mp4"): print(json.dumps({"what": "data", "path": name, "body": base64.b64encode(open(f"{films}/{name}", "rb").read()).decode()}))
+for name in ("a.mkv", "b.mp4", "c.mp4", "d.mkv", "e.mkv", "e.mp4"): print(json.dumps({"what": "data", "path": name, "body": base64.b64encode(open(f"{films}/{name}", "rb").read()).decode()}))
 for x in steps: print(json.dumps({k: v for k, v in x.items() if v not in ("", [], None) or k in ("answer", "range") and v is not None}, ensure_ascii=False))
 print(len(steps), "steps", file=sys.stderr)
