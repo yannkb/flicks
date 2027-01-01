@@ -140,3 +140,18 @@ test "a track from cues" {
     assert many.cues.len() == MAX_CUES
     assert Track.new([]).active_at(0).is_empty()
 }
+
+test "the edges of small things" {
+    for c in [1u32, 127, 128, 2047, 2048, 65535, 65536, 0x10_ffff] {
+        let s = ""
+        s.push_char(std.text.Char(c))
+        assert width(c) == s.len()
+    }
+    assert code_of("65") == .Some(65) && code_of("x4f") == .Some(79) && code_of("X+4F") == .Some(79)
+    for bad in ["", "x", "+", "4f", "a", "x4g", "-1"] { assert code_of(bad) is .None }
+    assert utf16([0x41, 0, 0x42, 0], 0) == "AB" && utf16([0, 0x41, 0, 0x42, 9], 1) == "AB"
+}
+
+test "a cue without text is none" {
+    for text in ["1\n00:00:01,000 --> 00:00:02,000\n", "1\n00:00:01,000 --> 00:00:02,000\n\n2\n00:00:03,000 --> 00:00:04,000\n\n", "00:00:01,000 --> 00:00:02,000\n \n", "00:00:01,000 --> 00:00:02,000\n2\n00:00:03,000 --> 00:00:04,000"] { for webvtt in [false, true] { assert parse_cues(text, webvtt).is_empty() } }
+}
