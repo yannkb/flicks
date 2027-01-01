@@ -6,8 +6,8 @@ namespace platform
 const MOST_FRAMES: u64 = 2048
 const MOST_BYTES: u64 = 64 << 20
 
-/// Whether H.264 can be encoded here.
-pub fn has_h264_encoder() -> bool { true }
+/// Whether H.264 can be encoded here. Only on a Mac: elsewhere a server sends films as they are.
+pub fn has_h264_encoder() -> bool { std.os.target() is .MacOs }
 
 pub struct VideoSample {
     /// In microseconds.

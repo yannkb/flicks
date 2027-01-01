@@ -1,8 +1,9 @@
 #!/bin/sh
-# Puts AWS-LC (TLS and P-256) into client/vendor/awslc, for the machine this runs on. Run it once in a fresh clone.
+# Puts AWS-LC (TLS and P-256) into client/vendor/awslc, for the machine this runs on, or the one given
+# (`Linux-x86_64`). Run it once in a fresh clone.
 set -eu
 version=5.19.0-1
-case "$(uname -s)-$(uname -m)" in
+case "${1:-$(uname -s)-$(uname -m)}" in
     Darwin-arm64) name=macos-arm64 sum=b9ff7f1cbf1bcceb60e4c78c48d214957379593a1989ffe4d21de87d210dc942 ;;
     Darwin-x86_64) name=macos-x64 sum=0b509892ec98da081c8aec08920946c6ee58481eacd02bcea743ccd49e6dc981 ;;
     Linux-aarch64) name=linux-arm64 sum=8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699 ;;

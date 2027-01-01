@@ -107,7 +107,7 @@ priv fn State.picture_of(s: State, mut db: bsqlite.Database, dir: str, id: i64) 
 priv fn State.take(s: State, job: Job) -> bool needs { World } {
     let input = std.json.encode(job)
     if job.times.is_empty() || input.len() > 4096 { return false }
-    let words: Vec<str> = ["-u", "FLICKS_TMDB_KEY", "/usr/bin/nice", "-n", "19", "--", s.program.clone(), STILL_WORKER.clone()]
+    let words: Vec<str> = ["-u", "FLICKS_TMDB_KEY", "nice", "-n", "19", "--", s.program.clone(), STILL_WORKER.clone()]
     let cmd = std.sys.Command { program: "/usr/bin/env", args: words, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: MOST_NS }
     let child = match move try std.sys.spawn_stdin(cmd) {
         .Ok(c) => move c

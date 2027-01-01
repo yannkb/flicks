@@ -18,5 +18,6 @@ Package {
             c_flags: ["-O2", "-Wall", "-Wextra", "-Wno-multichar"]
             frameworks: ["AudioToolbox", "CoreFoundation", "CoreMedia", "CoreVideo", "IOSurface", "VideoToolbox"]
         }
+        linux: Link { c_sources: ["native/none.c"], c_flags: ["-O2", "-Wall", "-Wextra"] }
     }
 }
