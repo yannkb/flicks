@@ -126,13 +126,13 @@ pub fn told_playlist(data: [u8], name: str) -> str {
     }
 }
 
-/// Which size is chosen: after `saw BYTES NS`, or for `choose SECONDS RATES..`.
+/// Which size is chosen: after `saw BYTES NS`, or for `choose SECONDS RATES..`. `new` starts again.
 pub fn told_rates(text: str) -> str {
     let out = std.bytes.Bytes.new()
     let r = Rates { throughput: 0 }
     for line in text.lines() {
         let w = line.split(" ")
-        if w[0] == "saw" { r.saw(value_at(w, 1).to_u64(), value_at(w, 2).to_u64()) } else { out.push_str("${r.choose([value_at(w, i).to_u64() for i in 2..w.len()], value_at(w, 1))} ") }
+        if w[0] == "new" { r = Rates { throughput: 0 } } else if w[0] == "saw" { r.saw(value_at(w, 1).to_u64(), value_at(w, 2).to_u64()) } else { out.push_str("${r.choose([value_at(w, i).to_u64() for i in 2..w.len()], value_at(w, 1))} ") }
         out.push_str("${r.throughput}\n")
     }
     out.into_str_lossy()
@@ -200,4 +200,66 @@ priv fn container.mp4.Film.cut_track(f: container.mp4.Film, track: u64, name: st
         list.push("#EXTINF:${std.text.fmt_f64_fixed((cuts[i] - cuts[i - 1]).to_f64() / 1e9, 3)},\n$name/${i - 1}.m4s\n")
     }
     out.push(("$name.m3u8", std.bytes.of_str("$list#EXT-X-ENDLIST\n")))
+}
+
+/// Plays for so many seconds of the clock, 120 steps a second, and tells what a person would have seen.
+pub fn watch(source: Source, length: u64) -> str needs { Decoding, sound.Device } {
+    let l = Link.new()
+    defer (move l).close()
+    let out = std.bytes.Bytes.new()
+    scope {
+        let working = fork { l.run(source) }
+        defer std.tasks.Task.join_ok(move working)
+        defer l.stop()
+        let open = std.perf.now_ns()
+        let p = match move (try Player.open(l, .None)) {
+            .Ok(p) => move p
+            .Err(e) => return "! ${e.message()}\n"
+        }
+        defer (move p).close()
+        p.play()
+        let (startup, waits, last, tier, skipped): (Option<f64>, u64, f64, Option<Tier>, u64) = (.None, 0, -1.0, .None, 0)
+        let calls: Vec<u64> = []
+        let (was, most_ahead, most_held) = (false, 0.0f64, 0u64)
+        let tick: u64 = 0
+        while p.state != .Ended {
+            let due = open + tick * SECOND / 120
+            tick += 1
+            let now = std.perf.now_ns()
+            if now < due { std.sys.Clock.sleep(std.time.Duration { ns: (due - now).to_i64() }) }
+            now = std.perf.now_ns()
+            if now - open > length * SECOND { break }
+            let got = match move (try p.next(now)) {
+                .Ok(x) => move x
+                .Err(e) => {
+                    out.push_str("! ${e.message()}\n")
+                    break
+                }
+            }
+            calls.push(std.perf.now_ns() - now)
+            let wall = seconds(now - open)
+            if move got is .Some(x) {
+                if startup.is_none() { startup = .Some(wall) }
+                // Films here have 24 pictures a second.
+                if last >= 0.0 && (x.pts - last - 1.0 / 24.0).abs() > 0.002 { skipped += 1 }
+                last = x.pts
+                (move x).release()
+                if p.tier != tier {
+                    out.push_str("${std.text.fmt_f64_fixed(wall, 1)} s: ${std.text.fmt_f64_fixed(last, 1)} ${p.tier}\n")
+                    tier = p.tier
+                }
+            }
+            let waiting = startup.is_some() && p.state == .Buffering
+            if waiting && !was { waits += 1 }
+            was = waiting
+            if p.stats().adaptive is .Some(a) {
+                most_ahead = std.num.max<f64>(most_ahead, a.ahead)
+                most_held = std.num.max<u64>(most_held, a.held)
+            }
+        }
+        calls.sort()
+        let s = p.stats()
+        if !calls.is_empty() { out.push_str("startup ${startup}, waits $waits, shown ${s.shown}, dropped ${s.dropped}, skipped $skipped, at $last, call p50 ${calls[calls.len() / 2] / 1000} us p99 ${calls[calls.len() * 99 / 100] / 1000} us max ${calls[calls.len() - 1] / 1000} us, ahead $most_ahead s, held ${most_held / 1_000_000} MB\n") }
+    }
+    out.into_str_lossy()
 }

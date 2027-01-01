@@ -12,15 +12,16 @@ def change(r, b):
         elif k == 2: ls.insert(i, r.choice((b"", b"# word", b"#", b"#EXT", b"#EXT-X-VERSION:7", b"#EXT-X-VERSION:6", b"#EXT-X-KEY:METHOD=NONE", b"#EXT-X-DISCONTINUITY", b"\t", b"x", b"\xff", "é".encode(), b"#\x7f", "#\u0085".encode(), b"#" + b"y" * r.choice((2046, 2047, 2048)), b"#EXT-X-ENDLIST")))
         elif k == 3: ls[i] = re.sub(rb"\d+", lambda m: r.choice((m[0], m[0], b"0", b"+" + m[0], b"-" + m[0], b"++1", b"+", b"99999999999999999999", b"0" + m[0], b"%d" % r.randrange(1 << r.randrange(1, 40)))), ls[i])
         elif k == 4: ls[i] = re.sub(rb"[,=\"]", lambda m: r.choice((m[0], m[0], m[0], b",,", b"", b"=", b" ,", b'"')), ls[i])
+        elif k == 5 and b"RESOLUTION" in ls[i]: ls[i] = re.sub(rb"RESOLUTION=\d+x\d+", r.choice((b"RESOLUTION=1x1", b"RESOLUTION=0x1", b"RESOLUTION=1x0", b"RESOLUTION=0x0", b"RESOLUTION=1x65535")), ls[i])
         elif k == 5: ls[i] = ls[i].replace(r.choice((b"EXTINF:", b"DURATION:", b"US-", b"WIDTH=")), b"", 1)
         elif k == 6: j = r.randrange(len(ls)); ls[i], ls[j] = ls[j], ls[i]
-        elif k == 7:
+        elif k == 7 and b:
             x = bytearray(b); x[r.randrange(len(x))] ^= 1 << r.randrange(8); b = bytes(x); continue
         elif k == 8: b = b[: r.randrange(len(b) + 1)]; continue
         elif k == 9: b = b.replace(b"\n", b"\r\n") if r.random() < 0.5 else b + r.choice((b"\r", b"\n\n", b"x", b"\n#EXT-X-ENDLIST\n")); continue
         elif k == 10: ls[i] = re.sub(rb"[\d.]+,$", lambda m: r.choice((b"4,", b"4.,", b".5,", b".,", b"3.9994,", b"3.9996,", b"32,", b"32.0001,", b"0.0005,", b"0.001,", b"1e1,", b"nan,", b"4.0.0,", b"00004.000,", b"4.0000000000000000000000000000001,", b"4", b",", b"5,5,")), ls[i])
         else:
-            a = re.split(rb",(?=[A-Z])", ls[i]); a.insert(r.randrange(len(a) + 1), r.choice(a) if r.random() < 0.3 else r.choice((b"A=1", b'B="x,y"', b"c=1", b"D", b'E="', b"=3", b"F-G=", b'AUDIO="other"', b'AUDIO="stereo"', b"RESOLUTION=854x480", b"RESOLUTION=0x5", b"RESOLUTION=65536x1", b"RESOLUTION=65535x1", b"AVERAGE-BANDWIDTH=0", b"AVERAGE-BANDWIDTH=10000000000", b"AVERAGE-BANDWIDTH=10000000001"))); r.random() < 0.5 and r.shuffle(a); ls[i] = b",".join(a)
+            a = re.split(rb",(?=[A-Z])", ls[i]); a.insert(r.randrange(len(a) + 1), r.choice(a) if r.random() < 0.3 else r.choice((b"A=1", b'B="x,y"', b"c=1", b"D", b'E="', b"=3", b"F-G=", b'AUDIO="other"', b'AUDIO="stereo"', b"RESOLUTION=854x480", b"RESOLUTION=0x5", b"RESOLUTION=65536x1", b"RESOLUTION=65535x1", b"AVERAGE-BANDWIDTH=0", b"AVERAGE-BANDWIDTH=10000000000", b"AVERAGE-BANDWIDTH=10000000001", b"AVERAGE-BANDWIDTH=1", b",".join(b"%c=1" % (65 + i) for i in range(r.randrange(17, 25)))))); r.random() < 0.5 and r.shuffle(a); ls[i] = b",".join(a)
         b = b"\n".join(ls)
     return b
 
@@ -35,7 +36,11 @@ def made(r):
 def networks(r, n):
     out, base = "", [1392000, 3192000, 8192000, 11000000]
     for _ in range(n):
-        if r.random() < 0.5: out += f"saw {r.choice((16383, 16384, r.randrange(1 << r.randrange(1, 27))))} {r.choice((0, 999999, 10**6, r.randrange(1, 10**r.randrange(1, 11))))}\n"
+        k = r.random()
+        if k < 0.1: out += "new\n"
+        # Just enough for a size, or nearly.
+        elif k < 0.3: out += f"saw {1 << 24} {round((1 << 27) / (r.choice(base) / 0.7 * r.choice((0.99, 1, 1.01, 1.2))) * 1e9)}\n"
+        elif k < 0.5: out += f"saw {r.choice((16383, 16384, r.randrange(1 << r.randrange(1, 27))))} {r.choice((0, 999999, 10**6, r.randrange(1, 10**r.randrange(1, 11))))}\n"
         else: out += f"choose {r.choice((0, 5.999, 6, 9.999, 10, round(r.uniform(0, 30), 3)))} {' '.join(map(str, base[: r.randrange(1, 5)]))}\n"
     return out
 
@@ -66,13 +71,14 @@ v480/1.m4s
 v480/2.m4s
 #EXT-X-ENDLIST
 """
+ONE = PARTS[: PARTS.index(b"#EXTINF:4.504500")] + b"#EXT-X-ENDLIST\n"
 
 def cases(rust, out):
     text = open(out).read(); text = text[: text.index("\nlist ") + 1] if "\nlist " in text else text; r = random.Random(7); good = 0
     with tempfile.TemporaryDirectory() as t:
         ask = lambda *a: subprocess.run([rust, *a], capture_output=True, check=True).stdout.decode()
-        for i in range(200):
-            name, b = r.choice((("master", MASTER), ("master", MASTER), ("v480", PARTS))); b = b if i < 6 else change(r, made(r) if name == "master" and r.random() < 0.2 else b)
+        for i in range(260):
+            name, b = r.choice((("master", MASTER), ("master", MASTER), ("v480", PARTS), ("v480", ONE))); b = b if i < 6 else change(r, made(r) if name == "master" and r.random() < 0.2 else b)
             open(t + "/l", "wb").write(b); said = ask("playlist", name, t + "/l").rstrip("\n"); good += "invalid" not in said
             text += f"list {name} {base64.b64encode(b).decode()}\n= {said}\n"
         x = networks(r, 300); open(t + "/r", "w").write(x); text += "".join(f"net {a}\n= {b}\n" for a, b in zip(x.splitlines(), ask("rates", t + "/r").splitlines()))

@@ -1,6 +1,7 @@
 /// `file PATH SCRIPT [here]` or `net ADDRESS KEY FILE SIZE SCRIPT [here]`: plays a film as the lines of the script say, see
 /// `Player.obey`. `KEY` is the public key of the server. With `here` the Mac doesn't decode. `playlist NAME PATH..` reads
 /// playlists, and `rates PATH` chooses sizes of a stream.
+/// `watch ADDRESS KEY FILE SECONDS` plays a stream as a person would, by the clock and without a sound, and tells how it went.
 /// `cut SMALL LARGE DIR` writes the stream that the tests make of two films. The other half is in `compare/player.patch`.
 namespace compare.player
 
@@ -10,6 +11,10 @@ pub fn main() fails { std.sys.IoError, std.NotFound, std.Malformed, client.Error
         let out = std.bytes.Bytes.new()
         if args[0] == "playlist" {
             for path in args[2..] { out.push_str("${player.told_playlist(std.sys.Fs.read(path)?, args[1])}\n") }
+        } else if args[0] == "watch" {
+            let .Some(server) = client.PublicKey.parse(args[2]) else { return }
+            let connection = client.Connection.pinned(client.SecretKey.generate()?, server, args[1])
+            out.push_str(player.watch(.Server { connection, file: (std.text.parse_i64(args[3]) ?? 0), size: 0 }, std.text.parse_u64(args[4]) ?? 0))
         } else if args[0] == "cut" {
             for (name, data) in player.cut_stream(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?)? {
                 if name.contains("/") { std.sys.Fs.make_dir_all("${args[3]}/${name.split("/")[0]}")? }

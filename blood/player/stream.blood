@@ -27,6 +27,8 @@ priv struct Format {
 struct Offer {
     master: Master
     cuts: Vec<u32>
+    /// Of the smallest size.
+    first: Format
     /// One for each sound track of `master`.
     audio: Vec<Format>
     /// The pictures first, then the sound.
@@ -109,7 +111,7 @@ priv fn Place.ask(p: Place, size: u64) -> Option<Offer> needs { Network } fails 
         tracks.push(Track { default: s.default, name: s.label.clone(), language: s.language.clone(), ..track })
         audio.push(format)
     }
-    .Some(Offer { master, cuts, audio, tracks })
+    .Some(Offer { master, cuts, first, audio, tracks })
 }
 
 /// Whether a first piece of the film comes three times as fast as needed. A near address alone says nothing: there are
@@ -169,7 +171,7 @@ priv fn Part.take(mut p: Part, track: u64, delay: i64) -> Packet fails { Error }
 
 /// Whether its first picture needs no other and none after it does either (IDR). One that can only be started from may
 /// have pictures that need some of the part before.
-priv fn Part.is_closed(p: Part) -> bool fails { Error } {
+fn Part.is_closed(p: Part) -> bool fails { Error } {
     if !p.samples[0].is_sync { fail misaligned() }
     let data = p.bytes(p.samples[0])?
     let n = p.format.length_size
@@ -277,6 +279,7 @@ priv fn Cutter.release(c: Cutter, cost: u64) {
 
 /// Loads what it is told to, until `stop`. A new order ends the one before.
 fn Cutter.load(c: Cutter, place: Place, offer: Offer) needs { Network } {
+    c.formats.with { mut all => all.push((0, offer.first.clone())) }
     let order: Option<Request> = .None
     while true {
         let now = match std.mem.take(mut order) { .Some(o) => o, .None => c.orders.recv() ?? return }

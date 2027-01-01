@@ -169,16 +169,20 @@ def cases(rust, out):
         films = {}
         for name, args in make.items():
             subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-fflags", "+bitexact", "-flags", "+bitexact", f"{t}/{name}"], check=True)
+            if name == "plain.mp4":
+                # One whose length nobody wrote down.
+                films["pipe.mkv"] = subprocess.run(["ffmpeg", "-v", "error", *args, "-fflags", "+bitexact", "-flags", "+bitexact", "-f", "matroska", "-"], check=True, capture_output=True).stdout
+                f.write(f"film pipe.mkv {base64.b64encode(films['pipe.mkv']).decode()}\n")
             films[name] = open(f"{t}/{name}", "rb").read(); f.write(f"film {name} {base64.b64encode(films[name]).decode()}\n")
         # Two sizes of a film, of which the tests make a stream.
         for name, size, sound in (("small", "64x48", []), ("large", "96x64", ["-c:a", "aac", "-b:a", "8k"])):
-            args = v(size, 18, 12) + (a(18, 440, 32000) if sound else []) + ["-c:v", "libx264", "-crf", "45", "-x264-params", "threads=1:keyint=48:min-keyint=48:scenecut=0:bframes=2:open-gop=0"] + sound
+            args = v(size, 30, 12) + (a(30, 440, 32000) if sound else []) + ["-c:v", "libx264", "-crf", "45", "-x264-params", "threads=1:keyint=48:min-keyint=48:scenecut=0:bframes=2:open-gop=0"] + sound
             subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-fflags", "+bitexact", "-flags", "+bitexact", "-f", "mp4", f"{t}/{name}"], check=True)
             f.write(f"part {name} {base64.b64encode(open(f'{t}/{name}', 'rb').read()).decode()}\n")
         # For the real output of the Mac, which nobody should hear.
         subprocess.run(["ffmpeg", "-v", "error", "-y", *v("96x64", 2), "-f", "lavfi", "-t", "2", "-i", "anullsrc=r=48000:cl=stereo", *x264, *aac, "-fflags", "+bitexact", "-flags", "+bitexact", "-f", "mp4", f"{t}/quiet"], check=True)
         f.write(f"part quiet {base64.b64encode(open(f'{t}/quiet', 'rb').read()).decode()}\n")
-        r = random.Random(5); broken = 0; wanted = {n: 4 for n in make} | {"plain.mp4": 12, "two.mkv": 14, "sound.mkv": 1, "flac.mkv": 1, "mpeg4.mkv": 1}
+        r = random.Random(5); broken = 0; wanted = {n: 4 for n in make} | {"plain.mp4": 12, "two.mkv": 14, "pipe.mkv": 3, "sound.mkv": 1, "flac.mkv": 1, "mpeg4.mkv": 1}
         for name, n in wanted.items():
             while n + 3 > 0:
                 b = bytearray(films[name]); changes = []

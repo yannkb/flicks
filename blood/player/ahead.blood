@@ -48,7 +48,7 @@ fn Ahead.load(a: Ahead, connection: client.Connection, file: i64, size: u64) nee
             if (try a.asked.recv()).is_err() { return }
             continue
         }
-        let end = std.num.min<u64>(at + BLOCK, size)
+        let end = std.num.min<u64>(at.saturating_add(BLOCK), size)
         let got = try block(connection, file, at, end)
         // The server closes connections now and then.
         if got.is_err() && (a.cache.with { mut c => c.turn == turn }) { got = try block(connection, file, at, end) }
@@ -107,7 +107,7 @@ priv fn Cache.find(mut c: Cache, at: u64, most: u64) -> Found {
         let bytes = b.1[from..from + std.num.min<u64>(most, b.1.len() - from)].to_vec()
         c.blocks.push(b)
         // One ahead of each track, and no more: others could push out what the other track needs.
-        c.next = .Some(at / BLOCK * BLOCK + BLOCK)
+        c.next = .Some((at / BLOCK * BLOCK).saturating_add(BLOCK))
         return .Some { bytes }
     }
     c.demand = .Some(at / BLOCK * BLOCK)

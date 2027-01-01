@@ -105,10 +105,10 @@ index 0abb784..6896d4b 100644
  hyper = "1"
 diff --git a/crates/player/examples/player.rs b/crates/player/examples/player.rs
 new file mode 100644
-index 0000000..83836e0
+index 0000000..bc41c25
 --- /dev/null
 +++ b/crates/player/examples/player.rs
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,33 @@
 +//! The other half of `blood/compare/player.blood`.
 +use flicks_player::{Source, script};
 +fn main() {
@@ -121,6 +121,12 @@ index 0000000..83836e0
 +    }
 +    if args[0] == "rates" {
 +        print!("{}", script::told_rates(&std::fs::read_to_string(&args[1]).unwrap()));
++        return;
++    }
++    if args[0] == "watch" {
++        let server = flicks_client::keys::parse_public(&data_encoding::BASE64URL_NOPAD.decode(args[2].as_bytes()).unwrap()).unwrap();
++        let connection = flicks_client::Connection::pinned(flicks_client::keys::generate().unwrap(), &server, args[1].clone()).unwrap();
++        print!("{}", script::watch(Source::Network { connection: std::sync::Arc::new(connection), file: args[3].parse().unwrap(), size: 0 }, args[4].parse().unwrap()));
 +        return;
 +    }
 +    let n = if args[0] == "net" { 5 } else { 2 };
@@ -205,10 +211,10 @@ index 7116f57..133db06 100644
  pub use abr::{AdaptiveStats, Tier};
 diff --git a/crates/player/src/script.rs b/crates/player/src/script.rs
 new file mode 100644
-index 0000000..8b62672
+index 0000000..f33becb
 --- /dev/null
 +++ b/crates/player/src/script.rs
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,225 @@
 +//! The other half of `blood/player/script.blood`.
 +use crate::{AudioSink, Error, Player, Source, VideoFrame, worker};
 +use std::fmt::Write;
@@ -368,7 +374,9 @@ index 0000000..8b62672
 +    let mut r = crate::abr::Abr::new(0);
 +    for line in text.lines() {
 +        let w: Vec<&str> = line.split(' ').collect();
-+        if w[0] == "saw" {
++        if w[0] == "new" {
++            r = crate::abr::Abr::new(0);
++        } else if w[0] == "saw" {
 +            r.observe(w[1].parse().unwrap(), Duration::from_nanos(w[2].parse().unwrap()));
 +        } else {
 +            let rates: Vec<u64> = w[2..].iter().map(|x| x.parse().unwrap()).collect();
@@ -376,6 +384,60 @@ index 0000000..8b62672
 +        }
 +        writeln!(out, "{}", r.bps).unwrap();
 +    }
++    out
++}
++
++pub fn watch(source: Source, length: u64) -> String {
++    use std::time::Instant;
++    let mut out = String::new();
++    let open = Instant::now();
++    let mut p = match Player::with_audio(source, AudioSink::Null) {
++        Ok(p) => p,
++        Err(e) => return format!("! {e}\n"),
++    };
++    p.play();
++    let (mut startup, mut waits, mut last, mut tier, mut skipped) = (None, 0, -1.0f64, None, 0);
++    let (mut calls, mut was, mut ahead, mut held) = (Vec::new(), false, 0f64, 0usize);
++    for tick in 0.. {
++        if p.state() == crate::State::Ended {
++            break;
++        }
++        let due = open + Duration::from_secs_f64(tick as f64 / 120.0);
++        std::thread::sleep(due.saturating_duration_since(Instant::now()));
++        let now = Instant::now();
++        let wall = (now - open).as_secs_f64();
++        if wall > length as f64 {
++            break;
++        }
++        let got = match p.next_frame_for_display(now) {
++            Ok(x) => x,
++            Err(e) => {
++                writeln!(out, "! {e}").unwrap();
++                break;
++            }
++        };
++        calls.push(now.elapsed().as_micros());
++        let a = p.stats().adaptive.unwrap();
++        if let Some(x) = got {
++            startup.get_or_insert(wall);
++            if last >= 0.0 && (x.pts() - last - 1.0 / 24.0).abs() > 0.002 {
++                skipped += 1;
++            }
++            last = x.pts();
++            if Some(a.tier) != tier {
++                writeln!(out, "{wall:.1} s: {last:.1} {:?}", a.tier).unwrap();
++                tier = Some(a.tier);
++            }
++        }
++        let waiting = startup.is_some() && p.state() == crate::State::Buffering;
++        waits += u32::from(waiting && !was);
++        was = waiting;
++        ahead = ahead.max(a.buffer_seconds);
++        held = held.max(a.buffer_bytes);
++    }
++    calls.sort();
++    let s = p.stats();
++    writeln!(out, "startup {startup:?}, waits {waits}, shown {}, dropped {}, skipped {skipped}, at {last}, call p50 {} us p99 {} us max {} us, ahead {ahead} s, held {} MB", s.displayed, s.dropped, calls[calls.len() / 2], calls[calls.len() * 99 / 100], calls[calls.len() - 1], held / 1_000_000).unwrap();
 +    out
 +}
 diff --git a/crates/vp9/src/decoder.rs b/crates/vp9/src/decoder.rs

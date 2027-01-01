@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """streams.py make SERVER DIR      makes films, lets a Flicks server (`compare/server.blood`) cut them, and keeps the parts
 streams.py cases RUST BLOOD FILE  adds to `../player/answers.txt`, after `plays.py cases`, streams of its two films
+streams.py long SERVER DIR      the same for one film of 220 s at 11 Mbit/s
+streams.py watch DIR PROGRAM..  plays that by the clock over a network that gives 20, 8, 3, 8 and 20 Mbit/s, each for 35 s
 streams.py run DIR RUST BLOOD N SEED [whole|broken]
 Plays them from a server that gives both halves of `player` the same parts, damaged in the same way. Needs a Python with
 TLS 1.3, which the one of macOS lacks, and `openssl`."""
@@ -9,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plays, requests
 
-def make(program, d):
+def make(program, d, long=False):
     shutil.rmtree(d, ignore_errors=True); films = d + "/films"; os.makedirs(films)
     v = lambda s, r=24: ["-f", "lavfi", "-i", f"testsrc2=size={s}:rate={r},noise=alls=12:allf=t"]
     a = lambda f=440, r=48000: ["-f", "lavfi", "-i", f"sine=frequency={f}:sample_rate={r}"]
@@ -20,7 +22,8 @@ def make(program, d):
         "Open.2003.mp4": v("1280x720") + a() + ["-c:v", "libx264", "-preset", "veryfast", "-b:v", "2500k", "-x264-params", "keyint=96:min-keyint=96:scenecut=0:bframes=3:open-gop=1", "-c:a", "aac", "-ac", "2"],
         "Silent.2004.mp4": v("1280x720") + ["-c:v", "libx265", "-preset", "ultrafast", "-b:v", "2000k", "-tag:v", "hvc1", "-x265-params", "keyint=96:min-keyint=96:scenecut=0:open-gop=0:log-level=error"],
     }
-    for name, args in both.items(): subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-t", "42", f"{films}/{name}"], check=True)
+    if long: both = {"Long.2005.mp4": v("1920x1080") + a() + ["-c:v", "libx264", "-preset", "veryfast", "-b:v", "11M", "-maxrate", "13M", "-bufsize", "13M", "-x264-params", "keyint=96:min-keyint=96:scenecut=0:bframes=2", "-c:a", "aac", "-ac", "2"]}
+    for name, args in both.items(): subprocess.run(["ffmpeg", "-v", "error", "-y", *args, "-t", "220" if long else "42", f"{films}/{name}"], check=True)
     sizes = {os.path.getsize(f"{films}/{n}"): n for n in both}
     s = requests.Server(program, d + "/server", random.randrange(20000, 50000))
     ask = lambda method, path, body=b"": requests.parse(s.ask(method, path, body))[0]
@@ -98,6 +101,7 @@ class Fake:
             else: j = r.randrange(len(ls)); ls[i], ls[j] = ls[j], ls[i]
             return 200, r.choice(("\n", "\n", "\r\n")).join(ls).encode()
         return 200, bytes(plays.damage(r, b))
+    def send(self, s, data): s.sendall(data)
     def run(self):
         while True:
             try: c, _ = self.l.accept()
@@ -119,7 +123,7 @@ class Fake:
                 if self.broken and random.Random(n * 1000 + a).random() < 0.02: body = body[:-1]; code = random.Random(a).choice((206, 404, 500))
             else: code, body = self.body(n, "/".join(parts[3:]))
             if code == 0: return
-            s.sendall(f"HTTP/1.1 {code} X\r\ncontent-type: x\r\n{more}content-length: {len(body)}\r\n\r\n".encode() + body)
+            self.send(s, f"HTTP/1.1 {code} X\r\ncontent-type: x\r\n{more}content-length: {len(body)}\r\n\r\n".encode() + body)
             s.unwrap()
         except (OSError, ssl.SSLError, ValueError, AttributeError): pass
         finally: c.close()
@@ -153,6 +157,19 @@ def one(job):
     la, lb = a[1].split("\n"), b[1].split("\n"); i = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
     return n, kind, f"{fake.plan(n)} {a[0]} {b[0]} line {i}\n  R {(la + [''])[i][:300]}\n  B {(lb + [''])[i][:300]}", a[1]
 
+class Slow(Fake):
+    """As fast as a network whose speed changes."""
+    start = None; free = 0
+    def send(self, s, data):
+        self.start = self.start or time.time()
+        for i in range(0, len(data), 8192):
+            at = max(self.free, time.time() - 0.004); self.free = at + min(8192, len(data) - i) * 8 / (20e6, 8e6, 3e6, 8e6, 20e6)[min(4, int((at - self.start) / 35))]
+            time.sleep(max(0, self.free - time.time())); s.sendall(data[i : i + 8192])
+
+def watch(d, program):
+    fake = Slow(d, False)
+    return f"{program}\n" + subprocess.run([program, "watch", f"127.0.0.1:{fake.port}", requests.b64(fake.key.public), "1", "200"], capture_output=True, text=True).stdout
+
 class Given(Fake):
     """One stream, with the changes that `plan` names: a status, 0 to hang up, or bytes."""
     def film(self, n): return f"{self.d}/1"
@@ -172,12 +189,12 @@ def cases(rust, blood, out):
         for n, b in parts.items(): open(f"{t}/{n}", "wb").write(b)
         os.makedirs(t + "/d/1"); subprocess.run([blood, "cut", t + "/small", t + "/large", t + "/d/1"], check=True); shutil.copy(t + "/large", t + "/d/1/film")
         fake = Given(t + "/d", False); names = sorted(os.path.relpath(os.path.join(p, x), t + "/d/1") for p, _, xs in os.walk(t + "/d/1") for x in xs); names.remove("film")
-        plans = [{}] * 8 + [{"master.m3u8": x} for x in (404, 404, 404, 422, 503)] + [{"0.m3u8": 404}, {"0.m3u8": 500}, {"0/init.mp4": 422}, {"0/init.mp4": 0}, {"0/3.m4s": 503}, {"0/3.m4s": 500}, {"0/3.m4s": 0}, {"v480.m3u8": 422}, {"v480/init.mp4": 401}, {"v480/0.m4s": 503}, {"a1/2.m4s": 404}, {"a1.m3u8": 0}, {"master.m3u8": 500}]
+        plans = [{}] * 8 + [{"master.m3u8": x} for x in (404, 404, 404, 422, 503)] + [{"0.m3u8": 404}, {"0.m3u8": 500}, {"0/init.mp4": 422}, {"0/init.mp4": 0}, {"0/3.m4s": 503}, {"0/3.m4s": 500}, {"0/3.m4s": 0}, {"v480.m3u8": 422}, {"v480/init.mp4": 401}, {"v480/0.m4s": 503}, {"a1/2.m4s": 404}, {"a1.m3u8": 0}, {"master.m3u8": 500}] + [{"master.m3u8": [(open(t + "/d/1/master.m3u8", "rb").read().index(b"flicks"), 120)]}] * 3
         for i in range(20):
             x = r.choice(names); size = os.path.getsize(f"{t}/d/1/{x}")
             plans.append({x: [(r.randrange(min(size, 1200)), r.randrange(256)) for _ in range(r.choice((1, 3, 20)))]})
         for i, plan in enumerate(plans):
-            fake.now = plan; size = len(parts["large"]) if plan.get("master.m3u8") in (404, 422, 503) else 0; lines = script(r, 18, 250); open(t + "/s", "w").write(lines)
+            fake.now = plan; size = len(parts["large"]) if plan.get("master.m3u8") in (404, 422, 503) else 0; lines = script(r, 30, 250); open(t + "/s", "w").write(lines)
             x = subprocess.run([rust, "net", f"127.0.0.1:{fake.port}", requests.b64(fake.key.public), "1", str(size), t + "/s", "here"], capture_output=True, env={**os.environ, "THREADS": "1"}, check=True).stdout.decode().replace("connection error", "connection closed before the answer was whole")
             told = lambda w: str(w) if isinstance(w, int) else ",".join(f"{a}:{b}" for a, b in w)
             said.append(f"stream {size} {' '.join(f'{k}={told(w)}' for k, w in plan.items())}\n" + plays.told(lines, x))
@@ -185,6 +202,9 @@ def cases(rust, blood, out):
 
 if __name__ == "__main__":
     if sys.argv[1] == "make": make(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == "long": make(sys.argv[2], sys.argv[3], True)
+    elif sys.argv[1] == "watch":
+        with ThreadPoolExecutor(8) as pool: print("".join(pool.map(lambda p: watch(sys.argv[2], p), sys.argv[3:])))
     elif sys.argv[1] == "cases": cases(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         d, rust, blood, n, seed = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6]); fake = Fake(d, "broken" in sys.argv); count = {}
