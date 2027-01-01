@@ -2,10 +2,12 @@
 namespace screens
 
 /// A column in the middle of the window.
-fn column(mut v: ui.View<Msg>, widest: f32, top: f32, body: |mut ui.View<Msg>| -> ()) {
+fn column(mut v: ui.View<Msg>, widest: f32, top: f32, body: |mut ui.View<Msg>| -> ()) { styled_column(mut v, widest, top, ui.Style {}, body) }
+
+fn styled_column(mut v: ui.View<Msg>, widest: f32, top: f32, style: ui.Style, body: |mut ui.View<Msg>| -> ()) {
     v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("middle", ui.Box { align: .Center, pad: ui.Insets { left: GUTTER, top, right: GUTTER, bottom: 48.0 } }) { mut v =>
-            v.col("column", ui.Box { max_w: widest, gap: 16.0 }) { mut v => body(mut v) }
+            v.col("column", ui.Box { style: v.style(style), max_w: widest, gap: 16.0 }) { mut v => body(mut v) }
         }
     }
 }
@@ -48,7 +50,7 @@ fn server_list(mut v: ui.View<Msg>, s: Flicks) {
 fn server(mut v: ui.View<Msg>, s: Flicks, key: str, tab: Tab) {
     let name = "Server"
     for p in s.servers.list { if p.key == key { name = p.name.clone() } }
-    column(mut v, 664.0, 32.0) { mut v =>
+    styled_column(mut v, 664.0, 32.0, ABRUPT) { mut v =>
         v.row("back", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center }) { mut v => v.margin_x(-10.0, 0.0); button(mut v, "button", "‹ Servers", small_look(MUTED), .Some(.Go(.Servers))) }
         line(mut v, "title", name, HERO, ink(TEXT))
         v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>

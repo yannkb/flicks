@@ -283,7 +283,7 @@ const SEARCH_ENTRY: Entry = Entry { h: 68.0, radius: 14.0, type: Type { size: 28
 
 fn search(mut v: ui.View<Msg>, s: Flicks) {
     v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.col("search", ui.Box { gap: 32.0, pad: ui.Insets { left: GUTTER, top: 20.0, right: GUTTER, bottom: 56.0 } }) { mut v =>
+        v.col("search", ui.Box { style: v.style(ABRUPT), gap: 32.0, pad: ui.Insets { left: GUTTER, top: 20.0, right: GUTTER, bottom: 56.0 } }) { mut v =>
             entry(mut v, "field", "Movies and shows", s.query, SEARCH_ENTRY, { move q => .Query(q) })
             let query = std.text.trim(s.query)
             if query.is_empty() { line(mut v, "none", "Type to search every server's movies and shows.", BODY, ink(MUTED)) }

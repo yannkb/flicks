@@ -68,9 +68,13 @@ fn work(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, wanted: std.sync.
     let .Some(dir) = dir else { fail problem("no home folder to keep this device's key in") }
     let c = try { client.Client.open(dir)? } catch { e => fail problem("couldn't open this device's key: ${e.message()}") }
     let library = client.Library.open(move c)
-    // Played instead of a stream when a title has one. They also keep the progress made offline.
-    let downloads = try { client.Downloads.open(dir)? } catch { e => fail problem("couldn't open the downloads: ${e.message()}") }
-    defer (move downloads).close()
+    // Played instead of a stream when a title has one. They also keep the progress made offline. None or one.
+    let downloads = Vec.new_linear<client.Downloads>()
+    defer Vec.drain_with(move downloads) { move d => (move d).close() }
+    match move (try client.Downloads.open(dir)) {
+        .Ok(d) => downloads.push_linear(move d)
+        .Err(e) => std.sys.Stdio.eprintln("flicks: couldn't open the downloads: ${e.message()}")
+    }
     if !library.client.servers.is_empty() { desk.tell(.Loaded { catalog: catalog(library, downloads), error: .None, refreshed: false }) }
     refresh(mut library, downloads, desk)
     while (try asks.recv()) is .Ok(a) {
@@ -95,7 +99,7 @@ fn work(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, wanted: std.sync.
             .Progress { key, server, file, progress } => {
                 // Kept with the download to send it later when no server takes it.
                 if (try library.set_progress(key, progress)) is .Err(why) {
-                    if downloads.get(server, file) is .None || (try downloads.set_progress(server, file, progress)) is .Err(_) { std.sys.Stdio.eprintln("flicks: couldn't save progress: ${why.message()}") }
+                    if !keep_progress(downloads, server, file, progress) { std.sys.Stdio.eprintln("flicks: couldn't save progress: ${why.message()}") }
                 }
                 desk.tell(.Saved(catalog(library, downloads)))
             }
@@ -104,11 +108,11 @@ fn work(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, wanted: std.sync.
     }
 }
 
-fn refresh(mut library: client.Library, downloads: client.Downloads, desk: Desk) needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } {
+fn refresh(mut library: client.Library, downloads: [client.Downloads], desk: Desk) needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } {
     if library.client.servers.is_empty() { desk.tell(.NoServers); return }
     let error: Option<str> = .None
     if (try library.refresh()) is .Err(why) { error = .Some(why.message()) }
-    if (try downloads.sync(mut library)) is .Err(why) { std.sys.Stdio.eprintln("flicks: couldn't sync offline progress: ${why.message()}") }
+    for n in 0..downloads.len() { if (try downloads[n].sync(mut library)) is .Err(why) { std.sys.Stdio.eprintln("flicks: couldn't sync offline progress: ${why.message()}") } }
     desk.tell(.Loaded { catalog: catalog(library, downloads), error, refreshed: true })
     desk.tell(.People {
         list: [screens.Paired { key: s.key.clone(), name: s.name.clone(), admin: s.admin, online: library.connection(s.key) is .Some(_) } for s in library.client.servers]
@@ -116,30 +120,42 @@ fn refresh(mut library: client.Library, downloads: client.Downloads, desk: Desk)
     })
 }
 
+/// Whether a download took it.
+fn keep_progress(downloads: [client.Downloads], server: str, file: i64, p: client.Progress) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for n in 0..downloads.len() { if downloads[n].get(server, file) is .Some(_) && (try downloads[n].set_progress(server, file, p)) is .Ok(_) { return true } }
+    false
+}
+
 /// A copy on this device can be played when its server is away, and has the newest progress.
-pub fn catalog(library: client.Library, downloads: client.Downloads) -> screens.Catalog needs { std.sys.Fs } {
+pub fn catalog(library: client.Library, downloads: [client.Downloads]) -> screens.Catalog needs { std.sys.Fs } {
     let titles = library.titles.clone()
-    for i in 0..titles.len() {
-        titles[i].progress = downloads.progress(titles[i])
-        for k in 0..titles[i].sources.len() {
-            let s = titles[i].sources[k]
-            if !s.available && downloads.local_file(s.server, s.item.id) is .Some(_) { titles[i].sources[k].available = true }
+    for n in 0..downloads.len() {
+        for i in 0..titles.len() {
+            titles[i].progress = downloads[n].progress(titles[i])
+            for k in 0..titles[i].sources.len() {
+                let s = titles[i].sources[k]
+                if !s.available && downloads[n].local_file(s.server, s.item.id) is .Some(_) { titles[i].sources[k].available = true }
+            }
         }
     }
     screens.Catalog.of(titles)
 }
 
 /// What to play of a title, and from where: a copy first.
-fn choose(library: client.Library, downloads: client.Downloads, id: u64, t: client.Title) -> Option<Play> needs { std.sys.Fs } {
+fn choose(library: client.Library, downloads: [client.Downloads], id: u64, t: client.Title) -> Option<Play> needs { std.sys.Fs } {
     let at = t.best() ?? 0
     if at >= t.sources.len() { return .None }
     let first = t.sources[at]
-    let source: player.Source = if downloads.local_path(t) is .Some(path) { .File { path } } else {
+    let (local, newest): (Option<str>, Option<client.Progress>) = (.None, t.progress)
+    for n in 0..downloads.len() {
+        local = downloads[n].local_path(t)
+        if downloads[n].progress(t) is .Some(p) { newest = .Some(p) }
+    }
+    let source: player.Source = if local is .Some(path) { .File { path } } else {
         if t.best() is .None { return .None }
         .Server { connection: library.connection(first.server)?, file: first.item.id, size: first.item.size }
     }
-    let progress = if downloads.progress(t) is .Some(p) { Option.Some(p) } else { t.progress }
-    let resume = if progress is .Some(p) && !p.played { p.position.to_f64() / 1000.0 } else { 0.0 }
+    let resume = if newest is .Some(p) && !p.played { p.position.to_f64() / 1000.0 } else { 0.0 }
     .Some(Play { id, source, resume, saving: Saving { key: t.key.clone(), server: first.server.clone(), file: first.item.id } })
 }
 

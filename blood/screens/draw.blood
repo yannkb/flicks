@@ -1,6 +1,10 @@
 /// The window: the screen that is open, the bar over it, and the intro or the player over both.
 namespace screens
 
+/// For a screen whose parts change between tabs or while one types: what leaves would fade over what takes its place. Such
+/// a screen also leaves at once, as the others fade.
+const ABRUPT: ui.Style = ui.Style { snap_children: true }
+
 pub fn draw(s: Flicks, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(ink(BG)) })
     v.stack("root", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
