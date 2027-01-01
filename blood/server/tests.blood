@@ -938,6 +938,23 @@ test "bodies that nobody reads, or that are too long" {
     }
 }
 
+test "a server with all its connections taken still stops" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, client.Native, metadata.Web.Live, platform.Mac, System } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            let all = Vec.new_linear<std.os.Fd>()
+            defer Vec.drain_with(move all) { move fd => std.sys.Net.close_quiet(move fd) }
+            let start = running(dir, |s, port| {
+                // They say nothing, so each is held for 10 seconds.
+                for _ in 0..205 { all.push_linear(std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port }, .None)?) }
+                std.sys.Clock.sleep(std.time.millis(500))
+                now_ns()
+            })?
+            assert now_ns() - start < 5 * SECOND
+        }?
+    }
+}
+
 test "names that Windows keeps" {
     for name in ["con.mkv", "CON\u{a0}.mkv", "Nul .x.mkv", "com¹.mkv", "LPT9\u{3000}.mkv", "CONIN$$.mkv"] { assert !is_film_name(name) }
     for name in ["cone.mkv", "com0.mkv", "a con.mkv", "\u{a0}con.mkv", "com10.mkv"] { assert is_film_name(name) }
