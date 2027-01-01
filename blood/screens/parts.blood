@@ -63,7 +63,15 @@ pub enum Msg {
     Start
 }
 
-fn ink(c: u32, a: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(c, a) }
+/// A colour that lets through what is under it. `pkg/ui` mixes light where a browser and Rune mix sRGB values, which would
+/// make white far too strong over this page, so the share is the one that looks the same: a light colour over the page,
+/// and a dark one over white.
+fn ink(c: u32, a: f32 = 1.0) -> ui.Color {
+    let top = ui.Color.from_rgb(c, 1.0)
+    if a >= 1.0 { return top }
+    let under = if top.g > 0.2 { ui.Color.from_rgb(BG, 1.0) } else { ui.Color.from_rgb(WHITE, 1.0) }
+    top.with_alpha((ui.Color.over_srgb(under, top, a).g - under.g) / (top.g - under.g))
+}
 
 @derive(Copy)
 struct Type { size: f32, face: u8, high: f32 }
@@ -75,7 +83,7 @@ const HEADING: Type = Type { size: 19.0, face: 3, high: 24.0 }
 const EPISODE: Type = Type { size: 16.0, face: 2, high: 20.0 }
 const BUTTON: Type = Type { size: 15.0, face: 2, high: 19.0 }
 const NAME: Type = Type { size: 14.0, face: 2, high: 18.0 }
-const META: Type = Type { size: 14.0, face: 1, high: 18.0 }
+const META: Type = Type { size: 14.0, face: 2, high: 18.0 }
 const BODY: Type = Type { size: 14.0, face: 0, high: 21.0 }
 const SMALL: Type = Type { size: 12.0, face: 1, high: 15.0 }
 
@@ -116,7 +124,7 @@ fn message(mut v: ui.View<Msg>, title: str, detail: str) {
 
 /// What a button looks like, and how it answers the pointer.
 @derive(Copy)
-struct Look { bg: ui.Color, hover: ui.Color, text: ui.Color, radius: f32 = 10.0, type: Type = BUTTON, h: f32 = 46.0, pad: f32 = 22.0 }
+struct Look { bg: ui.Color, hover: ui.Color, text: ui.Color, radius: f32 = 10.0, type: Type = BUTTON, h: f32 = 46.0, pad: f32 = 22.0, wide: bool = false }
 
 fn first_look() -> Look { Look { bg: ink(TEXT), hover: ink(0xe0dbd4), text: ink(BG), pad: 26.0 } }
 fn glass_look() -> Look { Look { bg: ink(WHITE, GLASS), hover: ink(WHITE, 0.26), text: ink(TEXT) } }
@@ -130,7 +138,7 @@ fn word_look(on: bool, off: ui.Color) -> Look {
 /// A button with an icon before its label, or none. Without a message it doesn't answer.
 fn button(mut v: ui.View<Msg>, key: str, label: str, look: Look, move msg: Option<Msg>, icon: str = "") {
     let st = v.style(ui.Style { bg: .Some(look.bg), hover_bg: .Some(look.hover), radius: look.radius })
-    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: look.h }, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.xy(look.pad, 0.0) }) { mut v =>
+    v.row(key, ui.Box { style: st, w: if look.wide { .Fill } else { .Hug }, h: .Fixed { pt: look.h }, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.xy(look.pad, 0.0) }) { mut v =>
         if move msg is .Some(m) { v.on_click(move m); v.cursor(.Pointer) }
         v.describe_label(label)
         if !icon.is_empty() { glyph(mut v, "icon", icon, 14.0, look.text) }
@@ -175,6 +183,6 @@ struct Entry { w: f32 = 0.0, h: f32 = 46.0, radius: f32 = 8.0, type: Type = BODY
 
 /// A field for one line of text. `hint` shows while it is empty.
 fn entry(mut v: ui.View<Msg>, key: str, hint: str, value: str, e: Entry, send: |move str| -> Msg) {
-    let st = v.style(ui.Style { bg: .Some(ink(RAISED)), border: .Some(ink(WHITE, FAINT)), border_w: 1.0, radius: e.radius, color: .Some(ink(TEXT)), caret_ink: .Some(ink(ACCENT)), pad: ui.Insets.xy(e.pad, 0.0), font: e.type.font() })
+    let st = v.style(ui.Style { bg: .Some(ink(RAISED)), border: .Some(ink(WHITE, FAINT)), border_w: 1.0, radius: e.radius, color: .Some(if value.is_empty() { ink(MUTED, 0.6) } else { ink(TEXT) }), caret_ink: .Some(ink(ACCENT)), pad: ui.Insets.xy(e.pad, 0.0), font: e.type.font() })
     v.field(key, hint, value, ui.FieldSpec { w: if e.w > 0.0 { .Fixed { pt: e.w } } else { .Fill }, h: .Fixed { pt: e.h }, style: st }, send)
 }

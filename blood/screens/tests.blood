@@ -54,12 +54,14 @@ fn Stage.click(mut s: Stage, r: ui.Rect) {
 
 /// Types in the field of a form.
 fn Stage.fill(mut s: Stage, text: str) {
-    let .Some(r) = s.at("root/server/page/middle/column/form/field") else { assert "no field" == ""; return }
+    let found: Option<ui.Rect> = .None
+    for tab in ["folders", "users", "add_device"] { if s.at("root/server/page/middle/column/$tab/form/field") is .Some(r) { found = .Some(r) } }
+    let .Some(r) = found else { assert "no field" == ""; return }
     s.click(r)
     s.write(text)
 }
 
-fn Stage.code(s: Stage) -> Option<ui.Rect> { s.at("root/server/page/middle/column/pairing/qr") }
+fn Stage.code(s: Stage) -> Option<ui.Rect> { s.at("root/server/page/middle/column/add_device/pairing/qr") }
 
 /// How clearly the first thing that says `text` shows.
 fn Stage.opacity(s: Stage, text: str) -> f32 {
@@ -262,9 +264,9 @@ test "a pairing shows its link as a code and never as text" {
     assert !s.shows(LINK)
     let .Some(r) = s.code() else { assert false; return }
     let .Some(q) = Qr.of(LINK) else { assert false; return }
-    // Whole pixels at two for each point, and four modules of white around it.
-    let m = r.w / (q.size + 8).to_f32()
-    assert r.w <= 220.0 && r.w > 180.0 && m * 2.0 == (m * 2.0).floor()
+    // Whole pixels at two for each point, and at least four modules of white around it.
+    let m = (220.0 / (q.size + 8).to_f32() * 2.0).floor() / 2.0
+    assert r.w == 220.0 && r.h == 220.0
     let dark = 0.0f32
     for p in s.scene.slab.v.decl.paints { assert p.mark.at.x >= 4.0 * m && p.mark.at.x + p.mark.at.w <= r.w - 4.0 * m; dark += p.mark.at.w * p.mark.at.h }
     assert (dark / (m * m) + 0.5).to_u64() == q.dark.count { d => d }

@@ -8,8 +8,11 @@ const ART_RADIUS: f32 = 6.0
 /// How much the tile under the pointer grows, and the room above it for that.
 const LIFT: f32 = 1.08
 const ABOVE: f32 = 16.0
-/// Under the picture: a line of progress, the name and the facts.
-const CAPTION_H: f32 = 72.0
+/// Under the picture: the name and the facts, and a line of progress over them for what has begun.
+const CAPTION_H: f32 = 48.0
+const PROGRESS_H: f32 = 15.0
+/// 0.4 in Rust, which mixes sRGB values.
+const DIMMED: f32 = 0.2
 const DOT: str = "  ·  "
 
 fn home(mut v: ui.View<Msg>, s: Flicks) {
@@ -58,12 +61,15 @@ fn hero(mut v: ui.View<Msg>, s: Flicks) {
 
 const OFFLINE: str = "Offline: its server didn't answer."
 
+fn backdrop(t: client.Title) -> Option<str> {
+    let .Some(from) = source(t) else { return .None }
+    art_name(t.sources[from].item, .Backdrop)
+}
+
 /// The backdrop of a title over the width of the window. Without one there is room for the bar instead. Returns the
 /// space between it and what follows.
 fn band(mut v: ui.View<Msg>, s: Flicks, t: u64) -> f32 {
-    let title = s.catalog.titles[t]
-    let .Some(from) = source(title) else { return BAR_H + 28.0 }
-    if art_name(title.sources[from].item, .Backdrop) is .None { return BAR_H + 28.0 }
+    if backdrop(s.catalog.titles[t]) is .None { return BAR_H + 28.0 }
     v.row_ix(t, ui.Box {}) { mut v => artwork(mut v, "band", s.art(t, .Backdrop), s.w, BAND_H, ui.Color.clear()) }
     28.0
 }
@@ -91,7 +97,7 @@ fn shelf(mut v: ui.View<Msg>, s: Flicks, i: u64) {
     let wide = is_wide(r.name)
     let size = if wide { STILL } else { POSTER }
     let pitch = size.w + TILE_GAP
-    let high = ABOVE + size.h + CAPTION_H
+    let high = ABOVE + size.h + CAPTION_H + if r.titles.any({ t => watched(s.catalog.titles[t]) is .Some(_) }) { PROGRESS_H } else { 0.0 }
     let end = most(s, i)
     let at = if i < s.strips.len() { std.num.min<f32>(s.strips[i], end) } else { 0.0 }
     let glide = s.glide == Option.Some(i)
@@ -100,7 +106,7 @@ fn shelf(mut v: ui.View<Msg>, s: Flicks, i: u64) {
     let n = r.titles.len()
     let first = std.num.min<u64>((std.num.max<f32>(at - margin - GUTTER, 0.0) / pitch).to_u64(), n)
     let last = std.num.min<u64>(((at + s.w + margin) / pitch).to_u64() + 1, n)
-    v.col_ix(i, ui.Box { h: .Hug }) { mut v =>
+    v.col_ix(i, ui.Box { h: .Hug, pad: ui.Insets { bottom: 36.0 } }) { mut v =>
         v.row("head", ui.Box { pad: ui.Insets.xy(GUTTER, 0.0) }) { mut v => line(mut v, "name", r.name, HEADING, ink(TEXT)) }
         v.stack("shelf", ui.Box { h: .Fixed { pt: high } }) { mut v =>
             let id = v.scope_id()
@@ -156,7 +162,7 @@ fn tile(mut v: ui.View<Msg>, s: Flicks, t: u64, whole: bool, wide: bool) {
         else if group.year is .Some(y) { "$y" }
         else { "" }
     let size = if wide { STILL } else { POSTER }
-    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), opacity: if offline { 0.4 } else { 1.0 } })
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), opacity: if offline { DIMMED } else { 1.0 } })
     v.col("tile", ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Hug }) { mut v =>
         let id = v.scope_id()
         v.on_click(.Open(t))
@@ -167,7 +173,7 @@ fn tile(mut v: ui.View<Msg>, s: Flicks, t: u64, whole: bool, wide: bool) {
             artwork(mut v, "picture", s.art(t, if wide { .Still } else { .Poster }), size.w, size.h, ink(RAISED))
         }
         gap(mut v, "under", 12.0)
-        if done is .Some(d) { progress(mut v, "progress", size.w, d); gap(mut v, "after", 9.0) }
+        if done is .Some(d) { progress(mut v, "progress", size.w, d); gap(mut v, "after", PROGRESS_H - 3.0) }
         line(mut v, "name", group.name, NAME, ink(TEXT))
         gap(mut v, "between", 3.0)
         line(mut v, "sub", sub, SMALL, ink(MUTED))
@@ -196,9 +202,10 @@ fn detail(mut v: ui.View<Msg>, s: Flicks, key: GroupKey) {
         v.col("info", ui.Box { max_w: 680.0 + 2.0 * GUTTER, gap: 14.0, pad: ui.Insets { left: GUTTER, top, right: GUTTER } }) { mut v =>
             lines(mut v, "name", group.name, DISPLAY, ink(TEXT))
             line(mut v, "facts", std.text.join(facts, DOT), META, ink(MUTED))
-            gap(mut v, "over", if s.offline(next) { 0.0 } else { 2.0 })
-            if s.offline(next) { word(mut v, "offline", OFFLINE, BODY, ink(MUTED)) }
-            else { button(mut v, "play", label, first_look(), .Some(.Play(next)), "play.fill") }
+            v.row("action", ui.Box { pad: ui.Insets { top: if s.offline(next) { 8.0 } else { 10.0 } } }) { mut v =>
+                if s.offline(next) { word(mut v, "offline", OFFLINE, BODY, ink(MUTED)) }
+                else { button(mut v, "play", label, first_look(), .Some(.Play(next)), "play.fill") }
+            }
         }
         if group.is_show() { season(mut v, s, titles, next) }
         gap(mut v, "end", 56.0)
@@ -250,7 +257,7 @@ fn episode(mut v: ui.View<Msg>, s: Flicks, t: u64) {
     if episode_label(item) is .Some(e) { facts.push(e) }
     if item.duration_ms is .Some(ms) { facts.push(duration(ms)) }
     push_quality(mut facts, item)
-    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), opacity: if offline { 0.4 } else { 1.0 } })
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), opacity: if offline { DIMMED } else { 1.0 } })
     v.row("episode", ui.Box { style: st, gap: 20.0, align: .Center, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
         let id = v.scope_id()
         if !offline { v.on_click(.Play(t)); v.cursor(.Pointer) }
@@ -267,7 +274,7 @@ fn episode(mut v: ui.View<Msg>, s: Flicks, t: u64) {
         v.col("words", ui.Box { gap: 6.0 }) { mut v =>
             line(mut v, "name", name, EPISODE, ink(TEXT))
             line(mut v, "facts", std.text.join(facts, DOT), SMALL, ink(MUTED))
-            if watched(s.catalog.titles[t]) is .Some(d) { gap(mut v, "over", 0.0); progress(mut v, "progress", 160.0, d) }
+            if watched(s.catalog.titles[t]) is .Some(d) { v.col("how far", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v => progress(mut v, "progress", 160.0, d) } }
         }
     }
 }

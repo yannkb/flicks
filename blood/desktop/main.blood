@@ -1,0 +1,59 @@
+/// `flicks` opens the window. `flicks --snap FILE.png SCENE [WIDTH HEIGHT]` draws one of `screens.SCENES` into a file.
+namespace desktop
+
+fn declare(s: screens.Flicks, mut sh: ui.app.Shell<ui.app.Main, screens.Msg>) {
+    sh.window_with(ui.app.MAIN, "Flicks", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(s.w, s.h), min: .Some(ui.Size.new(720.0, 480.0)), toolbar: .Unified {} }
+        theme: .Dark
+        capacity: 4096
+    })
+}
+
+/// Takes the size of the window, and whether there is one.
+fn measure(mut r: ui.app.Runner<ui.app.Main, screens.Msg>, mut s: screens.Flicks) -> bool needs { ui.WindowHost } {
+    let .Some(i) = r.window(ui.app.MAIN) else { return false }
+    if i.w != s.w || i.h != s.h { s.w = i.w; s.h = i.h; r.invalidate(ui.app.MAIN) }
+    true
+}
+
+fn add_fonts(mut r: ui.app.Runner<ui.app.Main, screens.Msg>) needs { ui.WindowHost } {
+    let fonts = ui.app.FontSet.new()
+    fonts.add(screens.FACE_ITALIC, ".AppleSystemUIFontMediumItalic")
+    fonts.add(screens.FACE_ITALIC + 1, ".AppleSystemUIFontBoldItalic")
+    r.set_fonts(move fonts)
+}
+
+fn snap(file: str, scene: str, w: f32, h: f32) -> u8 needs { ui.WindowHost, Assets, std.sys.Stdio } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, screens.Msg>()
+    defer r.close()
+    let s = screens.Flicks { w, h }
+    s.scene(scene, r.now_ns())
+    let turns: u64 = 0
+    while r.next(mut s, declare, { _w, s, mut v => screens.draw(s, mut v) }, { mut s, move m, mut c => s.on(move m, 0, mut c) }) {
+        if !measure(mut r, mut s) { continue }
+        if turns == 0 { add_fonts(mut r) }
+        if turns == 0 { s.pictures = upload_all(mut r) }
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+        turns += 1
+        // So that what fades in is there.
+        if turns < 90 { continue }
+        let done = false
+        r.with_window(ui.app.MAIN) { mut w => done = w.screenshot(file) }
+        return if done { 0 } else { 1 }
+    }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Assets, std.sys.Host } {
+        let args = std.os.args()
+        let size: fn(str) -> f32 = number
+        if args.len() > 2 && args[0] == "--snap" {
+            return snap(args[1], args[2], if args.len() > 4 { size(args[3]) } else { 1180.0 }, if args.len() > 4 { size(args[4]) } else { 760.0 })
+        }
+        0
+    }
+}
+
+fn number(t: str) -> f32 { (std.num.parse_f64(t) ?? 0.0).to_f32() }

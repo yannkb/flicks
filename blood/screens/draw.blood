@@ -37,8 +37,20 @@ pub fn Flicks.is_solid(s: Flicks) -> bool {
     match s.screen { .Home | .Detail(_) => s.scrolled > BAND_H - BAR_H - 160.0, _ => true }
 }
 
+/// Whether something of the page is under the bar. Otherwise its blur would show light from what is below it.
+fn Flicks.is_over(s: Flicks) -> bool {
+    let first: Option<u64> = match s.screen {
+        .Home => if s.status is .Ready { featured(s.catalog) } else { Option<u64>.None }
+        .Detail(key) => if s.catalog.group(key) is .Some(g) { .Some(s.catalog.groups[g].titles[0]) } else { Option<u64>.None }
+        _ => .None
+    }
+    if s.scrolled > 0.0 || s.intro is .Some(_) { return true }
+    let .Some(t) = first else { return false }
+    backdrop(s.catalog.titles[t]) is .Some(_)
+}
+
 fn bar(mut v: ui.View<Msg>, s: Flicks) {
-    let st = v.style(ui.Style { bg: .Some(ink(BG, if s.is_solid() { 0.94 } else { 0.22 })), overlay: true, blocks_input: false, frost: 1.0, transition: .Curve(motion.Spring { duration: 0.35, bounce: 0.0 }) })
+    let st = v.style(ui.Style { bg: .Some(ink(BG, if s.is_solid() { 0.94 } else { 0.22 })), overlay: true, blocks_input: false, frost: if s.is_over() { 1.0 } else { 0.0 }, transition: .Curve(motion.Spring { duration: 0.35, bounce: 0.0 }) })
     v.row("bar", ui.Box { style: st, h: .Fixed { pt: BAR_H }, align: .Center, gap: 4.0, pad: ui.Insets { left: bar_left(s), right: GUTTER - 14.0 } }) { mut v =>
         // While the intro's logo is on its way here.
         let hidden = s.intro is .Some(_) && !s.reduced
