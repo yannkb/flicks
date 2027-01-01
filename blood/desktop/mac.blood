@@ -12,6 +12,7 @@ pub shareable extern service Mac {
     fn reduced() -> i32 = "fd_reduced"
     fn hide_pointer() = "fd_hide_pointer"
     fn copy(text: [u8], seconds: f64) = "fd_copy"
+    fn forget() = "fd_forget"
     fn dropped(mut out: [u8]) -> u64 = "fd_dropped"
 }
 

@@ -50,6 +50,8 @@ pub fn Booth.run(b: Booth, desk: Desk, queue: Queue) needs { Projection } {
 }
 
 fn Booth.show(b: Booth, play: Play, desk: Desk, queue: Queue) needs { Projection } fails { Problem } {
+    // Closed while it waited for the play before it.
+    if !queue.is_for(play.id) { return }
     let l = player.Link.new()
     defer (move l).close()
     let failed: Option<str> = .None
@@ -87,6 +89,8 @@ fn Booth.perform(b: Booth, play: Play, mut p: player.Player, desk: Desk, queue: 
     defer (move held).close()
     let id = play.id
     if play.resume > 0.0 && play.resume < p.duration() { try { p.seek(play.resume)? } catch { e => fail problem(e.message()) } }
+    // The order to stop may have gone to the play before it, which reads and drops what isn't its own.
+    if !queue.is_for(id) { return }
     p.play()
     desk.tell(.Opened { id, tracks: tracks(p), duration: p.duration() })
 

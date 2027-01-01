@@ -117,7 +117,6 @@ fn menu(mut v: ui.View<Msg>, p: Player, m: Menu) {
             v.col("hint", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => lines(mut v, "text", "Drop an .srt or .vtt file on the video to add one.", SMALL, ink(MUTED)) }
         }
     }
-    keeps(mut v)
 }
 
 fn option(mut v: ui.View<Msg>, key: str, label: str, on: bool, move pick: Command) {

@@ -133,7 +133,8 @@ pub fn Flicks.on(mut s: Flicks, move m: Msg, now: u64, mut c: ui.Cmds<Msg>) {
     match move m {
         .Go(to) => { if to is .Search { c.focus(ui.key("root").child("search").child("page").child("search").child("field")) }; s.go(to) }
         .Back => s.go_back()
-        .Open(t) => { let key = s.catalog.groups[s.catalog.group_of[t]].key.clone(); s.go(.Detail(key)) }
+        // A click may be on what was drawn before the library changed.
+        .Open(t) => { if t >= s.catalog.titles.len() { return }; let key = s.catalog.groups[s.catalog.group_of[t]].key.clone(); s.go(.Detail(key)) }
         .Play(t) => s.play(t, now)
         .Season(n) => { s.season = n }
         .Query(q) => s.search(q)

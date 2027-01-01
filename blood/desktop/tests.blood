@@ -268,7 +268,15 @@ test "a booth plays one film after the other" {
                 assert q.took(std.u64.MAX).1
                 heard = []
                 // A film that can't be opened, and the next one plays anyway: paused, moved and stopped.
+                q.switch(.Some(2))
                 let _ = b.plays.try_send(a_play(2, "$dir/bad", 0.0))
+                for _ in 0u64..5000 { if heard.is_empty() { heard = told(desk.news); std.sys.Clock.sleep(std.time.millis(1)) } }
+                // One that was closed before its turn never starts, even if its order to stop was lost.
+                q.switch(.Some(4))
+                q.switch(.None)
+                let _ = b.plays.try_send(a_play(4, "$dir/film", 0.0))
+                let _ = b.plays.try_send(a_play(4, "$dir/bad", 0.0))
+                std.sys.Clock.sleep(std.time.millis(300))
                 q.switch(.Some(3))
                 // Orders for a play that is over don't count.
                 let _ = b.orders.try_send((1, Order.Do(.Stop)))

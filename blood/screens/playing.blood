@@ -66,6 +66,7 @@ pub struct Player {
 
 /// `now` in nanoseconds, here and below.
 pub fn Flicks.play(mut s: Flicks, title: u64, now: u64) {
+    if title >= s.catalog.titles.len() { return }
     let t = s.catalog.titles[title].clone()
     let .Some(best) = t.best() else { return }
     let name = t.item.title.clone()

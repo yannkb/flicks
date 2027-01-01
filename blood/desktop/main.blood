@@ -135,7 +135,6 @@ fn run(mut a: App, b: Backstage) needs { ui.WindowHost, ui.MacUnsafeHost, flicks
             a.s.pictures = upload_all(mut r)
             a.s.reduced = Mac.reduced() != 0
             Mac.launched(asset(.Icon))
-            a.s.asks.push(.Refresh)
             if a.s.intro is .Some(_) { let _ = r.send(mut a, ui.app.MAIN, .Start, { mut a, move m, mut c => a.s.on(move m, 0, mut c) }) }
             r.invalidate(ui.app.MAIN)
         }
@@ -163,7 +162,8 @@ fn run(mut a: App, b: Backstage) needs { ui.WindowHost, ui.MacUnsafeHost, flicks
         if moved || a.s.is_solid() != was { changed = true }
 
         while b.desk.news.try_recv() is .Ok(n) { a.hear(n, now); changed = true }
-        while next_dropped() is .Some(path) { a.s.dropped(path); changed = true }
+        // The first of them counts.
+        if next_dropped() is .Some(path) { a.s.dropped(path); changed = true; while next_dropped() is .Some(_) {} }
         if a.s.intro is .Some(x) && x.at is .None && (i.focused || now - a.opened > FRONT_WAIT) {
             a.s.in_front(i.focused)
             a.s.tick_intro(now.to_f64() / 1e9)
@@ -212,6 +212,7 @@ fn open() needs { ui.WindowHost, ui.MacUnsafeHost, player.Decoding, std.sys.Env,
         for n in 0..BOOTHS { tasks.push_linear(fork { b.booths[n].run(b.desk, b.queue) }) }
         let a = App { s: screens.Flicks { connected: true, intro: .Some(screens.Intro {}) }, bell }
         run(mut a, b)
+        Mac.forget()
         // A film or a server that answers late shouldn't hold the app back.
         std.os.exit(0)
         // Never reached: for the compiler, which wants all of it closed.

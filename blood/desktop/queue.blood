@@ -44,6 +44,9 @@ pub fn Queue.switch(q: Queue, id: Option<u64>) needs { flicks_gpu.Metal } {
     q.line.with { mut l => l.empty(); l.id = id; l.playing = false; l.clear = true }
 }
 
+/// Whether the screen still has this play open.
+pub fn Queue.is_for(q: Queue, id: u64) -> bool { q.line.with { mut l => l.id == Option.Some(id) } }
+
 /// Of a play that isn't shown any more, nothing is taken.
 pub fn Queue.show(q: Queue, id: u64, move drawn: flicks_gpu.Drawn, due: u64, again: bool) needs { flicks_gpu.Metal } {
     let w = Waiting { drawn: move drawn, due }

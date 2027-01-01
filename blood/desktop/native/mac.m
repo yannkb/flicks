@@ -118,6 +118,14 @@ int32_t fd_reduced(void) { return NSWorkspace.sharedWorkspace.accessibilityDispl
 // Until it moves.
 void fd_hide_pointer(void) { [NSCursor setHiddenUntilMouseMoves:YES]; }
 
+static NSInteger secret = -1;
+
+// Takes the secret off the clipboard, unless something else was copied since.
+void fd_forget(void) {
+    if (secret >= 0 && NSPasteboard.generalPasteboard.changeCount == secret) [NSPasteboard.generalPasteboard clearContents];
+    secret = -1;
+}
+
 // A secret: clipboard managers leave it out, it stays on this Mac, and it goes after a while unless something else was copied.
 void fd_copy(const uint8_t *text, uint64_t len, double seconds) {
     @autoreleasepool {
@@ -128,9 +136,13 @@ void fd_copy(const uint8_t *text, uint64_t len, double seconds) {
         [p setString:s forType:NSPasteboardTypeString];
         [p setString:@"" forType:@"org.nspasteboard.ConcealedType"];
         [p setString:@"" forType:@"org.nspasteboard.TransientType"];
-        NSInteger mine = p.changeCount;
+        NSInteger mine = secret = p.changeCount;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; fd_forget(); }];
+        });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (p.changeCount == mine) [p clearContents];
+            if (secret == mine) fd_forget();
         });
     }
 }

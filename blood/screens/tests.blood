@@ -319,6 +319,21 @@ test "the controls go away with the pointer and come back" {
     assert s.shows("✓") && s.shows("English (SDH)")
     s.press("English (SDH)")
     assert s.asked() == "tell 1 subtitle 3" && !s.shows("English (SDH)")
+    // The menu went away under the pointer, which isn't on the controls.
+    s.app.player_shown(1, Shown { playing: true }, 1264.0, s.now + 9_000_000_000)
+    assert s.app.hides_pointer()
+}
+
+test "a click on what was drawn before the library changed" {
+    let s = staged("home")
+    let .Some(r) = s.find("Resume") else { assert false; return }
+    s.app.loaded(Catalog {}, .None, true)
+    s.click(r)
+    assert s.asked() == ""
+    for t in [0u64, 99] {
+        s.app.play(t, 0)
+        assert s.app.player.is_empty() && s.app.asks.is_empty()
+    }
 }
 
 test "the bar of the film is dragged" {
