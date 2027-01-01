@@ -181,6 +181,19 @@ class Given(Fake):
         for at, x in what or []: b[at] = x
         return 200, bytes(b)
 
+def aimed(d):
+    """Parts with one thing wrong each: a picture that needs the one before, and samples of another length or size."""
+    def at(x, b): i = x.index(b"trun") + 4; flags = int.from_bytes(x[i + 1 : i + 4], "big"); n = int.from_bytes(x[i + 4 : i + 8], "big"); return i + 8 + 4 * bool(flags & 1) + 4 * bool(flags & 4), [4 * bool(flags & f) for f in (256, 512, 1024, 2048)], n
+    def put(i, v): return [(i + k, x) for k, x in enumerate(v.to_bytes(4, "big"))]
+    for k in (0, 3, 7):
+        x = open(f"{d}/0/{k}.m4s", "rb").read(); i = x.index(b"mdat"); yield {f"0/{k}.m4s": [(x.index(b"\x65", i), 0x41)]}
+        x = open(f"{d}/v480/{k}.m4s", "rb").read(); i = x.index(b"mdat"); yield {f"v480/{k}.m4s": [(x.index(b"\x65", i), 0x41)]}
+    for name, row in (("0/2.m4s", -1), ("0/2.m4s", -2), ("0/7.m4s", -1), ("a1/2.m4s", 3), ("a1/2.m4s", -1)):
+        x = open(f"{d}/{name}", "rb").read(); i, wide, n = at(x, x); i += sum(wide) * (row % n)
+        if wide[0]:
+            for v in (1, int.from_bytes(x[i : i + 4], "big") - 1, int.from_bytes(x[i : i + 4], "big") * 3): yield {name: put(i, v)}
+        if wide[3]: yield {name: put(i + sum(wide[:3]), 1)}
+
 def cases(rust, blood, out):
     text = open(out).read(); text = text[: text.index("\nstream ") + 1] if "\nstream " in text else text
     parts = {l.split(" ")[1]: base64.b64decode(l.split(" ")[2]) for l in text.split("\n") if l.startswith("part ")}
@@ -193,6 +206,7 @@ def cases(rust, blood, out):
         for i in range(20):
             x = r.choice(names); size = os.path.getsize(f"{t}/d/1/{x}")
             plans.append({x: [(r.randrange(min(size, 1200)), r.randrange(256)) for _ in range(r.choice((1, 3, 20)))]})
+        plans += aimed(t + "/d/1")
         for i, plan in enumerate(plans):
             fake.now = plan; size = len(parts["large"]) if plan.get("master.m3u8") in (404, 422, 503) else 0; lines = script(r, 30, 250); open(t + "/s", "w").write(lines)
             x = subprocess.run([rust, "net", f"127.0.0.1:{fake.port}", requests.b64(fake.key.public), "1", str(size), t + "/s", "here"], capture_output=True, env={**os.environ, "THREADS": "1"}, check=True).stdout.decode().replace("connection error", "connection closed before the answer was whole")

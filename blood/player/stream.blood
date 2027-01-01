@@ -234,7 +234,7 @@ struct Cutter {
     /// Rung when the position or `held` changed. One ring waits at most.
     priv moved: std.sync.Channel<u8>
     /// Of the film, in milliseconds: where it plays, and up to where it is loaded.
-    priv position: std.sync.Atomic<u32>
+    position: std.sync.Atomic<u32>
     priv loaded: std.sync.Atomic<u32>
     priv throughput: std.sync.Atomic<u64>
     priv held: std.sync.Atomic<u64>

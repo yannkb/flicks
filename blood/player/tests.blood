@@ -390,6 +390,8 @@ test "what can't be asked for" {
                 assert p.cues()[0].text() == "beside"
                 p.choose_subtitle(.Some(3))?
                 assert p.cues() == own
+                p.tracks[3].enabled = false
+                assert (try p.choose_subtitle(.Some(3))) is .Err(.Track)
                 p.choose_subtitle(.None)?
                 assert p.cues().is_empty() && p.subtitle() is .None
                 // A late caller gets the last picture only.
@@ -467,6 +469,27 @@ test "ranges come once, and a stall waits" {
     }
 }
 
+test "a near server sends the film whole if it is fast" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks } {
+        let large = part("large")?
+        let f = Fake.new(large)?
+        defer (move f).close()
+        for (name, data) in move cut_stream(part("small")?, large)? { f.parts.insert(name, data) }
+        f.serve { at =>
+            let p = Place { connection: client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at), file: 1 }
+            // Some tries, for a busy machine.
+            let whole = 0u64
+            for _ in 0u64..20 { if whole == 0 && p.offer(large.len())? is .None { whole += 1 } }
+            assert whole == 1 && p.offer(0)? is .Some(_)
+            // The film doesn't come, so parts do, and soon.
+            f.stalls.with { mut x => x = "/files/1" }
+            let from = std.perf.now_ns()
+            assert p.offer(large.len())? is .Some(_) && std.perf.now_ns() - from < 5 * SECOND
+            f.stalls.with { mut x => x = "" }
+        }?
+    }
+}
+
 test "a stall of the network" {
     provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
         let large = part("large")?
@@ -477,7 +500,7 @@ test "a stall of the network" {
         f.serve { at =>
             // Without a size there is no try whether the film could come as it is.
             let c = client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at)
-            with_player(.Server { connection: c, file: 1, size: 0 }, 1, .None) { mut p, _ =>
+            with_player(.Server { connection: c, file: 1, size: 0 }, 1, .None) { mut p, l =>
                 let .Some(s) = p.stats().adaptive else { return }
                 assert s.tier == .P480 && s.throughput > 0 && (p.duration() - 30.0).abs() < 0.001
                 p.play()
@@ -493,6 +516,8 @@ test "a stall of the network" {
                 assert p.state() == .Buffering && slow < 30
                 let at = p.position()
                 assert at > 7.5 && at < 8.1 && p.pending
+                // What is loaded ahead is counted from here.
+                assert l.cutter.position.load(.Acquire) > 7000
                 now += 5 * SECOND
                 assert !p.step(now)? && p.position() == at
                 // A seek ends the wait.
