@@ -121,6 +121,9 @@ priv fn ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, until: u64) nee
     if got is .None { fail io(.TimedOut) }
 }
 
+/// Waits until `fd` has something to read, `until` passes or the task is cancelled.
+pub fn wait_readable(fd: std.os.Fd, until: u64) needs { std.sys.Poll } { let _ = try ready(fd.borrow(), .Readable, until) }
+
 /// The addresses of a name, asked on another thread, since the system's call can't be stopped.
 priv fn lookup(name: str, port: u16, until: u64) -> Vec<std.sys.SocketAddr> needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
     let raw_fd: i32 = -1
@@ -172,9 +175,61 @@ priv fn dial(addrs: [std.sys.SocketAddr], until: u64) -> std.os.Fd needs { std.s
 }
 
 /// A connection, and where the bytes stop on their way between it and TLS.
-priv linear struct Wire { fd: std.os.Fd, tls: u64, piece: Vec<u8>, bytes: std.bytes.Bytes }
+pub linear struct Wire { fd: std.os.Fd, tls: u64, piece: Vec<u8>, bytes: std.bytes.Bytes }
 
-fn Wire.close(move w: Wire) needs { Native, std.sys.Net } {
+/// The side of a server: TLS over a connection that was accepted and doesn't block. `chain` has its certificates, in a
+/// row, the first one for `key`.
+pub fn Wire.accept(move fd: std.os.Fd, key: SecretKey, chain: [u8], until: u64) -> Wire needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let tls = Native.tls_serve(key.bytes, chain)
+    if tls == 0 {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls { why: "the key doesn't fit the certificate" }
+    }
+    let w = Wire { fd, tls, piece: Vec.filled(PIECE, 0), bytes: std.bytes.Bytes.with_capacity(PIECE) }
+    errdefer Wire.close(move w)
+    w.handshake(until)?
+    move w
+}
+
+/// Adds what came to `into`, after waiting for it. False if nothing more comes.
+pub fn Wire.read(mut w: Wire, mut into: Vec<u8>, until: u64) -> bool needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        let got = Native.tls_read(w.tls, mut w.piece)
+        if got > 0 {
+            into.push_bytes(w.piece[0..got.to_u64()])
+            return true
+        }
+        if got == ENDED { return false }
+        if got != NONE { fail broken(w.why()) }
+        // Keys can change on the way, which needs an answer.
+        w.push(until)?
+        if !w.pull(until)? { return false }
+    }
+    false
+}
+
+pub fn Wire.write(mut w: Wire, data: [u8], until: u64) needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    if data.is_empty() { return }
+    if Native.tls_write(w.tls, data) != 1 { fail .Tls { why: "out of memory" } }
+    w.push(until)?
+}
+
+/// Says that nothing more will come.
+pub fn Wire.end(mut w: Wire, until: u64) needs { Native, std.sys.Net, std.sys.Poll } {
+    Native.tls_end(w.tls)
+    let _ = try w.push(until)
+}
+
+/// A certificate for `key` that it signs itself, for so long around now. Times are seconds since 1970.
+pub fn own_certificate(key: SecretKey, name: str, from: i64, to: i64) -> Vec<u8> needs { Native } fails { Error } {
+    let out: Vec<u8> = Vec.filled(2048, 0)
+    let n = Native.certificate(key.public().bytes(), name, key.bytes, name, 0, from, to, mut out)
+    if n == 0 { fail .Tls { why: "no certificate for this key" } }
+    out.truncate(n)
+    out
+}
+
+pub fn Wire.close(move w: Wire) needs { Native, std.sys.Net } {
     let Wire { fd, tls, piece: _, bytes: _ } = move w
     Native.tls_close(tls)
     std.sys.Net.close_quiet(move fd)

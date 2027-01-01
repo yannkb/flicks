@@ -1,0 +1,21 @@
+namespace container.mkv
+
+/// The parts of the file that have to be read to play it: what comes before the first cluster, and the elements that its
+/// index says are after it. They aren't sorted, and can be the same twice.
+pub fn header_spans() -> Vec<container.Span> needs { container.Source } fails { container.Error } {
+    let f = open()?
+    let size = container.Source.size()
+    let out: Vec<container.Span> = []
+    let first = f.first_cluster ?? size
+    if first > 0 { out.push(container.Span { from: 0, to: first }) }
+    for s in f.seeks {
+        if !(s.id == INFO || s.id == TRACKS || s.id == CUES || s.id == SEEK_HEAD || s.id == CHAPTERS) { continue }
+        let from = f.inner.saturating_add(s.position)
+        if from >= size { continue }
+        let .Some(h) = Head.read(container.Source.read_at(from, std.num.min<u64>(size - from, 32))?, from) else { continue }
+        let .Some(length) = h.size else { continue }
+        let to = h.inner().saturating_add(length)
+        if h.id == s.id && to <= size { out.push(container.Span { from, to }) }
+    }
+    out
+}

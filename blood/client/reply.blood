@@ -340,7 +340,7 @@ priv fn framing_of(d: [u8], fields: [Field], status: u16, old: bool) -> Framing 
 }
 
 /// Digits only: no sign, no blanks.
-priv fn digits(text: str) -> Option<u64> {
+pub fn digits(text: str) -> Option<u64> {
     if text.is_empty() { return .None }
     let n: u64 = 0
     for b in std.bytes.of_str(text) {

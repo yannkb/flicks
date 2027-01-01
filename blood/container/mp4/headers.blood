@@ -1,0 +1,18 @@
+namespace container.mp4
+
+/// The parts of the file that have to be read to play it: all of `ftyp` and `moov`, and the headers of the other boxes.
+pub fn header_spans() -> Vec<container.Span> needs { container.Source } fails { container.Error } {
+    let size = container.Source.size()
+    let out: Vec<container.Span> = []
+    let (at, found): (u64, bool) = (0, false)
+    while size - at >= 8 {
+        let h = Header.parse(container.Source.read_at(at, std.num.min(size - at, HEADER_MOST))?)?
+        let to = std.num.min<u64>(at.saturating_add(h.whole ?? size - at), size)
+        let is_moov = h.kind == FourCc.of("moov")
+        if is_moov { found = true }
+        out.push(container.Span { from: at, to: if is_moov || h.kind == FourCc.of("ftyp") { to } else { at + h.size } })
+        at = to
+    }
+    if !found { fail container.Error.Invalid { message: "no moov box" } }
+    out
+}
