@@ -390,6 +390,9 @@ test "a click on what was drawn before the library changed" {
         s.app.play(t, 0)
         assert s.app.player.is_empty() && s.app.asks.is_empty()
     }
+    // Nor the arrow of a row that is gone.
+    for row in [0u64, 99] { s.send(.Strip { row, dx: 100.0, glide: true }) }
+    assert s.app.strips.all { x => x == 0.0 }
 }
 
 test "the bar of the film is dragged" {

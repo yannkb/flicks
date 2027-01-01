@@ -364,6 +364,8 @@ Kept from Rust: a film waits for the library's refresh before it starts, up to 5
 
 A reviewer found six mistakes, all fixed: a click on what was drawn before the library changed ended the app, a film that was closed while it waited for the one before could play unseen, the pairing link stayed on the clipboard when the app was closed within 5 minutes, the library was refreshed twice at the start, the controls stayed after a choice in a menu, and of several dropped files the last one counted. No test closes a film while it opens.
 
+Of random breaks on purpose that compile, the tests of `desktop` notice 67 of 88 and those of `screens` 132 of 197; 10 of `screens` weren't tried again after the last tests were added. Most of what `screens` misses is a size, a margin or a colour, which is left to the eye: 52 breaks, with a few that do more, such as the controls that stay when a menu opens. `desktop` misses the fade of the intro's sound when it is skipped (7), the sign of a film that waits for data, and what only a log or a limit shows.
+
 Three films can be open at once, each in a task of its own. When a server stalls, the third film opened after that one waits until it gives up; Rust has no such limit.
 
 Not judged yet: how it looks and sounds to a person, a screen of 120 Hz, VoiceOver, and its speed beside the Rust app, which draws nothing while the Mac is locked.
