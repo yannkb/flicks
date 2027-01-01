@@ -225,17 +225,18 @@ Different from Rust:
 
 `compare/answers.py` makes and damages what is read, `compare/certificates.py` makes the certificates and runs both halves.
 
-Names and TMDB (`metadata`), against the same functions in Rust (31/12/2026). The tests notice all 292 random breaks that change the output. Different from Rust:
+Names and TMDB (`metadata`), against the same functions in Rust (31/12/2026). The tests notice all 292 random breaks that change the output. 55,168 names take 152 ms (Rust 126). Different from Rust:
 
 - JSON with half a surrogate pair, or with a number too large for a float, is read and not refused.
 - TMDB is asked over TLS 1.3 only, without redirects, gzip or a proxy from the environment.
 - Pictures are stored with the rights 0644 before the umask, not 0666.
 
-Subtitles (`subtitle`), the same way (31/12/2026). The tests notice all 283 random breaks that change the output; 28 change nothing, 5 don't compile and 1 never ends. Files that aren't valid UTF-8 take 3.4 to 4.5 times as long as in Rust: that time is spent in `std.text.from_utf8_lossy`.
+Subtitles (`subtitle`), the same way (31/12/2026). The tests notice all 283 random breaks that change the output; 28 change nothing, 5 don't compile and 1 never ends. 345,316 cues take 372 ms (Rust 290). Files that aren't valid UTF-8 take 3.4 to 4.5 times as long as in Rust: that time is spent in `std.text.from_utf8_lossy`.
 
 The films of the folders (`library`), against the same functions in Rust (31/12/2026):
 
 - After each of 720 random changes to folders with films, good and damaged, both have the same tables. So do 24,000 steps of an earlier version.
+- The tests notice all 186 random breaks that change the output. 42 change nothing and 11 don't compile.
 - A first scan of 4,000 folders with one film each takes 2.7 to 2.9 s (Rust 1.9). One new film beside 16,000 folders takes 0.68 s (Rust 0.64).
 
 Different from Rust:
@@ -254,7 +255,21 @@ The server (`server`), asked the same things as the server in Rust (31/12/2026).
 - The library: 1,282 requests to folders that change meanwhile, 1,294 edits and uploads, and 3,102 edits and searches with a made-up TMDB.
 - Pictures taken from films: 1,004 of 1,005 damaged films give the same file or the same refusal.
 - The `flicks` command: 116 command lines, with what is left on the disk. So do `service install` and `uninstall`, with a made-up `launchctl`.
-- `server/answers.txt` has 869 steps with what Rust answered. `blood test server` asks them again.
+- `server/answers.txt` has 993 steps with what Rust answered. `blood test server` asks them again.
+- Of 160 random breaks, 15 don't compile and 14 change nothing. The tests notice 123 of the other 131. The 8 they miss: two limits for films of 16 and 128 MB, the limits of 32 seconds and of 16 pictures out of order, a log line, a word of the help, `1000ms` in place of `1.0s`, and a message on Linux. `service install` and `uninstall` weren't broken on purpose.
+
+| One request after the other, median of 7 rounds, M1 (01/01/2027) | Rust | Blood |
+|---|---|---|
+| A small answer | 0.34 ms | 0.19 ms |
+| The list of 2,013 films | 1.20 ms | 2.47 ms |
+| 64 KB of a film | 0.48 ms | 0.26 ms |
+| 400 MB of a film | 233 ms | 172 ms |
+| The first list of HLS | 0.48 ms | 0.38 ms |
+| 4 seconds of 1080p encoded in 480, in 720 | 103, 143 ms | 104, 146 ms |
+| 4 seconds of sound encoded | 16.2 ms | 16.9 ms |
+| Memory after that, with 2,013 films | 52 MB | 88 MB |
+
+At rest, Blood takes 0.02 s of a processor in 20 s, Rust less than 0.01.
 
 A reviewer found what none of this did: a chunk of exactly the most allowed, without its last byte, ended the program, for anyone who could connect. That is fixed and tested.
 
