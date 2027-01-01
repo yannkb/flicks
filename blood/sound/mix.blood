@@ -1,0 +1,109 @@
+/// Speaker positions, each decoder's order of channels, and the mix for a device: straight through in the order of WAV,
+/// or the stereo downmix of ITU-R BS.775.
+namespace sound
+
+/// In the order of WAV and SMPTE for 5.1, then the rear pair of 7.1, the back centre and the front centre pair.
+@derive(Copy, Eq, Show)
+pub enum Speaker {
+    L
+    R
+    C
+    Lfe
+    /// The surrounds of 5.1, or the rear of a quad stream.
+    Ls
+    Rs
+    /// The pair that 7.1 adds at the back.
+    Lb
+    Rb
+    /// Back centre: 6.1, and AC-3 with one surround.
+    Cb
+    /// Between L and C, in the front-wide 7.1 of AAC, where L and R are the outer pair.
+    Lc
+    Rc
+}
+
+/// Its place in the order above.
+pub fn Speaker.place(s: Speaker) -> u64 {
+    match s { .L => 0, .R => 1, .C => 2, .Lfe => 3, .Ls => 4, .Rs => 5, .Lb => 6, .Rb => 7, .Cb => 8, .Lc => 9, .Rc => 10 }
+}
+
+/// The order in which `aac` gives the channels of a channel configuration. Configuration 0, whose layout is in the
+/// stream, goes by their number.
+pub fn aac_speakers(config: u8, channels: u64) -> Option<Vec<Speaker>> {
+    let count = match config { 0 => channels, c if c <= 6 => c.to_u64(), 7 => 9, 11 => 7, 12 => 8, _ => 0 }
+    let order: Vec<Speaker> = match count {
+        1 => [.C]
+        2 => [.L, .R]
+        3 => [.C, .L, .R]
+        4 => [.C, .L, .R, .Cb]
+        5 => [.C, .L, .R, .Ls, .Rs]
+        6 => [.C, .L, .R, .Ls, .Rs, .Lfe]
+        7 => [.C, .L, .R, .Ls, .Rs, .Cb, .Lfe]
+        8 => [.C, .L, .R, .Ls, .Rs, .Lb, .Rb, .Lfe]
+        // Front-wide 7.1 (ISO/IEC 14496-3, table 1.19): the pair between first, then the outer one.
+        9 if config == 7 => [.C, .Lc, .Rc, .L, .R, .Ls, .Rs, .Lfe]
+        _ => return .None
+    }
+    if order.len() == channels { .Some(order) } else { .None }
+}
+
+/// The order in which `ac3` gives the channels, for the `acmod` and `lfeon` of a frame. Two mono programs play as L and R.
+pub fn ac3_speakers(mode: u8, has_lfe: bool) -> Option<Vec<Speaker>> {
+    let (front, back): (Vec<Speaker>, Vec<Speaker>) = match mode {
+        0 | 2 => ([.L, .R], [])
+        1 => ([.C], [])
+        3 => ([.L, .R, .C], [])
+        4 => ([.L, .R], [.Cb])
+        5 => ([.L, .R, .C], [.Cb])
+        6 => ([.L, .R], [.Ls, .Rs])
+        7 => ([.L, .R, .C], [.Ls, .Rs])
+        _ => return .None
+    }
+    if has_lfe { front.push(.Lfe) }
+    front.append_copy(back)
+    .Some(front)
+}
+
+/// -3 dB.
+priv const HALF_POWER: f32 = 0.70710677
+
+/// How loud each of `from` is in each of `to` channels: one row per output.
+///
+/// When the device has all the speakers, each goes to its place, so 4.0 on a 5.1 device leaves C and LFE silent. Else L
+/// and R get their own side, the centre and the surrounds at -3 dB, the back centre at half, and no LFE. A mono device
+/// gets the mean of both. Loud 5.1 can go above full scale, as BS.775 has it.
+pub fn matrix(from: [Speaker], to: u64) -> Vec<f32> {
+    let n = from.len()
+    let m: Vec<f32> = Vec.filled(to * n, 0.0)
+    if n >= 2 && (from.all { s => s.place() < to }) {
+        for i in 0..n { m[from[i].place() * n + i] = 1.0 }
+        return m
+    }
+    for i in 0..n {
+        let (left, right): (f32, f32) = match from[i] {
+            .L | .Lc => (1.0, 0.0)
+            .R | .Rc => (0.0, 1.0)
+            .C => (HALF_POWER, HALF_POWER)
+            .Lfe => (0.0, 0.0)
+            .Ls | .Lb => (HALF_POWER, 0.0)
+            .Rs | .Rb => (0.0, HALF_POWER)
+            .Cb => (0.5, 0.5)
+        }
+        if to == 1 { m[i] = (left + right) / 2.0 }
+        if to >= 2 {
+            m[i] = left
+            m[n + i] = right
+        }
+    }
+    m
+}
+
+/// The frame `at` of `channels` in the output `row` of a matrix.
+@inline
+pub fn mixed(m: [f32], row: u64, channels: [Vec<f32>], at: u64) -> f32 {
+    let n = channels.len()
+    // Rust's sum starts at -0.
+    let sum: f32 = -0.0
+    for i in 0..n { sum += m[row * n + i] * channels[i][at] }
+    sum
+}

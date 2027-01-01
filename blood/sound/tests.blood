@@ -1,0 +1,53 @@
+namespace sound
+
+fn names(order: Option<Vec<Speaker>>) -> str {
+    let Option.Some(order) = order else { return "-" }
+    let out = ""
+    for s in order { out.push("$s "["Speaker.".len()..]) }
+    out
+}
+
+test "speakers of aac" {
+    let known = [(1u8, 1u64, "C "), (2, 2, "L R "), (3, 3, "C L R "), (4, 4, "C L R Cb "), (5, 5, "C L R Ls Rs "), (6, 6, "C L R Ls Rs Lfe "), (7, 8, "C Lc Rc L R Ls Rs Lfe "), (11, 7, "C L R Ls Rs Cb Lfe "), (12, 8, "C L R Ls Rs Lb Rb Lfe ")]
+    for (config, channels, want) in known {
+        assert names(aac_speakers(config, channels)) == want
+        assert aac_speakers(config, channels + 1) is .None
+        if config != 7 { assert names(aac_speakers(0, channels)) == want }
+    }
+    for config in [8u8, 9, 10, 13, 255] { for n in 0..10u64 { assert aac_speakers(config, n) is .None } }
+    assert aac_speakers(0, 0) is .None && aac_speakers(0, 9) is .None
+}
+
+test "speakers of ac3" {
+    let known = ["L R ", "C ", "L R ", "L R C ", "L R +Cb ", "L R C +Cb ", "L R +Ls Rs ", "L R C +Ls Rs "]
+    for i in 0..8u64 {
+        let parts = known[i].split("+")
+        let (front, back) = (parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+        assert names(ac3_speakers(i.to_u8(), false)) == "$front$back"
+        assert names(ac3_speakers(i.to_u8(), true)) == "${front}Lfe $back"
+    }
+    assert ac3_speakers(8, false) is .None
+}
+
+test "what goes where" {
+    let surround: Vec<Speaker> = [.C, .L, .R, .Ls, .Rs, .Lfe]
+    let g: f32 = 0.70710677
+    assert matrix(surround, 2) == [g, 1.0, 0.0, g, 0.0, 0.0, g, 0.0, 1.0, 0.0, g, 0.0]
+    assert matrix(surround, 1) == [g, 0.5, 0.5, g / 2.0, g / 2.0, 0.0]
+    // All there: each to its place.
+    let m = matrix(surround, 6)
+    let places: [u64; 6] = [2, 0, 1, 4, 5, 3]
+    for row in 0..6u64 { for i in 0..6u64 { assert m[row * 6 + i] == (if places[i] == row { 1.0 } else { 0.0 }) } }
+    // One alone is never sent to one speaker only.
+    assert matrix([.C], 6)[0..3] == [g, g, 0.0]
+    assert matrix([.L, .R], 2) == [1.0, 0.0, 0.0, 1.0]
+    assert matrix([.Cb, .Lb, .Rb, .Lc, .Rc], 2) == [0.5, g, 0.0, 1.0, 0.0, 0.5, 0.0, g, 0.0, 1.0]
+    assert matrix([.L, .R], 0).is_empty() && matrix([], 2).is_empty()
+}
+
+test "a frame is mixed" {
+    let m = matrix([.L, .R, .C], 2)
+    let channels: Vec<Vec<f32>> = [[0.25, 0.5], [0.125, -0.5], [1.0, 0.0]]
+    assert mixed(m, 0, channels, 0) == 0.25f32 + 0.70710677 && mixed(m, 1, channels, 0) == 0.125f32 + 0.70710677
+    assert mixed(m, 0, channels, 1) == 0.5 && mixed(m, 1, channels, 1) == -0.5
+}
