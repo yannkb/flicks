@@ -125,7 +125,7 @@ priv fn ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, until: u64) nee
 pub fn wait_readable(fd: std.os.Fd, until: u64) needs { std.sys.Poll } { let _ = try ready(fd.borrow(), .Readable, until) }
 
 /// The addresses of a name, asked on another thread, since the system's call can't be stopped.
-priv fn lookup(name: str, port: u16, until: u64) -> Vec<std.sys.SocketAddr> needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn lookup(name: str, port: u16, until: u64) -> Vec<std.sys.SocketAddr> needs { std.os.Libc, Native, std.sys.Net, std.sys.Poll } fails { Error } {
     let raw_fd: i32 = -1
     let handle = Native.lookup_open(name, mut raw_fd)
     if handle == 0 { fail io(.Other { code: 0 }) }
@@ -291,7 +291,7 @@ fn Wire.handshake(mut w: Wire, until: u64) needs { Native, std.sys.Net, std.sys.
 }
 
 /// The side of a client: a new connection to `addr`, whose certificate `trust` takes.
-pub fn Wire.open(addr: str, trust: Trust, until: u64) -> Wire needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Wire.open(addr: str, trust: Trust, until: u64) -> Wire needs { std.os.Libc, Native, std.sys.Net, std.sys.Poll } fails { Error } {
     let Option.Some(to) = split_addr(addr) else { fail .BadAddress }
     let ip = ip_of(to.host)
     if ip is .None && !is_dns_name(to.host) { fail .BadAddress }
@@ -316,7 +316,7 @@ pub fn Wire.open(addr: str, trust: Trust, until: u64) -> Wire needs { Native, st
 
 /// Sends one request over a new connection to `addr`. The body may have `limit` bytes, and its head has to come within
 /// `head_ns`.
-pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64) -> Response needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn send(addr: str, trust: Trust, request: Request, limit: u64, head_ns: u64) -> Response needs { std.os.Libc, Native, std.sys.Net, std.sys.Poll } fails { Error } {
     let asked = request.encode(addr)?
     let start = now()
     let last: Option<u64> = if request.within_ns is .Some(ns) { .Some(start.saturating_add(ns)) } else { .None }

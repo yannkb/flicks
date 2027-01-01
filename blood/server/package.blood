@@ -2,7 +2,6 @@
 /// rights stay with Anomaly.
 Package {
     name: "server"
-    entry: "server.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi { symbols: ["sv_*"], common: Link { c_sources: ["native/system.c", "native/folder.c"], include_dirs: ["native"], c_flags: ["-O2", "-Wall", "-Wextra"] } }
     deps: [
@@ -17,7 +16,7 @@ Package {
         Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }
         Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }
         Dep { name: "metadata", source: .Path { path: "../metadata" }, caps: [], allow_ffi: true }
-        Dep { name: "library", source: .Path { path: "../library" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "library", source: .Path { path: "../library" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

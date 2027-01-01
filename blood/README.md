@@ -26,7 +26,7 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
 | 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
 | 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
-| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`server.main`), tested on macOS. On Linux, `server` can't encode yet |
+| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`flicks.main`), tested on macOS. On Linux, `server` can't encode yet |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | tried with one screen (`trial`), see "The interface". Of `audio`, the speakers and the mix are done (`sound`) |
 | 9 | `core`, `net`, `store`: nothing uses them yet | 9,121 | no | |
 

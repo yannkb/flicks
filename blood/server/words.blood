@@ -1,7 +1,7 @@
 /// The words of a command line: what is asked, and the options with it.
 namespace server
 
-priv const HELP: str = "A Flicks server and its admin commands
+pub const HELP: str = "A Flicks server and its admin commands
 
 Usage: flicks <command>
 

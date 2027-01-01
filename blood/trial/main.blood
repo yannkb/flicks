@@ -32,7 +32,7 @@ fn scramble(n: u64) -> u64 {
 
 fn declare(_s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Flicks", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1280.0, 800.0), min: .Some(ui.app.Size.new(760.0, 520.0)), toolbar: .Unified {} }
+        kind: .Standard { initial_size: ui.Size.new(1280.0, 800.0), min: .Some(ui.Size.new(760.0, 520.0)), toolbar: .Unified {} }
         theme: .Dark
         capacity: 4096
     })

@@ -70,7 +70,7 @@ fn kind(e: client.Error) -> str {
 }
 
 /// Whether the certificates of servers are taken: an address and the file of an authority for each.
-fn certificates(args: [str]) needs { client.Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+fn certificates(args: [str]) needs { std.os.Libc, client.Native, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     for i in 0..args.len() / 2 {
         let extra = std.sys.Fs.read(args[2 * i + 2])?
         let line = try {
@@ -87,7 +87,7 @@ fn certificates(args: [str]) needs { client.Native, std.sys.Fs, std.sys.Net, std
 
 /// Pairs with a server, unless `link` is empty, then lists the library of the data folder `dir`, and downloads the first
 /// file of each title that can be reached.
-fn library(mut o: std.bytes.Bytes, dir: str, link: str) needs { client.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { client.Error } {
+fn library(mut o: std.bytes.Bytes, dir: str, link: str) needs { std.os.Libc, client.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { client.Error } {
     let c = client.Client.open(dir)?
     if !link.is_empty() { o.push_str("paired with ${c.pair(link, "Blood")?.name}\n") }
     let l = client.Library.open(move c)
@@ -113,7 +113,7 @@ fn library(mut o: std.bytes.Bytes, dir: str, link: str) needs { client.Native, s
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, client.Native, std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args[0] == "certificates" { return certificates(args)? }
         let list = if args[0] == "library" { [] } else { records(std.sys.Fs.read(args[1])?) }

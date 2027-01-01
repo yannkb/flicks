@@ -198,7 +198,7 @@ pub fn Library.connection(l: Library, server: str) -> Option<Connection> {
 
 priv struct Fetched { connection: Connection, server: Server, latency_ns: u64, entries: Vec<Entry> }
 
-priv fn fetch_catalog(c: Client, key: str) -> Fetched needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+priv fn fetch_catalog(c: Client, key: str) -> Fetched needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let started = now()
     let (connection, server) = c.reach(key)?
     let latency_ns = now() - started
@@ -208,7 +208,7 @@ priv fn fetch_catalog(c: Client, key: str) -> Fetched needs { Native, std.sys.Cl
 
 /// Asks all servers at once, keeps what they said for next time, and writes the newest progress to the copies that are
 /// behind.
-pub fn Library.refresh(mut l: Library) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn Library.refresh(mut l: Library) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let catalogs = read_catalogs(l.client)
     for key in catalogs.keys() { if place(l.client.servers, key) == l.client.servers.len() { let _ = catalogs.remove(key) } }
     l.connections = std.Map.new()
@@ -238,13 +238,13 @@ pub fn Library.refresh(mut l: Library) needs { Native, std.sys.Clock, std.sys.Fs
     }
 }
 
-priv fn put_progress(c: Connection, file: i64, p: Progress) -> Option<Progress> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+priv fn put_progress(c: Connection, file: i64, p: Progress) -> Option<Progress> needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     c.call<Option<Progress>>("PUT", "/progress/$file", std.json.encode(p))?
 }
 
 /// Saves progress to every copy of a title that can be reached. Fails when none took it: one that was away gets it on a
 /// later refresh.
-pub fn Library.set_progress(mut l: Library, key: Key, progress: Progress) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+pub fn Library.set_progress(mut l: Library, key: Key, progress: Progress) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let Option.Some(at) = l.titles.find_index({ t => t.key == key }) else { fail .Status { code: 404, message: "no such title" } }
     let failed: Option<Error> = .Some(.Status { code: 503, message: "every server with that title is offline" })
     for s in mut l.titles[at].sources {

@@ -103,7 +103,7 @@ pub fn Downloads.open(data_dir: str) -> Downloads needs { std.sys.Fs } fails { E
 }
 
 /// Downloads what `start` asks for, until `stop`. Give it a task of its own.
-pub fn Downloads.run(d: Downloads) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+pub fn Downloads.run(d: Downloads) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         while (try d.ready.recv()) is .Ok(_) { tasks.push_linear(fork { d.work() }) }
@@ -226,7 +226,7 @@ pub fn Downloads.progress(d: Downloads, title: Title) -> Option<Progress> needs 
 
 /// Sends waiting progress to every copy of its title that the last refresh reached, and tells how many it sent. What no
 /// server took goes on waiting. What is for a file that its server doesn't have any more is dropped.
-pub fn Downloads.sync(d: Downloads, mut library: Library) -> u64 needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+pub fn Downloads.sync(d: Downloads, mut library: Library) -> u64 needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let sent: u64 = 0
     for p in d.read_pending() {
         let done = match library.titles.find_index({ t => t.sources.any { s => p.is_for(s) } }) {
@@ -325,7 +325,7 @@ priv fn same_file(a: Item, b: Item) -> bool { a.size == b.size && std.text.ascii
 priv fn base_of(server: str, file: i64) -> str { "${std.enc.hex_str(std.crypto.sha256(server)[0..6])}-$file" }
 
 /// One piece of work, if there is any.
-fn Downloads.work(d: Downloads) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+fn Downloads.work(d: Downloads) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let Result.Ok(work) = d.queue.try_recv() else { return }
     while true {
         // `None`: an old task still has the file.
@@ -360,7 +360,7 @@ priv fn Jobs.has(j: Jobs, w: Work) -> bool { j.by_base.lookup(w.base) is .Some(j
 priv fn refused(why: str) -> Error { .Io { why: std.sys.IoError { kind: .Invalid, path: why.clone() } } }
 
 /// Goes on from the end of the unfinished file, then checks it and gives it its name. False when it was asked to stop.
-priv fn Downloads.fetch(d: Downloads, work: Work) -> bool needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+priv fn Downloads.fetch(d: Downloads, work: Work) -> bool needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let item = work.record.item
     let path = d.part(work.base)
     let hash = try {

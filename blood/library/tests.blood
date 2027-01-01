@@ -745,7 +745,7 @@ test "a new film shows within two seconds" {
 }
 
 test "a folder that isn't there can't be watched" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
         std.test.with_temp_dir("library") { given =>
             let top = "${real_path(given)?}/films"
             let db = tables_in(given)?

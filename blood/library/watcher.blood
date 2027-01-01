@@ -23,7 +23,7 @@ pub linear struct Watcher {
     priv rescanned: u64
 }
 
-pub fn Watcher.start(roots: [str]) -> Watcher needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn Watcher.start(roots: [str]) -> Watcher needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let real: Vec<str> = []
     for r in roots { real.push(real_path(r)?) }
     let config = watch.Config { ignore: [], coalesce_ms: QUIET_MS, gitignore: false }
@@ -40,7 +40,7 @@ pub fn Watcher.start(roots: [str]) -> Watcher needs { std.sys.Fs, std.sys.Clock,
     move w
 }
 
-pub fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+pub fn Watcher.close(move w: Watcher) needs { std.os.Libc, std.sys.Fs } {
     let Watcher { watch: inner, .. } = move w
     watch.Watch.close(move inner)
 }
@@ -83,7 +83,7 @@ pub fn Watcher.next(mut w: Watcher, wait_ms: u64) -> Vec<str> needs { std.os.Lib
 }
 
 /// Watches those that are there again. True if there is one: nothing was told of it for a while.
-priv fn Watcher.attach_again(mut w: Watcher) -> bool needs { std.sys.Fs } {
+priv fn Watcher.attach_again(mut w: Watcher) -> bool needs { std.os.Libc, std.sys.Fs } {
     let loose = std.mem.take(mut w.loose)
     let count = loose.len()
     for r in loose {

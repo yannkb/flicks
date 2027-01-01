@@ -1,0 +1,14 @@
+/// The `flicks` command. A package of its own, since only a program nothing depends on may have the whole machine.
+Package {
+    name: "flicks"
+    entry: "flicks.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    // None of its own: `std.os.Libc` can only be provided by a package that says it has some.
+    ffi: Ffi { symbols: ["flicks_*"] }
+    deps: [
+        Dep { name: "server", source: .Path { path: "../server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }
+        Dep { name: "metadata", source: .Path { path: "../metadata" }, caps: [], allow_ffi: true }
+        Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }
+    ]
+}

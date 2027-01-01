@@ -23,12 +23,12 @@ priv const WITHIN_NS: u64 = 20 * SECOND
 /// Answers are small JSON or pictures. More isn't TMDB.
 priv const MAX_BODY: u64 = 8 * 1024 * 1024
 
-pub layer Web.Live: Web needs { client.Native, std.sys.Net, std.sys.Poll } {
+pub layer Web.Live: Web needs { std.os.Libc, client.Native, std.sys.Net, std.sys.Poll } {
     fn get(url: str) -> Vec<u8> fails { Error } { live(url)? }
 }
 
 /// The address holds the key of the API, so no error repeats it.
-priv fn live(url: str) -> Vec<u8> needs { client.Native, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn live(url: str) -> Vec<u8> needs { std.os.Libc, client.Native, std.sys.Net, std.sys.Poll } fails { Error } {
     let Option.Some((host, path)) = split_url(url) else { fail .Http { why: "not an address" } }
     let request = client.Request { method: "GET", path, within_ns: .Some(WITHIN_NS) }
     let got = try { client.send("$host:443", client.Trust.web(), request, MAX_BODY, WITHIN_NS)? } catch { e => fail .Http { why: "$e" } }

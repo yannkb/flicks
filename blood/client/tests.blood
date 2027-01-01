@@ -212,7 +212,7 @@ fn is_unreachable(e: Error, last: |Error| -> bool) -> bool { if e is .Unreachabl
 fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 511 }
 
 test "pairs, lists and reads" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             let fake = Fake.new()?
             defer Fake.close(move fake)
@@ -277,7 +277,7 @@ test "requests are the bytes that Rust sends" {
 }
 
 test "certificates of others need a name and an authority" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let authority = SecretKey.generate()?
         let other = SecretKey.generate()?
         let root = certificate(authority, "Root", authority, "Root", true, NOW - YEAR, NOW + 90 * YEAR)
@@ -339,7 +339,7 @@ const MIDDLE: str = "MIIBezCCASGgAwIBAgIUYRh+I+sSb1yJhSLF8Tw4GFsJMhIwCgYIKoZIzj0
 fn der(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
 
 /// Whether a server that shows `chain` is taken under `authority`.
-fn takes(chain: Vec<u8>, authority: Vec<u8>) -> bool needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+fn takes(chain: Vec<u8>, authority: Vec<u8>) -> bool needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error, std.sys.IoError } {
     let bytes: Vec<u8> = []
     for i in 1u8..33 { bytes.push(i) }
     let Option.Some(key) = SecretKey.from_bytes(bytes) else { fail .Random }
@@ -351,7 +351,7 @@ fn takes(chain: Vec<u8>, authority: Vec<u8>) -> bool needs { Native, std.sys.Clo
 }
 
 test "old and unknown certificates are refused, as in Rust" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         assert takes(der(GOOD), der(ROOT))?
         assert !takes(der(SHA1), der(ROOT))? && !takes(der(POLICY), der(ROOT))?
         let weak = der(WEAK)
@@ -388,7 +388,7 @@ test "old and unknown certificates are refused, as in Rust" {
 }
 
 test "a server with another key is refused" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             // At its own address TLS already stops it. Behind a proxy that is trusted, the signed answer does.
             let real = SecretKey.generate()?
@@ -436,7 +436,7 @@ test "a server with another key is refused" {
 }
 
 test "the name of a server that can't be shown becomes its host" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         for name in ["", " x", "a\nb", "x\u{85}", std.text.repeat("x", 65)] {
             let fake = Fake.new()?
             defer Fake.close(move fake)
@@ -447,7 +447,7 @@ test "the name of a server that can't be shown becomes its host" {
 }
 
 test "answers that make no sense" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         for (raw, code, message) in [
             ("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]", 0u16, ""), ("HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n[", 1, ""), ("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", 1, "")
             ("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n[]", 2, ""), ("junk\r\n\r\n", 2, ""), ("", 2, "")
@@ -472,7 +472,7 @@ test "answers that make no sense" {
 }
 
 test "servers that hang cost one wait" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             // It takes connections and never says a word.
             let hanging = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
@@ -642,7 +642,7 @@ test "progress from the future doesn't count" {
 }
 
 test "two servers are one library" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             let one = Fake.new()?
             defer Fake.close(move one)
@@ -725,7 +725,7 @@ fn Downloads.wait(d: Downloads, least: u64) -> str needs { std.sys.Clock, std.sy
 
 /// Runs `body` with downloads that move.
 @inline
-fn running(dir: str, body: |Downloads| -> () fails E) needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error, E } {
+fn running(dir: str, body: |Downloads| -> () fails E) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error, E } {
     let d = Downloads.open(dir)?
     defer Downloads.close(move d)
     scope {
@@ -742,7 +742,7 @@ fn running(dir: str, body: |Downloads| -> () fails E) needs { Native, std.sys.Cl
 const HASH: str = "0800000000b6fb01"
 
 test "downloads go on, are checked and can go" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             let fake = Fake.new()?
             defer Fake.close(move fake)
@@ -841,7 +841,7 @@ test "downloads go on, are checked and can go" {
 }
 
 test "a download that waits for its turn can be stopped" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             // Nothing runs: `pause` and `remove` must still end.
             let key = SecretKey.generate()?
@@ -888,7 +888,7 @@ test "a download that waits for its turn can be stopped" {
 }
 
 test "progress waits for its server" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         std.test.with_temp_dir("client") { dir =>
             let fake = Fake.new()?
             defer Fake.close(move fake)
@@ -929,7 +929,7 @@ test "progress waits for its server" {
 }
 
 test "the time of an answer" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         // The body takes longer than the head may, but never stands still for long.
         let fake = Fake.new()?
         defer Fake.close(move fake)
@@ -942,7 +942,7 @@ test "the time of an answer" {
 }
 
 test "a body that stands still" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let fake = Fake.new()?
         defer Fake.close(move fake)
         fake.slow = [(0i64, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\na"), (12_000, "bc")].to_vec()
@@ -957,7 +957,7 @@ test "a body that stands still" {
 }
 
 test "an answer that may only take so long" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let fake = Fake.new()?
         defer Fake.close(move fake)
         // Late with its head, and with a body that never stands still.
@@ -974,7 +974,7 @@ test "an answer that may only take so long" {
 }
 
 test "answers that end or are more than was asked for" {
-    provide { Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.os.Libc, Native, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let fake = Fake.new()?
         defer Fake.close(move fake)
         fake.raw = .Some("HTTP/1.1 206 x\r\ncontent-length: 3\r\n\r\nabc")

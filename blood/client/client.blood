@@ -106,7 +106,7 @@ pub fn Client.trust(mut c: Client, der: [u8]) needs { Native } fails { Error } {
 pub fn Client.public_key(c: Client) -> PublicKey needs { Native } { c.key.public() }
 
 /// Pairs with the server that a link names, as `device`, and saves it in place of an earlier one with the same key.
-pub fn Client.pair(mut c: Client, link: str, device: str) -> Server needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn Client.pair(mut c: Client, link: str, device: str) -> Server needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let Option.Some(link) = Link.parse(trim(link)) else { fail .BadLink }
     let (connection, name) = race(c.key, Trust { server: link.server, extra: c.extra.clone() }, link.addrs)?
     let request = PairRequest.new(c.key, link.server.bytes, link.code, device)?
@@ -139,7 +139,7 @@ pub fn trim(text: str) -> str {
 priv fn Client.save(c: Client) needs { std.sys.Fs } fails { Error } { write_private("${c.dir}/$SERVERS_FILE", std.json.encode_pretty(c.servers))? }
 
 /// Reaches the server with this key and saves what is new about it.
-pub fn Client.connect(mut c: Client, key: str) -> Connection needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn Client.connect(mut c: Client, key: str) -> Connection needs { std.os.Libc, Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let (connection, server) = c.reach(key)?
     c.update(server)?
     connection
@@ -147,7 +147,7 @@ pub fn Client.connect(mut c: Client, key: str) -> Connection needs { Native, std
 
 /// Tries the addresses of the server with this key, the one that answered last time first, and keeps the first that
 /// proves itself. Also gives its record, with that address first and the name it has now, for `Client.update`.
-pub fn Client.reach(c: Client, key: str) -> (Connection, Server) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn Client.reach(c: Client, key: str) -> (Connection, Server) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let Option.Some(at) = c.servers.find_index({ s => s.key == key }) else { fail .NotPaired }
     let server = c.servers[at].clone()
     let Option.Some(public) = PublicKey.parse(server.key) else { fail .Tls { why: "couldn't encode a key" } }
@@ -174,7 +174,7 @@ priv fn telling(e: Error) -> u8 {
 }
 
 /// The first address that proves itself, and the server's name.
-priv fn race(key: SecretKey, trust: Trust, addrs: [str]) -> (Connection, str) needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+priv fn race(key: SecretKey, trust: Trust, addrs: [str]) -> (Connection, str) needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let tried = std.num.min(addrs.len(), MAX_ADDRS)
     if tried == 0 { fail .Unreachable { tried, last: .BadAddress } }
     let failed_first = std.sync.WaitFlag.new()
@@ -200,7 +200,7 @@ priv fn race(key: SecretKey, trust: Trust, addrs: [str]) -> (Connection, str) ne
 priv struct Info { key: str, name: str, signature: str }
 
 /// Asks `/info` with a number used once, and gives the server's name when the answer is signed by its key.
-priv fn probe(addr: str, trust: Trust) -> str needs { Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+priv fn probe(addr: str, trust: Trust) -> str needs { std.os.Libc, Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let nonce = random(NONCE_LEN)?
     let info = json<Info>(send(addr, trust, Request { method: "GET", path: "/info?probe=${encode(nonce)}" }, MAX_RESPONSE, CONNECT_NS)?)?
     let m = Message.new("flicks-info-v1")
@@ -249,11 +249,11 @@ priv fn Connection.sign(c: Connection, mut r: Request) needs { Native, std.sys.C
     r.authorization = authorization(c.key, c.trust.server.bytes, r.method, r.path, r.range, r.body, seconds)?
 }
 
-priv fn Connection.ask(c: Connection, r: Request) -> Response needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn Connection.ask(c: Connection, r: Request) -> Response needs { std.os.Libc, Native, std.sys.Net, std.sys.Poll } fails { Error } {
     send(c.addr, c.trust, r, MAX_RESPONSE, CONNECT_NS)?
 }
 
-priv fn Connection.get(c: Connection, path: str, range: str, limit: u64, head_ns: u64) -> Response needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+priv fn Connection.get(c: Connection, path: str, range: str, limit: u64, head_ns: u64) -> Response needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let r = Request { method: "GET", path: path.clone(), range: range.clone() }
     c.sign(mut r)?
     let got = send(c.addr, c.trust, r, limit, head_ns)?
@@ -262,14 +262,14 @@ priv fn Connection.get(c: Connection, path: str, range: str, limit: u64, head_ns
 }
 
 /// A signed request, with `body` as JSON unless it is empty. A status that isn't good fails with what the server says.
-pub fn Connection.call<T: std.Json>(c: Connection, method: str, path: str, body: str) -> T needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+pub fn Connection.call<T: std.Json>(c: Connection, method: str, path: str, body: str) -> T needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let r = Request { method: method.clone(), path: path.clone(), body: std.bytes.of_str(body) }
     c.sign(mut r)?
     json<T>(c.ask(r)?)?
 }
 
 /// All files, 200 at a time and at most two million.
-pub fn Connection.items(c: Connection) -> Vec<Entry> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+pub fn Connection.items(c: Connection) -> Vec<Entry> needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let out: Vec<Entry> = []
     for page in 0u64..10_000 {
         let more = c.call<Vec<Entry>>("GET", "/items?limit=200&offset=${page * 200}", "")?
@@ -281,7 +281,7 @@ pub fn Connection.items(c: Connection) -> Vec<Entry> needs { Native, std.sys.Clo
 }
 
 /// A picture that an item names.
-pub fn Connection.artwork(c: Connection, name: str) -> Vec<u8> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+pub fn Connection.artwork(c: Connection, name: str) -> Vec<u8> needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     if name.is_empty() || name.len() > 80 { fail .BadResponse }
     for b in std.bytes.of_str(name) { if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' { fail .BadResponse } }
     let r = c.get("/artwork/$name", "", MAX_RESPONSE, CONNECT_NS)?
@@ -305,7 +305,7 @@ priv fn hls_limit(resource: str) -> Option<u64> {
 }
 
 /// A part of the file's HLS stream. Tries once more when the connection breaks or the server is busy.
-pub fn Connection.hls(c: Connection, file: i64, resource: str) -> Response needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
+pub fn Connection.hls(c: Connection, file: i64, resource: str) -> Response needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let Option.Some(limit) = hls_limit(resource) else { fail .BadAddress }
     if file <= 0 { fail .BadAddress }
     let again = false
@@ -328,7 +328,7 @@ pub fn Connection.hls(c: Connection, file: i64, resource: str) -> Response needs
 }
 
 /// Bytes `start` to `end` of a file, that one included: fewer when it ends before.
-pub fn Connection.read(c: Connection, file: i64, start: u64, end: u64) -> Vec<u8> needs { Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+pub fn Connection.read(c: Connection, file: i64, start: u64, end: u64) -> Vec<u8> needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     if end < start || end - start >= MAX_READ { fail .Status { code: 416, message: "ranges are 1 to $MAX_READ bytes" } }
     let r = c.get("/files/$file", "bytes=$start-$end", MAX_RESPONSE, CONNECT_NS)?
     if r.status != 206 || r.body.len() > end - start + 1 { fail .BadResponse }
