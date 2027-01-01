@@ -199,8 +199,34 @@ def cases(rust, out):
                 broken += bool(changes); n -= 1
                 f.write(f"play {name} {','.join(changes)}\n" + told(lines, said))
 
+def more(rust, out):
+    """Adds plays to those of `cases`: each colour a VP9 film can name, and each track chosen, also those that can't be."""
+    import base64
+    text = open(out).read(); at = text.index("\nstream ") + 1; films = {l.split(" ")[1]: base64.b64decode(l.split(" ")[2]) for l in text[:at].split("\n") if l.startswith("film ")}; new = []
+    with tempfile.TemporaryDirectory() as t:
+        if "subs.mkv" not in films:
+            open(t + "/x.srt", "w").write("1\n00:00:00,100 --> 00:00:01,000\nplain\n")
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-t", "1", "-i", "testsrc2=size=64x48:rate=12", "-i", t + "/x.srt", "-map", "0", "-map", "1", "-map", "1", "-map", "1", "-c:v", "libx264", "-crf", "45", "-x264-params", "threads=1", "-c:s:0", "ass", "-c:s:1", "webvtt", "-c:s:2", "srt", "-fflags", "+bitexact", "-flags", "+bitexact", t + "/subs.mkv"], check=True)
+            films["subs.mkv"] = open(t + "/subs.mkv", "rb").read(); new.append(f"film subs.mkv {base64.b64encode(films['subs.mkv']).decode()}\n")
+        def ask(name, changes, lines):
+            b = bytearray(films[name])
+            for x, y in changes: b[x] = y
+            open(t + "/f", "wb").write(b); open(t + "/s", "w").write(lines); code, said = play(rust, t + "/f", t + "/s", False); assert code == 0
+            new.append(f"play {name} {','.join(f'{x}:{y}' for x, y in changes)}\n" + told(lines, said))
+        vp9 = films["vp9.webm"]; i = vp9.index(b"\x49\x83\x42") + 3
+        for k in range(16): ask("vp9.webm", [(i, k << 4 | vp9[i] & 15)], "tracks\nplay\n" + "".join(f"next {x * 20_000_000}\n" for x in range(20)))
+        for name in ("two.mkv", "subs.mkv"):
+            for kind in ("audio", "subtitle"):
+                lines, now = "tracks\nplay\n", 0
+                for c in [f"{kind} {k}" for k in range(6)] + [f"{kind} -", "seek 0.3", f"{kind} 3", "seek 0"]:
+                    lines += c + "\n"
+                    for _ in range(4): now += 30_000_000; lines += f"next {now}\n"
+                ask(name, [], lines)
+    open(out, "w").write(text[:at] + "".join(new) + text[at:])
+
 if __name__ == "__main__":
     if sys.argv[1] == "films": films(sys.argv[2])
+    elif sys.argv[1] == "more": more(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "cases": cases(sys.argv[2], sys.argv[3])
     else:
         d, rust, blood, n, seed = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])

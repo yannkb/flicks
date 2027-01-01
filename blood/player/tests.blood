@@ -80,7 +80,7 @@ test "films play as in Rust" {
         }?
         std.sys.Stdio.eprintln("$n plays")
         assert bad == 0
-        assert n > 80
+        assert n == 133
     }
 }
 
@@ -228,7 +228,7 @@ test "lists and sizes as in Rust" {
         let all = std.bytes.Bytes.new()
         for n in networks { all.push_str("$n\n") }
         assert told_rates(all.into_str_lossy()) == known.into_str_lossy()
-        assert lists == 260 && networks.len() == 300
+        assert lists == 291 && networks.len() == 332
     }
 }
 

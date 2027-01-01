@@ -73,6 +73,53 @@ v480/2.m4s
 """
 ONE = PARTS[: PARTS.index(b"#EXTINF:4.504500")] + b"#EXT-X-ENDLIST\n"
 
+def edges():
+    """Lists and networks at the limits of each rule."""
+    size, rate = b"RESOLUTION=854x480", b"BANDWIDTH=1772000"
+    for x in (b"0x480", b"854x0", b"1x480", b"854x1", b"1x1", b"65535x65535", b"65536x480"): yield "master", MASTER.replace(size, b"RESOLUTION=" + x)
+    for x in (b"0", b"1", b"10000000000", b"10000000001"): yield "master", MASTER.replace(rate, b"BANDWIDTH=" + x)
+    for n in (20, 21, 22): yield "master", MASTER.replace(rate, rate + b"".join(b",%s=1" % (b"Q" * (i + 1)) for i in range(n)))
+    for x in (b"0.0005", b"0.001", b"0.0009999", b"32", b"32.001", b"33", b"1000"): yield "v480", PARTS.replace(b"1.250000", x)
+    for x in (b"0", b"1", b"2", b"32", b"33"): yield "v480", PARTS.replace(b"DURATION:5", b"DURATION:" + x)
+    for x in (b"3.9994", b"3.9995", b"3.9996"): yield "v480", PARTS.replace(b"4.504500", x)
+    yield "v480", PARTS[: PARTS.index(b"#EXTINF:4.0")] + b"#EXT-X-ENDLIST\n"
+    yield "v480", PARTS.replace(b"#EXT-X-ENDLIST\n", b"")
+
+# 570,000 bytes in a second are just enough for the second size.
+EDGES = """new
+saw 570000 1000000000
+choose 10 B
+choose 10 B
+choose 9.999 B
+choose 6 B
+choose 5.999 B
+choose 10 B
+choose 9.999 B
+choose 10 B
+choose 10 B
+new
+saw 569999 1000000000
+choose 10 B
+choose 10 B
+new
+saw 570000 1000000000
+choose 10 B
+choose 10 B
+saw 16384 10000000000
+choose 12 B
+saw 1000000 1000000000
+choose 12 B
+choose 12 B
+new
+saw 570000 1000000000
+saw 16383 10000000000
+choose 12 B
+choose 12 B
+new
+choose 12 B
+choose 12 B
+""".replace("B\n", "1392000 3192000 8192000 11000000\n")
+
 def cases(rust, out):
     text = open(out).read(); text = text[: text.index("\nlist ") + 1] if "\nlist " in text else text; r = random.Random(7); good = 0
     with tempfile.TemporaryDirectory() as t:
@@ -81,7 +128,9 @@ def cases(rust, out):
             name, b = r.choice((("master", MASTER), ("master", MASTER), ("v480", PARTS), ("v480", ONE))); b = b if i < 6 else change(r, made(r) if name == "master" and r.random() < 0.2 else b)
             open(t + "/l", "wb").write(b); said = ask("playlist", name, t + "/l").rstrip("\n"); good += "invalid" not in said
             text += f"list {name} {base64.b64encode(b).decode()}\n= {said}\n"
-        x = networks(r, 300); open(t + "/r", "w").write(x); text += "".join(f"net {a}\n= {b}\n" for a, b in zip(x.splitlines(), ask("rates", t + "/r").splitlines()))
+        for name, b in edges():
+            open(t + "/l", "wb").write(b); text += f"list {name} {base64.b64encode(b).decode()}\n= {ask('playlist', name, t + '/l').rstrip(chr(10))}\n"
+        x = networks(r, 300) + EDGES; open(t + "/r", "w").write(x); text += "".join(f"net {a}\n= {b}\n" for a, b in zip(x.splitlines(), ask("rates", t + "/r").splitlines()))
     open(out, "w").write(text); print(good, "good")
 
 def main():
