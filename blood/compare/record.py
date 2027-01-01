@@ -223,7 +223,7 @@ M, T, P, R = "55b181%02x", "55ba81%02x", "55bb81%02x", "55b981%02x"
 odd = [("d.mkv", []), *[("d.mkv", [f"{x % 1}>{x % n}"]) for x, ns in ((M, (2, 9)), (T, (2, 16, 18)), (P, (2, 9)), (R, (0, 2, 3))) for n in ns], ("e.mkv", []), ("e.mp4", []),
     ("e.mp4", ["7061737000000004>7061737000000000"]), ("e.mp4", ["706173700000000400000003>706173700000000400000000"]), ("e.mp4", ["000040000001400055c4>000000000001400055c4"]),
     ("e.mp4", ["000000010000000a00002000>000000010000000a00000000"]), ("e.mp4", ["000000010000009d00000600>000000010000009d00000000"])]
-for i, (name, swap) in enumerate(odd): do("film", path="{lib}/odd/%02d.%s" % (i, name[2:]), body=name, swap=swap)
+for i, (name, swap) in enumerate(odd): do("film", path="{lib}/odd/%02d.%s" % (i, name[2:]), body=name, swap=swap, **({"pad": 1500000} if any(x.startswith("70617370") for x in swap) else {}))
 ask("/admin/folders", "POST", body={"path": "{lib}/odd"}); ask("/items", settle=True)
 for i in [x["item"]["id"] for x in json.loads(ANSWER[0].split(b"\r\n\r\n", 1)[1])]:
     for t in re.findall(r'^(?:.*URI=")?(\d+)\.m3u8', ask(f"/hls/{i}/master.m3u8"), re.M):
