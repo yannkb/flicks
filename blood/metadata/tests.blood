@@ -36,7 +36,7 @@ test "names as Rust reads them" {
             assert p.is_episode() == p.episode.is_some()
             count += 1
         }
-        assert wrong == [] && count == 2838
+        assert wrong == [] && count == 2844
     }
 }
 
@@ -173,6 +173,14 @@ test "addresses and answers" {
     for status in [200u16, 204, 299] { assert body_of(status, [1])? == [1] }
     assert (try body_of(404, [1])) is .Err(.NotFound)
     for status in [100u16, 199, 300, 301, 400, 403, 405, 500] { assert (try body_of(status, [1])) == Result.Err(.Http { why: "http status: $status" }) }
+}
+
+test "an entry by its number has an episode only if it is a show" {
+    let t = Tmdb { key: "k" }
+    for (media, name, still) in [(Media.Movie, "title", "-"), (.Tv, "name", "+/s.jpg")] {
+        let m = provide { Canned("{\"id\":42,\"$name\":\"Heat\",\"still_path\":\"/s.jpg\"}") } { t.fetch_by_id(42, media, .Some(1), .Some(2))? }
+        assert m.title == "Heat" && o(m.episode.still) == still
+    }
 }
 
 test "a person sees twelve" {
