@@ -1,0 +1,132 @@
+/// The servers where this device is an admin: their folders, users and devices, and the link that pairs another one. That
+/// link is a secret for a few minutes: it is only shown as a QR code, and never written down.
+namespace screens
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Folders, Users, Devices, AddDevice }
+
+@derive(Eq, Show)
+pub struct Paired {
+    pub key: str
+    pub name: str
+    pub admin: bool
+    /// It answered the last refresh.
+    pub online: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Folder { pub id: i64, pub path: str }
+@derive(std.Json, Eq, Show)
+pub struct User { pub id: i64, pub name: str, pub admin: bool }
+@derive(std.Json, Eq, Show)
+pub struct Device { pub id: i64, pub user: str, pub name: str, pub key: str }
+
+@derive(Eq, Show)
+pub struct Lists { pub folders: Vec<Folder> = [], pub users: Vec<User> = [], pub devices: Vec<Device> = [] }
+
+/// A change on a server, which answers with its lists.
+@derive(Eq, Show)
+pub enum Op {
+    Load
+    AddFolder(str)
+    RemoveFolder(i64)
+    AddUser { name: str, admin: bool }
+    RemoveDevice(i64)
+    /// Answers with a link too.
+    Pair { user: str, admin: bool }
+}
+
+/// The fields a person types in on these screens.
+@derive(Copy, Eq, Show)
+pub enum Field { Folder, User, PairUser }
+
+pub struct Servers {
+    pub list: Vec<Paired> = []
+    /// The key of this device.
+    pub me: str = ""
+    /// Of the open server, once they came.
+    pub lists: Option<Lists> = .None
+    /// A change is on its way.
+    pub busy: bool = false
+    pub error: Option<str> = .None
+    /// What the Remove button that was pressed once stands for.
+    pub confirm: Option<Op> = .None
+    pub folder: str = ""
+    pub user: str = ""
+    pub user_admin: bool = false
+    pub pair_user: str = ""
+    pub pair_admin: bool = false
+    pub link: Option<str> = .None
+}
+
+/// Opens a tab of a server, and asks for its lists. That of a viewer doesn't open.
+pub fn Flicks.open_server(mut s: Flicks, key: str, tab: Tab) {
+    if !s.servers.list.any({ p => p.key == key && p.admin }) { return }
+    if s.open_key() != key { s.servers.lists = .None }
+    s.servers.error = .None
+    s.servers.confirm = .None
+    s.servers.link = .None
+    s.screen = .Server { key: key.clone(), tab }
+    s.admin(.Load)
+}
+
+/// The key of the server on the screen, or nothing.
+fn Flicks.open_key(s: Flicks) -> str { if s.screen is .Server { key, .. } { key.clone() } else { "" } }
+
+fn Flicks.admin(mut s: Flicks, move op: Op) {
+    let server = s.open_key()
+    if server.is_empty() || s.servers.busy && op != .Load { return }
+    if !s.connected { s.servers.error = .Some(UNCONNECTED); return }
+    s.servers.busy = op != .Load
+    s.servers.error = .None
+    s.asks.push(.Admin { server, op })
+}
+
+/// The first press only asks to press again.
+pub fn Flicks.remove(mut s: Flicks, move op: Op) {
+    if s.servers.confirm == Option.Some(op.clone()) {
+        s.servers.confirm = .None
+        s.admin(op)
+    } else {
+        s.servers.confirm = .Some(op)
+    }
+}
+
+/// What a server said to `op`.
+pub fn Flicks.answered(mut s: Flicks, server: str, op: Op, move lists: Result<Lists, str>, move link: Option<str>) {
+    if op != .Load { s.servers.busy = false }
+    if s.open_key() != server { return }
+    match lists {
+        .Err(why) => { s.servers.error = .Some(why); return }
+        .Ok(l) => { s.servers.lists = .Some(l) }
+    }
+    match op {
+        .AddFolder(_) => { s.servers.folder = "" }
+        .AddUser { .. } => { s.servers.user = ""; s.servers.user_admin = false }
+        .Pair { .. } => { s.servers.link = link }
+        _ => {}
+    }
+}
+
+fn Flicks.typed(mut s: Flicks, field: Field, move text: str) {
+    match field {
+        .Folder => { s.servers.folder = text }
+        .User => { s.servers.user = text }
+        .PairUser => { s.servers.pair_user = text }
+    }
+}
+
+/// Enter in a field, or its button.
+pub fn Flicks.submit(mut s: Flicks, field: Field) {
+    let text = std.text.trim(match field { .Folder => s.servers.folder, .User => s.servers.user, .PairUser => s.servers.pair_user })
+    if text.is_empty() { return }
+    match field {
+        .Folder => s.admin(.AddFolder(text))
+        .User => { let admin = s.servers.user_admin; s.admin(.AddUser { name: text, admin }) }
+        .PairUser => {
+            s.servers.link = .None
+            let admin = s.servers.pair_admin
+            s.admin(.Pair { user: text, admin })
+        }
+    }
+}

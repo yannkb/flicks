@@ -1,5 +1,5 @@
 Workspace {
-    members: ["container", "aac", "ac3", "opus", "h264", "hevc", "vp9", "av1", "platform", "gpu", "client", "metadata", "subtitle", "sound", "player", "library", "server", "flicks", "compare", "trial"]
+    members: ["container", "aac", "ac3", "opus", "h264", "hevc", "vp9", "av1", "platform", "gpu", "client", "metadata", "subtitle", "sound", "player", "library", "server", "flicks", "screens", "compare", "trial"]
     toolchain: "0.0.30"
     grants: [Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
 }

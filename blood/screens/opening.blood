@@ -1,0 +1,67 @@
+/// The intro: the three frames of the logo fly in one after the other, `flicks` slides out beside them, and the whole goes
+/// to its place in the bar while Home comes up behind it. 2.4 s with its sound; a short silent fade for who wants less
+/// motion. Any key or click ends it.
+namespace screens
+
+@derive(Copy, Eq, Show)
+pub enum Cue {
+    Play
+    /// Fade it out.
+    Stop
+}
+
+@derive(Copy)
+pub struct Intro {
+    /// The first turn and the last, and how many came in time since. In seconds.
+    first: Option<f64> = .None
+    last: f64 = 0.0
+    steady: u64 = 0
+    started: Option<f64> = .None
+    /// Seconds since it started, for the picture.
+    pub at: Option<f64> = .None
+    /// None until the system says. A launch in the background is silent.
+    pub focused: Option<bool> = .None
+}
+
+const END: f64 = 2.4
+const REDUCED_END: f64 = 1.25
+/// Turns this close are in time, this many of them start it, and it waits no longer than that.
+const ON_TIME: f64 = 0.025
+const STEADY: u64 = 3
+const MAX_WAIT: f64 = 0.6
+
+/// Call it each turn. The first pictures of a launch come late, so it begins when they are steady.
+pub fn Flicks.tick_intro(mut s: Flicks, now: f64) {
+    let .Some(i) = s.intro else { return }
+    if i.started is .Some(from) {
+        i.at = .Some(now - from)
+        s.intro = if now - from >= (if s.reduced { REDUCED_END } else { END }) { .None } else { .Some(i) }
+        return
+    }
+    let first = i.first ?? now
+    i.steady = if i.first is .Some(_) && now - i.last < ON_TIME { i.steady + 1 } else { 0 }
+    i.first = .Some(first)
+    i.last = now
+    if i.steady >= STEADY || now - first >= MAX_WAIT {
+        i.started = .Some(now)
+        i.at = .Some(0.0)
+        if !s.reduced && i.focused != Option.Some(false) { s.asks.push(.Sound(.Play)) }
+    }
+    s.intro = .Some(i)
+}
+
+pub fn Flicks.skip_intro(mut s: Flicks) {
+    if s.intro is .Some(i) && i.started is .Some(_) { s.asks.push(.Sound(.Stop)) }
+    s.intro = .None
+}
+
+/// Where a spring from 0 to 1 is after `t` seconds: `duration` and `bounce` as in `motion.Spring`.
+fn sprung(t: f64, duration: f64, bounce: f64) -> f64 {
+    if t <= 0.0 { return 0.0 }
+    let w = 6.283185307179586 / duration
+    let z = 1.0 - bounce
+    let fall = std.f64.exp(0.0 - z * w * t)
+    if z >= 1.0 { return 1.0 - fall * (1.0 + w * t) }
+    let d = w * std.f64.sqrt(1.0 - z * z)
+    1.0 - fall * (std.f64.cos(d * t) + z * w / d * std.f64.sin(d * t))
+}

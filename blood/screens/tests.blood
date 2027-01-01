@@ -1,0 +1,453 @@
+/// What `crates/ui` tests, with the pointer and the keys of a window that isn't there, and what Rust showed and asked
+/// for on made-up people, from `../compare/screens.py cases`.
+namespace screens
+
+fn staged(scene: str, h: f32 = 760.0) -> Stage {
+    let s = Stage.new(1180.0, h)
+    s.app.scene(scene, s.now)
+    s.app.connected = true
+    s.app.asks = []
+    s.settle()
+    s
+}
+
+/// Where the `nth` thing that says `text` is.
+fn Stage.find(s: Stage, text: str, nth: u64 = 0) -> Option<ui.Rect> {
+    let d = s.scene.slab.v.decl
+    let left = nth
+    for i in 0..d.id.len() {
+        if said(d, i) != text { continue }
+        if left == 0 { return .Some(s.scene.slab.shown.presented[i]) }
+        left -= 1
+    }
+    .None
+}
+
+/// Where the node of this path is.
+fn Stage.at(s: Stage, path: str) -> Option<ui.Rect> {
+    let id = ui.Id.root()
+    for name in path.split("/") { 
+        let n: Option<u64> = try std.text.parse_u64(name)
+        id = if n is .Some(n) { id.index(n) } else { id.child(name) }
+    }
+    s.scene.rect_of(id)
+}
+
+fn Stage.point(mut s: Stage, r: ui.Rect) { s.input(.Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 }); s.settle() }
+
+fn Stage.press(mut s: Stage, text: str, nth: u64 = 0) {
+    let .Some(r) = s.find(text, nth) else { assert "no $text" == ""; return }
+    let (x, y) = (r.x + std.num.min<f32>(r.w, 20.0) / 2.0, r.y + r.h / 2.0)
+    s.input(.Move { x, y })
+    s.input(.Down { x, y })
+    s.input(.Up { x, y })
+    s.settle()
+}
+
+fn Stage.click(mut s: Stage, r: ui.Rect) {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    s.input(.Move { x, y })
+    s.input(.Down { x, y })
+    s.input(.Up { x, y })
+    s.settle()
+}
+
+/// Types in the field of a form.
+fn Stage.fill(mut s: Stage, text: str) {
+    let .Some(r) = s.at("root/server/page/middle/column/form/field") else { assert "no field" == ""; return }
+    s.click(r)
+    s.write(text)
+}
+
+fn Stage.code(s: Stage) -> Option<ui.Rect> { s.at("root/server/page/middle/column/pairing/qr") }
+
+/// How clearly the first thing that says `text` shows.
+fn Stage.opacity(s: Stage, text: str) -> f32 {
+    let d = s.scene.slab.v.decl
+    for i in 0..d.id.len() { if said(d, i) == text { return s.scene.slab.shown.alpha[i] } }
+    -1.0
+}
+
+fn Stage.write(mut s: Stage, text: str) {
+    for c in text.chars() { s.input(.Key { key: if c == 32 { .Space } else { .Char { ch: c } } }); s.frame(1_000_000) }
+    s.settle()
+}
+
+/// What it asked for since the last time.
+fn Stage.asked(mut s: Stage) -> str {
+    let out = std.text.join([told_ask(a) for a in s.app.asks], "; ")
+    s.app.asks = []
+    out
+}
+
+test "the codes and the screens are those of Rust" {
+    provide { std.sys.Host } {
+        let steps: u64 = 0
+        let codes: u64 = 0
+        for part in std.sys.Fs.read_text("screens/answers.txt")?.split("\n\n") {
+            let l = part.lines()
+            if part.starts_with("qr\t") {
+                for i in 0..l.len() / 2 {
+                    let .Some(q) = Qr.of(l[2 * i][3..]) else { continue }
+                    let out = "${q.size} "
+                    for d in q.dark { out.push(if d { "1" } else { "0" }) }
+                    assert out == l[2 * i + 1]
+                    codes += 1
+                }
+                continue
+            }
+            let lines = ""
+            for i in 0..l.len() / 2 { lines.push("${l[2 * i]}\n") }
+            let said = tell(lines).lines()
+            for i in 0..said.len() { if said[i] != l[2 * i + 1] { assert "${l[2 * i]}: ${said[i]}" == l[2 * i + 1] }; steps += 1 }
+        }
+        assert steps > 1500 && codes == 11
+    }
+}
+
+test "a tile opens its show, Play resumes, and Escape goes back" {
+    let s = staged("home", 1600.0)
+    assert s.shows("Recently Added") && s.shows("Resume") && s.shows("S1 · E2  ·  31m left")
+    // The newest, in the second row.
+    s.app.strips = []
+    s.press("VisionQuest", 2)
+    assert s.app.screen == .Detail(.Show("visionquest"))
+    assert s.shows("Episode 2") && s.shows("Episode 6")
+    // The one in progress, and not that of the tile.
+    s.press("Resume  S1 · E2")
+    assert s.asked() == "video 1; play 1 1 1"
+    assert s.app.player[0].file == 1 && s.shows("VisionQuest  ·  S1 E2") && s.shows("Opening…")
+    s.app.player_started(1)
+    s.input(.Key { key: .Escape })
+    s.settle()
+    assert s.asked() == "video -; tell 1 stop"
+    assert s.app.player.is_empty() && s.app.screen == .Detail(.Show("visionquest"))
+    s.press("Episode 6")
+    assert s.asked() == "video 2; play 2 2 1"
+    s.input(.Key { key: .Escape })
+    s.settle()
+    s.input(.Key { key: .Escape })
+    s.settle()
+    assert s.app.screen == .Home
+}
+
+test "a title without a server is dimmed and can't play" {
+    let s = Stage.new(1180.0, 1600.0)
+    s.app.scene("home", s.now)
+    s.settle()
+    assert s.opacity("Arrival") < 0.5 && s.opacity("VisionQuest") > 0.99 && s.shows("Offline")
+    s.press("Arrival")
+    assert s.shows("Offline: its server didn't answer.") && !s.shows("Play")
+    // Nothing is offline before the first refresh.
+    s.app.refreshed = false
+    s.app.go(.Home)
+    s.settle()
+    assert s.opacity("Arrival") > 0.99 && !s.shows("Offline")
+}
+
+test "a row scrolls with the wheel and its arrows, and stops at its ends" {
+    let s = Stage.new()
+    s.app.loaded(Catalog.of([made_title(i.to_i64(), "Film $i", .None, i.to_i64(), 90) for i in 0u64..100]), .None, true)
+    s.settle()
+    // Recently Added has 30 tiles, and Movies 60.
+    assert s.app.catalog.rows[0].titles.len() == 30 && s.app.catalog.rows[1].titles.len() == 60
+    let .Some(r) = s.find("Film 99", 1) else { assert false; return }
+    let .Some(strip) = s.at("root/home/page/0/shelf/strip") else { assert false; return }
+    assert s.at("root/home/page/0/shelf/arrows/next") is .None
+    let (x, y) = (strip.x + 300.0, strip.y + 100.0)
+    s.input(.Move { x, y })
+    s.settle()
+    s.input(.Wheel { x, y, dy: 1.0, dx: 200.0, precise: true })
+    s.settle()
+    assert s.app.strips[0] == 200.0
+    let .Some(moved) = s.find("Film 99", 1) else { assert false; return }
+    assert moved.x == r.x - 200.0
+    // Up and down is for the page.
+    s.input(.Wheel { x, y, dy: 30.0, dx: 1.0, precise: true })
+    s.settle()
+    assert s.app.strips[0] == 200.0
+    s.input(.Wheel { x, y, dy: 0.0, dx: -900.0, precise: true })
+    s.settle()
+    assert s.app.strips[0] == 0.0 && s.at("root/home/page/0/shelf/arrows/back/chevron") is .None
+    for _ in 0..9 {
+        let .Some(next) = s.at("root/home/page/0/shelf/arrows/next") else { break }
+        s.click(next)
+    }
+    assert s.app.strips[0] == 2.0 * GUTTER + 30.0 * 184.0 - TILE_GAP - 1180.0
+    let .Some(last) = s.find("Film 70") else { assert false; return }
+    assert last.x + POSTER.w == 1180.0 - GUTTER
+}
+
+test "the tile under the pointer grows" {
+    let s = staged("home", 1600.0)
+    let .Some(r) = s.at("root/home/page/1/shelf/strip/all/1/tile/art") else { assert false; return }
+    assert r.w == POSTER.w
+    s.point(r)
+    let .Some(big) = s.at("root/home/page/1/shelf/strip/all/1/tile/art") else { assert false; return }
+    assert (big.w - POSTER.w * LIFT).abs() < 0.1 && (big.x - r.x + POSTER.w * 0.04).abs() < 0.1
+}
+
+test "the keys go to the search, and what is typed is found" {
+    let s = staged("home")
+    s.input(.Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } })
+    s.settle()
+    assert s.app.screen == .Search
+    s.write("vision q")
+    assert s.app.query == "vision q"
+    assert s.app.results.len() == 2 && s.shows("S1 · E2") && s.shows("S1 · E6")
+    s.write("x")
+    assert s.shows("Nothing matches “vision qx”.")
+}
+
+test "a folder is added with Enter or its button, and removed when pressed twice" {
+    let s = staged("server-folders")
+    s.fill("/Volumes/X")
+    assert s.app.servers.folder == "/Volumes/X"
+    s.press("Add Folder")
+    assert s.asked() == "admin home addfolder /Volumes/X"
+    assert s.app.servers.busy
+    s.app.answered("home", .AddFolder("/Volumes/X"), .Ok(fixture_lists()), .None)
+    s.settle()
+    assert s.app.servers.folder == "" && !s.app.servers.busy
+    s.press("Remove", 1)
+    assert s.asked() == "" && s.shows("Confirm Remove")
+    s.press("Confirm Remove")
+    assert s.asked() == "admin home removefolder 2"
+}
+
+test "only admins see the servers, and only theirs open" {
+    let s = staged("servers")
+    for t in ["Living Room Mac", "Ana's PC", "Admin", "Viewer", "Online", "Offline"] { assert s.shows(t) }
+    s.press("Ana's PC")
+    assert s.app.screen == .Servers && s.asked() == ""
+    s.press("Living Room Mac")
+    assert s.app.screen == .Server { key: "home", tab: .Folders } && s.asked() == "admin home load" && s.shows("Loading…")
+    s.app.answered("home", .Load, .Ok(fixture_lists()), .None)
+    s.settle()
+    assert s.shows("/Volumes/Media/TV")
+    s.app.servers.list = [s.app.servers.list[1].clone()]
+    s.app.go(.Home)
+    s.settle()
+    assert !s.shows("Servers")
+}
+
+test "a user is added with a role, and every device but this one can go" {
+    let s = staged("server-users")
+    assert s.shows("admin") && s.shows("ana")
+    s.fill("sam")
+    s.press("Admin", 1)
+    s.input(.Key { key: .Tab })
+    s.fill("")
+    s.input(.Key { key: .Enter })
+    s.settle()
+    assert s.asked() == "admin home adduser sam true"
+    s.app.answered("home", .AddUser { name: "sam", admin: true }, .Ok(fixture_lists()), .None)
+    assert s.app.servers.user == "" && !s.app.servers.user_admin
+    s.press("Devices")
+    assert s.asked() == "admin home load" && s.shows("This device") && s.find("Remove", 1) is .None
+    s.press("Remove")
+    s.press("Confirm Remove")
+    assert s.asked() == "admin home removedevice 2"
+}
+
+test "a pairing shows its link as a code and never as text" {
+    let s = staged("server-folders")
+    s.press("Add Device")
+    assert s.asked() == "admin home load" && s.code() is .None
+    s.fill("ana")
+    s.press("Open Pairing Window")
+    assert s.asked() == "admin home pair ana false"
+    s.app.answered("home", .Pair { user: "ana", admin: false }, .Ok(fixture_lists()), .Some(LINK))
+    s.settle()
+    assert !s.shows(LINK)
+    let .Some(r) = s.code() else { assert false; return }
+    let .Some(q) = Qr.of(LINK) else { assert false; return }
+    // Whole pixels at two for each point, and four modules of white around it.
+    let m = r.w / (q.size + 8).to_f32()
+    assert r.w <= 220.0 && r.w > 180.0 && m * 2.0 == (m * 2.0).floor()
+    let dark = 0.0f32
+    for p in s.scene.slab.v.decl.paints { assert p.mark.at.x >= 4.0 * m && p.mark.at.x + p.mark.at.w <= r.w - 4.0 * m; dark += p.mark.at.w * p.mark.at.h }
+    assert (dark / (m * m) + 0.5).to_u64() == q.dark.count { d => d }
+    s.press("Copy Link")
+    assert s.app.asks.len() == 1 && s.app.asks[0] == .Copy(LINK)
+    s.press("Devices")
+    assert s.app.servers.link is .None
+}
+
+test "what an earlier server or play says is left out" {
+    let s = staged("server-folders")
+    s.app.servers.busy = true
+    s.app.go(.Servers)
+    s.app.answered("home", .RemoveFolder(1), .Ok(Lists {}), .None)
+    assert !s.app.servers.busy && s.app.servers.lists == Option.Some(fixture_lists())
+    s.app.asks = []
+    s.app.play(0, 0)
+    s.app.close_player()
+    s.app.play(1, 0)
+    assert s.asked() == "video 1; play 1 1 1; video -; video 2; play 2 2 1"
+    s.app.player_started(1)
+    s.app.player_ended(1)
+    assert s.asked() == "tell 1 stop" && s.app.player.len() == 1
+}
+
+test "the controls go away with the pointer and come back" {
+    let s = staged("film")
+    assert s.shows("Pause") && s.shows("21:00") && s.shows("52:00") && s.shows("Audio")
+    assert s.shows("I never said it would be easy.") && s.shows("– Nobody asked you to.")
+    s.app.player_started(1)
+    s.app.player_shown(1, Shown { playing: true }, 1262.5, s.now + 2_600_000_000)
+    s.settle()
+    assert s.app.hides_pointer() && !s.shows("Pause")
+    s.input(.Move { x: 500.0, y: 300.0 })
+    s.settle()
+    assert s.shows("Pause") && s.shows("21:02")
+    // On them, they stay.
+    let .Some(bar) = s.find("Subtitles") else { assert false; return }
+    s.point(bar)
+    s.app.player_shown(1, Shown { playing: true }, 1263.0, s.now + 9_000_000_000)
+    assert !s.app.hides_pointer()
+    s.app.asks = []
+    s.input(.Key { key: .Space })
+    s.input(.Key { key: .Right })
+    s.input(.Move { x: 500.0, y: 300.0 })
+    s.input(.Down { x: 500.0, y: 300.0 })
+    s.input(.Up { x: 500.0, y: 300.0 })
+    assert s.asked() == "tell 1 toggle; tell 1 seekby ${10.0f64.to_bits()}; tell 1 toggle"
+    s.press("Subtitles")
+    assert s.shows("✓") && s.shows("English (SDH)")
+    s.press("English (SDH)")
+    assert s.asked() == "tell 1 subtitle 3" && !s.shows("English (SDH)")
+}
+
+test "the bar of the film is dragged" {
+    let s = staged("film")
+    s.app.player_started(1)
+    let .Some(r) = s.at("root/bottom/controls/bar/seek") else { assert false; return }
+    assert r.w > 400.0
+    let y = r.y + 10.0
+    s.input(.Move { x: r.x + 10.0, y })
+    s.input(.Down { x: r.x + 10.0, y })
+    s.input(.Move { x: r.x + r.w / 2.0 + 1.0, y })
+    s.settle()
+    assert s.shows("26:04") && s.asked() == ""
+    s.input(.Move { x: r.x + r.w * 2.0, y })
+    s.input(.Up { x: r.x + r.w * 2.0, y })
+    s.settle()
+    assert s.asked() == "tell 1 seek ${3120.0f64.to_bits()}" && s.find("52:00", 1) is .Some(_)
+    // Called off: back where the film is.
+    s.input(.Move { x: r.x + 10.0, y })
+    s.input(.Down { x: r.x + 10.0, y })
+    s.input(.Move { x: r.x, y })
+    s.input(.Cancel)
+    s.settle()
+    assert s.asked() == "" && s.app.player[0].scrub is .None
+}
+
+test "long subtitles are broken between words, and keep their parts" {
+    let s = Stage.new(720.0, 480.0)
+    s.app.scene("film", s.now)
+    let text = "This is a line that is far too long for a window of this size, so it goes on below "
+    s.app.player_shown(1, Shown { playing: true, cues: [subtitle.Cue { start_ms: 0, end_ms: 1, lines: [[subtitle.Span { text: text.clone() }, subtitle.Span { text: "and here", italic: true }]] }] }, 0.0, s.now)
+    s.settle()
+    let all = ""
+    let n: u64 = 0
+    for t in s.texts().1 { if text.contains(t) || t.contains("here") { all.push(t); n += 1 } }
+    assert all == "${text}and here" && n > 1
+    for i in 0..s.scene.slab.shown.id.len() { assert s.scene.slab.shown.presented[i].w <= 720.0 }
+}
+
+test "pictures are asked for once, and the oldest goes" {
+    let s = Flicks { connected: true }
+    s.want_artwork("s", "1")
+    s.want_artwork("s", "1")
+    assert s.asks.len() == 1
+    for i in 2..MAX_ARTWORK + 1 { s.want_artwork("s", "$i") }
+    let id = ui.ImageId.external(ui.ExternalSlot { raw: 5 })
+    s.arrived("s", "1", Art { id, w: 2, h: 3 })
+    assert s.asks.len() == MAX_ARTWORK && s.artwork.len() == MAX_ARTWORK
+    s.want_artwork("s", "new")
+    assert !s.wants("s", "1") && s.wants("s", "2") && s.artwork.len() == MAX_ARTWORK
+    assert s.asks[MAX_ARTWORK] == .Release(id)
+    // One that comes too late goes too.
+    s.asks = []
+    s.arrived("s", "1", Art { id, w: 2, h: 3 })
+    assert s.asks.len() == 1 && s.asks[0] == .Release(id)
+}
+
+test "a picture fills its place around its middle" {
+    for (w, h) in [(100u32, 100u32), (400, 100), (50, 300), (16, 9)] {
+        let s = Stage.new()
+        s.app.connected = true
+        let t = made_title(1, "Film", .None, 1, 90)
+        t.sources[0].item.poster = .Some("p.jpg")
+        s.app.loaded(Catalog.of([t]), .None, true)
+        s.app.arrived("fixture", "p.jpg", Art { id: ui.ImageId.external(ui.ExternalSlot { raw: 5 }), w, h })
+        s.settle()
+        for (path, place) in [("root/home/page/0/band", ui.Rect.new(0.0, 0.0, 1180.0, BAND_H)), ("root/home/page/0/shelf/strip/all/0/tile/art/picture", ui.Rect.new(GUTTER, 0.0, POSTER.w, POSTER.h))] {
+            let (.Some(box), .Some(r)) = (s.at(path), s.at("$path/down/across/picture")) else { assert path == ""; return }
+            assert box.x == place.x && box.w == place.w && box.h == place.h
+            assert r.w > place.w - 0.01 && r.h > place.h - 0.01 && std.num.min<f32>(r.w - place.w, r.h - place.h) < 0.01
+            assert (r.w / r.h - w.to_f32() / h.to_f32()).abs() < 0.01
+            assert (r.x + r.w / 2.0 - box.x - box.w / 2.0).abs() < 0.01 && (r.y + r.h / 2.0 - box.y - box.h / 2.0).abs() < 0.01
+        }
+    }
+}
+
+/// Seconds of the intro, at 120 pictures each.
+fn Stage.run(mut s: Stage, seconds: f64) {
+    for _ in 0..(seconds * 120.0).to_u64() { s.app.tick_intro(s.now.to_f64() / 1e9); s.frame(8_333_333) }
+}
+
+test "the intro plays its sound, and its logo lands on that of the bar" {
+    let s = staged("intro")
+    s.run(0.05)
+    assert s.app.asks.len() == 1 && s.app.asks[0] == .Sound(.Play)
+    s.run(1.55)
+    let .Some(word) = s.at("root/intro/word/image") else { assert false; return }
+    // In the middle of the window, as large as the logo is.
+    assert (word.w - WORD.w).abs() < 0.5 && (word.x - (590.0 - LOCKUP.w / 2.0 + WORD.x)).abs() < 1.0
+    s.run(0.78)
+    let .Some(there) = s.at("root/intro/word/image") else { assert false; return }
+    let .Some(logo) = s.at("root/bar/logo") else { assert false; return }
+    let k = LOGO_H / LOCKUP.h
+    assert (there.x - logo.x - WORD.x * k).abs() < 1.0 && (there.y - logo.y - WORD.y * k).abs() < 1.0 && (there.w - WORD.w * k).abs() < 1.0
+    s.run(0.1)
+    assert s.app.intro is .None && s.app.asks.len() == 1
+}
+
+test "a key or a click ends the intro" {
+    for click in [true, false] {
+        let s = staged("intro")
+        s.send(.Start)
+        s.run(0.5)
+        s.app.asks = []
+        if click { s.input(.Move { x: 590.0, y: 380.0 }); s.input(.Down { x: 590.0, y: 380.0 }); s.input(.Up { x: 590.0, y: 380.0 }) }
+        else { s.input(.Key { key: .Char { ch: 102 }, mods: ui.Mods { cmd: true } }) }
+        s.frame(1)
+        assert s.app.intro is .None && s.app.screen == .Home
+        assert s.app.asks.len() == 1 && s.app.asks[0] == .Sound(.Stop)
+    }
+}
+
+test "with less motion, or behind another window, the intro is silent" {
+    for reduced in [true, false] {
+        let s = staged("intro")
+        s.app.reduced = reduced
+        if !reduced { s.app.intro = .Some(Intro { focused: .Some(false) }) }
+        s.run(1.0)
+        assert s.app.intro is .Some(_)
+        if reduced {
+            let .Some(f) = s.at("root/intro/2/frame/image") else { assert false; return }
+            assert (f.w - MARK.w).abs() < 0.01
+        }
+        s.run(if reduced { 0.3 } else { 1.5 })
+        assert s.app.intro is .None && s.app.asks.is_empty()
+    }
+}
+
+test "springs move as those of Rune" {
+    assert sprung(-1.0, 0.5, 0.0) == 0.0 && sprung(0.0, 0.5, 0.3) == 0.0
+    // 1 - e^(-wt) (1 + wt) with w = 2 pi / 0.5, after 0.1 s.
+    assert (sprung(0.1, 0.5, 0.0) - 0.3577396).abs() < 0.0001
+    assert sprung(0.31, 0.6, 0.3) > 0.99 && sprung(0.4, 0.6, 0.3) > 1.0 && (sprung(3.0, 0.6, 0.3) - 1.0).abs() < 0.001
+}

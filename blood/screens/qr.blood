@@ -1,0 +1,240 @@
+/// A QR code of a link, by ISO/IEC 18004:2015: bytes only, error correction M, the smallest version that fits.
+namespace screens
+
+/// A square of `size` by `size` modules, row by row, without the quiet zone.
+pub struct Qr { pub size: u64, pub dark: Vec<bool> }
+
+/// By version: the error correction bytes of a block, and the number of blocks (table 9, level M).
+const EC_BYTES: [u64; 40] = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28]
+const BLOCKS: [u64; 40] = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49]
+
+/// The bytes that fit in a version, data and error correction together.
+fn room(version: u64) -> u64 {
+    let bits = (16 * version + 128) * version + 64
+    if version >= 2 {
+        let n = version / 7 + 2
+        bits -= (25 * n - 10) * n - 55
+        if version >= 7 { bits -= 36 }
+    }
+    bits / 8
+}
+
+/// Where the centres of the alignment patterns are, in both directions.
+fn alignment(version: u64) -> Vec<u64> {
+    if version == 1 { return [] }
+    let n = version / 7 + 2
+    let step = if version == 32 { 26u64 } else { (version * 4 + n * 2 + 1) / (n * 2 - 2) * 2 }
+    let out: Vec<u64> = [6]
+    for i in 0..n - 1 { out.push(version * 4 + 10 - (n - 2 - i) * step) }
+    out
+}
+
+/// The product in the field of 256 elements with x^8 + x^4 + x^3 + x^2 + 1.
+fn times(a: u8, b: u8) -> u8 {
+    let out: u32 = 0
+    for i in 0..8 {
+        out = out << 1 ^ (out >> 7) * 0x11d
+        if b.to_u32() >> (7 - i).to_u32() & 1 == 1 { out ^= a.to_u32() }
+    }
+    out.to_u8()
+}
+
+/// The product of (x - 2^0) to (x - 2^(n-1)), without its first term.
+fn generator(n: u64) -> Vec<u8> {
+    let out = std.Vec.filled(n, 0u8)
+    out[n - 1] = 1
+    let root: u8 = 1
+    for _ in 0..n {
+        for i in 0..n { out[i] = times(out[i], root) ^ (if i + 1 < n { out[i + 1] } else { 0 }) }
+        root = times(root, 2)
+    }
+    out
+}
+
+fn remainder(data: [u8], g: [u8]) -> Vec<u8> {
+    let out = std.Vec.filled(g.len(), 0u8)
+    for b in data {
+        let lead = b ^ out[0]
+        for i in 0..g.len() { out[i] = times(g[i], lead) ^ (if i + 1 < g.len() { out[i + 1] } else { 0 }) }
+    }
+    out
+}
+
+/// The data in blocks, a byte of each in turn, and their error correction after it.
+fn codewords(data: [u8], version: u64) -> Vec<u8> {
+    let (blocks, ec) = (BLOCKS[version - 1], EC_BYTES[version - 1])
+    let g = generator(ec)
+    let short = data.len() / blocks
+    // The last ones are a byte longer.
+    let long = data.len() % blocks
+    let parts: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for b in 0..blocks {
+        let n = if b >= blocks - long { short + 1 } else { short }
+        parts.push(data[at..at + n].to_vec())
+        at += n
+    }
+    let out: Vec<u8> = []
+    for i in 0..short + 1 { for p in parts { if i < p.len() { out.push(p[i]) } } }
+    let checks = [remainder(p, g) for p in parts]
+    for i in 0..ec { for c in checks { out.push(c[i]) } }
+    out
+}
+
+/// None when it is too long for the largest version.
+pub fn Qr.of(text: str) -> Option<Qr> {
+    let bytes = std.bytes.of_str(text)
+    for version in 1u64..41 {
+        let fits = room(version) - EC_BYTES[version - 1] * BLOCKS[version - 1]
+        let count: u64 = if version < 10 { 8 } else { 16 }
+        if 4 + count + bytes.len() * 8 > fits * 8 { continue }
+        // The mode, the length and the bytes, four bits off; then 0, and 236 and 17 in turn.
+        let data: Vec<u8> = []
+        let n = bytes.len()
+        let carry: u64 = 4
+        let put: Vec<u64> = if count == 8 { [n] } else { [n >> 8, n & 255] }
+        for b in bytes { put.push(b.to_u64()) }
+        for b in put { data.push((carry << 4 | b >> 4).to_u8()); carry = b & 15 }
+        data.push((carry << 4).to_u8())
+        let pad: u8 = 236
+        while data.len() < fits { data.push(pad); pad = 253 - pad }
+        return .Some(Qr.drawn(version, codewords(data, version)))
+    }
+    .None
+}
+
+fn Qr.put(mut q: Qr, mut fixed: Vec<bool>, x: u64, y: u64, dark: bool) { q.dark[y * q.size + x] = dark; fixed[y * q.size + x] = true }
+
+fn far(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// `value` followed by its remainder by `by`, which has `bits` bits after its first.
+fn checked(value: u64, by: u64, bits: u64) -> u64 {
+    let r = value
+    for _ in 0..bits { r = r << 1 ^ (r >> bits - 1) * by }
+    value << bits | r & (1 << bits) - 1
+}
+
+fn Qr.drawn(version: u64, words: [u8]) -> Qr {
+    let size = version * 4 + 17
+    let q = Qr { size, dark: std.Vec.filled(size * size, false) }
+    let fixed = std.Vec.filled(size * size, false)
+    for i in 0..size { q.put(mut fixed, 6, i, i % 2 == 0); q.put(mut fixed, i, 6, i % 2 == 0) }
+    for (cx, cy) in [(3u64, 3u64), (size - 4, 3), (3, size - 4)] {
+        for y in cy.saturating_sub(4)..std.num.min(cy + 5, size) {
+            for x in cx.saturating_sub(4)..std.num.min(cx + 5, size) {
+                let d = std.num.max(far(x, cx), far(y, cy))
+                q.put(mut fixed, x, y, d != 2 && d != 4)
+            }
+        }
+    }
+    let centres = alignment(version)
+    for cy in centres {
+        for cx in centres {
+            // Not over the three large ones.
+            if cx == 6 && (cy == 6 || cy == size - 7) || cx == size - 7 && cy == 6 { continue }
+            for y in cy - 2..cy + 3 { for x in cx - 2..cx + 3 { q.put(mut fixed, x, y, std.num.max(far(x, cx), far(y, cy)) != 1) } }
+        }
+    }
+    if version >= 7 {
+        let bits = checked(version, 0x1f25, 12)
+        for i in 0..18u64 {
+            let dark = bits >> i & 1 == 1
+            q.put(mut fixed, size - 11 + i % 3, i / 3, dark)
+            q.put(mut fixed, i / 3, size - 11 + i % 3, dark)
+        }
+    }
+    q.put_format(mut fixed, 0)
+    // Two columns at a time from the right, up and down in turn, past the column of the timing pattern.
+    let at: u64 = 0
+    let right = size - 1
+    let up = true
+    loop {
+        for i in 0..size {
+            let y = if up { size - 1 - i } else { i }
+            for x in [right, right - 1] {
+                if fixed[y * size + x] { continue }
+                if at < words.len() * 8 { q.dark[y * size + x] = words[at / 8].to_u64() >> 7 - at % 8 & 1 == 1 }
+                at += 1
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+        if right == 6 { right = 5 }
+        up = !up
+    }
+    let best = q.masked(mut fixed, 0)
+    let least = best.penalty()
+    for mask in 1..8u64 {
+        let other = q.masked(mut fixed, mask)
+        let p = other.penalty()
+        if p < least { best = other; least = p }
+    }
+    best
+}
+
+/// The level and the mask, twice, and the module that is always dark.
+fn Qr.put_format(mut q: Qr, mut fixed: Vec<bool>, mask: u64) {
+    // Level M is 0.
+    let bits = checked(mask, 0x537, 10) ^ 0x5412
+    for i in 0..15u64 {
+        let dark = bits >> i & 1 == 1
+        let down = if i < 6 { i } else if i < 8 { i + 1 } else { q.size - 15 + i }
+        q.put(mut fixed, 8, down, dark)
+        let left = if i < 8 { q.size - 1 - i } else if i == 8 { 7 } else { 14 - i }
+        q.put(mut fixed, left, 8, dark)
+    }
+    let size = q.size
+    q.put(mut fixed, 8, size - 8, true)
+}
+
+fn Qr.masked(q: Qr, mut fixed: Vec<bool>, mask: u64) -> Qr {
+    let out = Qr { size: q.size, dark: q.dark.clone() }
+    for y in 0..q.size {
+        for x in 0..q.size {
+            if fixed[y * q.size + x] { continue }
+            let flip = match mask {
+                0 => (x + y) % 2
+                1 => y % 2
+                2 => x % 3
+                3 => (x + y) % 3
+                4 => (x / 3 + y / 2) % 2
+                5 => x * y % 2 + x * y % 3
+                6 => (x * y % 2 + x * y % 3) % 2
+                _ => ((x + y) % 2 + x * y % 3) % 2
+            }
+            if flip == 0 { out.dark[y * q.size + x] = !out.dark[y * q.size + x] }
+        }
+    }
+    out.put_format(mut fixed, mask)
+    out
+}
+
+/// How hard it is to read (7.8.3): long runs, squares, what looks like a corner, and too much of one colour.
+fn Qr.penalty(q: Qr) -> u64 {
+    let n = q.size
+    let sum: u64 = 0
+    for across in [true, false] {
+        for i in 0..n {
+            let (run, last): (u64, bool) = (0, false)
+            let seen: u64 = 0
+            let line: Vec<bool> = [if across { q.dark[i * n + j] } else { q.dark[j * n + i] } for j in 0..n]
+            for j in 0..n {
+                if j > 0 && line[j] == last { run += 1 } else { if run >= 5 { sum += run - 2 }; run = 1; last = line[j] }
+                seen = (seen << 1 | if line[j] { 1 } else { 0 }) & 127
+                if j >= 6 && seen == 0b1011101 {
+                    let before = line[(j - 6).saturating_sub(4)..j - 6].any { d => d }
+                    let after = line[j + 1..std.num.min(j + 5, n)].any { d => d }
+                    if !before || !after { sum += 40 }
+                }
+            }
+            if run >= 5 { sum += run - 2 }
+        }
+    }
+    for y in 0..n - 1 {
+        for x in 0..n - 1 {
+            let a = q.dark[y * n + x]
+            if a == q.dark[y * n + x + 1] && a == q.dark[(y + 1) * n + x] && a == q.dark[(y + 1) * n + x + 1] { sum += 3 }
+        }
+    }
+    sum + far(q.dark.count({ d => d }) * 200 / (n * n), 100)
+}

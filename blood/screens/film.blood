@@ -1,0 +1,203 @@
+/// The player: the film over the whole window, its subtitles, and the controls that go away with the pointer.
+namespace screens
+
+/// The pictures of the film come through this slot.
+pub const FILM: u32 = 1
+
+const SUBTITLE_PT: f32 = 26.0
+const SUBTITLE_H: f32 = 34.0
+/// What the controls and the subtitles lie on.
+const SURFACE: f32 = 0.62
+
+fn surface(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ink(BLACK, SURFACE)), radius, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true, fade_exit: true })
+}
+
+fn film(mut v: ui.View<Msg>, s: Flicks) {
+    let p = s.player[0]
+    v.key(.Escape, ui.Mods {}, .Leave)
+    v.key(.Space, ui.Mods {}, .Toggle)
+    v.key(.Left, ui.Mods {}, .SeekBy(0.0 - ARROW_SEEK))
+    v.key(.Right, ui.Mods {}, .SeekBy(ARROW_SEEK))
+    let black = v.style(ui.Style { bg: .Some(ink(BLACK)) })
+    v.stack("film", ui.Box { style: black, w: .Fill, h: .Fill }) { mut v =>
+        v.on_click(.Toggle)
+        v.describe_label("Film")
+        if s.filmed && ui.ExternalSlot.new(FILM) is .Some(slot) { v.image("picture", ui.Size { w: s.w, h: s.h }, ui.ImageId.external(slot)) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Move)) { move e => if e.kind is .Move { .Send(.Moved { over: false }) } else { .Pass } }
+    let waiting = if p.opening { "Opening…" } else if p.shown.buffering { "Buffering…" } else { "" }
+    let words = if p.error is .Some(why) { why.clone() } else { waiting }
+    if !words.is_empty() { message(mut v, words, "") }
+    subtitles(mut v, s, p.shown.cues, if p.controls { 120.0 } else { 56.0 })
+    if !p.controls { return }
+    top(mut v, s, p)
+    v.col("bottom", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: GUTTER, right: GUTTER, bottom: 24.0 } }) { mut v =>
+        controls(mut v, s, p)
+    }
+    let .Some(m) = p.menu else { return }
+    v.col("menus", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { right: GUTTER, bottom: 88.0 } }) { mut v =>
+        v.row("end", ui.Box { justify: .End }) { mut v => menu(mut v, p, m) }
+    }
+}
+
+/// While the pointer is on what was closed last, the controls stay.
+fn keeps(mut v: ui.View<Msg>) {
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
+        match e.kind { .Move => .Send(.Moved { over: true }), .Leave => .Send(.Moved { over: false }), _ => .Pass }
+    }
+}
+
+fn top(mut v: ui.View<Msg>, s: Flicks, p: Player) {
+    v.row("top", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, pad: ui.Insets { left: bar_left(s), right: GUTTER } }) { mut v =>
+        let st = surface(mut v, 14.0)
+        v.row("name", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 6.0, right: 18.0 } }) { mut v =>
+            button(mut v, "back", "‹  Back", small_look(TEXT), .Some(.Stopped))
+            word(mut v, "name", p.name, HEADING, ink(TEXT))
+        }
+        keeps(mut v)
+    }
+}
+
+fn controls(mut v: ui.View<Msg>, s: Flicks, p: Player) {
+    let at = p.scrub ?? p.position
+    let part = if p.duration > 0.0 { std.num.clamp<f64>(at / p.duration, 0.0, 1.0) } else { 0.0 }
+    let st = surface(mut v, 14.0)
+    v.col("controls", ui.Box { style: st, gap: 8.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        if p.notice is .Some(n) { line(mut v, "notice", n, SMALL, ink(ERROR)) }
+        v.row("bar", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            button(mut v, "toggle", if p.shown.playing { "Pause" } else { "Play" }, small_look(TEXT), .Some(.Toggle))
+            word(mut v, "at", clock(at), META, ink(TEXT))
+            // It has the width that the rest leaves, so its own is only known when it is pressed.
+            v.stack("seek", ui.Box { h: .Fixed { pt: 20.0 } }) { mut v =>
+                v.on_drag { e =>
+                    let part = ((e.x - e.rect.x) / std.num.max<f32>(e.rect.w, 1.0)).to_f64()
+                    match e.kind { .End => .Some(.Scrub { part, done: true }), .Cancel => .Some(.Unscrub), _ => .Some(.Scrub { part, done: false }) }
+                }
+                v.cursor(.Pointer)
+                v.describe_label("Position")
+                seek_bar(mut v, part)
+            }
+            word(mut v, "duration", clock(p.duration), META, ink(MUTED))
+            if p.tracks.count({ t => t.audio }) > 1 { button(mut v, "audio", "Audio", small_look(TEXT), .Some(.Menu(.Audio))) }
+            button(mut v, "subtitles", "Subtitles", small_look(TEXT), .Some(.Menu(.Subtitles)))
+        }
+    }
+    keeps(mut v)
+}
+
+/// Two parts that share the width as the time played and the time left do.
+fn seek_bar(mut v: ui.View<Msg>, part: f64) {
+    v.col("track", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(ink(WHITE, 0.25)), radius: 2.0, clip_children: true })
+        let (played, rest) = (std.num.max<f64>(part, 0.000001).to_f32(), std.num.max<f64>(1.0 - part, 0.000001).to_f32())
+        v.grid("parts", ui.Box { style: st, h: .Fixed { pt: 4.0 } }, [.Fr { n: played }, .Fr { n: rest }]) { mut v =>
+            let filled = v.style(ui.Style { bg: .Some(ink(ACCENT)), radius: 2.0 })
+            v.rect("played", ui.Box { style: filled, h: .Fixed { pt: 4.0 } })
+            v.rect("rest", ui.Box { h: .Fixed { pt: 4.0 } })
+        }
+    }
+}
+
+fn menu(mut v: ui.View<Msg>, p: Player, m: Menu) {
+    let st = v.style(ui.Style { bg: .Some(ink(RAISED, 0.96)), radius: 14.0, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.35, fade_enter: true, fade_exit: true })
+    v.col("menu", ui.Box { style: st, w: .Fixed { pt: 260.0 }, pad: ui.Insets.all(6.0) }) { mut v =>
+        if m is .Subtitles { option(mut v, "off", "Off", p.shown.subtitle is .None && p.shown.sidecar is .None, .Subtitle(.None)) }
+        for t in p.tracks {
+            if t.audio != (m is .Audio) { continue }
+            v.col_ix(t.id, ui.Box {}) { mut v =>
+                if t.audio { option(mut v, "track", t.label, p.shown.audio == Option.Some(t.id), .Audio(t.id)) }
+                else { option(mut v, "track", t.label, p.shown.sidecar is .None && p.shown.subtitle == Option.Some(t.id), .Subtitle(.Some(t.id))) }
+            }
+        }
+        if m is .Subtitles {
+            if p.shown.sidecar is .Some(name) { option(mut v, "file", name, true, .Subtitle(.None)) }
+            v.col("hint", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => lines(mut v, "text", "Drop an .srt or .vtt file on the video to add one.", SMALL, ink(MUTED)) }
+        }
+    }
+    keeps(mut v)
+}
+
+fn option(mut v: ui.View<Msg>, key: str, label: str, on: bool, move pick: Command) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(WHITE, FAINT)), radius: 6.0 })
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.Pick(pick))
+        v.cursor(.Pointer)
+        v.describe_radio(on)
+        v.row("mark", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } }) { mut v => if on { glyph(mut v, "check", "checkmark", 12.0, ink(ACCENT)) } }
+        line(mut v, "label", label, BODY, ink(TEXT))
+    }
+}
+
+/// A word, or the space before one, in the style of its part.
+struct Piece { text: str, style: u64, w: f32 }
+
+/// The lines of the cues at the bottom, each broken where the window ends.
+fn subtitles(mut v: ui.View<Msg>, s: Flicks, cues: [subtitle.Cue], bottom: f32) {
+    if cues.is_empty() { return }
+    let most = s.w - 2.0 * GUTTER - 20.0
+    v.col("subtitles", ui.Box { h: .Fill, align: .Center, justify: .End, gap: 2.0, pad: ui.Insets { left: GUTTER, right: GUTTER, bottom } }) { mut v =>
+        let n: u64 = 0
+        for c in cues {
+            for spans in c.lines {
+                let row: Vec<Piece> = []
+                let w: f32 = 0.0
+                for span in spans {
+                    let style = (if span.bold { 1u64 } else { 0 }) + (if span.italic { 2 } else { 0 }) + (if span.underline { 4 } else { 0 })
+                    for text in move words(span.text) {
+                        let wide = v.measure_text(text, subtitle_font(style))
+                        if w > 0.0 && w + wide > most { draw_line(mut v, n, row); n += 1; row = []; w = 0.0 }
+                        w += wide
+                        row.push(Piece { text, style, w: wide })
+                    }
+                }
+                draw_line(mut v, n, row)
+                n += 1
+            }
+        }
+    }
+}
+
+/// Each word with the spaces after it.
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let spaced = false
+    for c in text.chars() {
+        let space = std.text.is_whitespace(c)
+        if spaced && !space { out.push(now); now = "" }
+        spaced = space
+        std.text.push_char(mut now, c)
+    }
+    if !now.is_empty() { out.push(now) }
+    out
+}
+
+fn subtitle_font(style: u64) -> ui.Font {
+    Type { size: SUBTITLE_PT, face: if style & 2 > 0 { FACE_ITALIC + (style & 1).to_u8() } else if style & 1 > 0 { ui.FACE_BOLD } else { ui.FACE_MEDIUM }, high: SUBTITLE_H }.font()
+}
+
+/// Slanted, and slanted and bold. The app gives them their fonts.
+pub const FACE_ITALIC: u8 = 16
+
+fn draw_line(mut v: ui.View<Msg>, n: u64, row: [Piece]) {
+    let st = v.style(ui.Style { bg: .Some(ink(BLACK, SURFACE)), radius: 4.0 })
+    v.row_ix(n, ui.Box { style: st, w: .Hug, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+        let at: u64 = 0
+        while at < row.len() {
+            let (from, style) = (at, row[at].style)
+            let text = ""
+            while at < row.len() && row[at].style == style { text.push(row[at].text); at += 1 }
+            v.stack_ix(from, ui.Box { w: .Hug }) { mut v =>
+                let face = v.style(ui.Style { font: subtitle_font(style), color: .Some(ink(WHITE)) })
+                v.text_box("text", text, .Hug, .Fixed { pt: SUBTITLE_H }, face)
+                if style & 4 > 0 {
+                    v.col("under", ui.Box { pad: ui.Insets { top: 29.0 } }) { mut v =>
+                        let bar = v.style(ui.Style { bg: .Some(ink(WHITE)) })
+                        v.rect("bar", ui.Box { style: bar, h: .Fixed { pt: 2.0 } })
+                    }
+                }
+            }
+        }
+    }
+}

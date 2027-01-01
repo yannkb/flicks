@@ -1,0 +1,146 @@
+/// The window: the screen that is open, the bar over it, and the intro or the player over both.
+namespace screens
+
+pub fn draw(s: Flicks, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ink(BG)) })
+    v.stack("root", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
+        if !s.player.is_empty() { film(mut v, s); return }
+        v.key(.Char { ch: 102 }, ui.Mods { cmd: true }, .Go(.Search))
+        // First, for the Tab key. It is drawn over the page.
+        bar(mut v, s)
+        // Home and a title go under the bar, the others begin below it.
+        let (name, under) = match s.screen { .Home => ("home", true), .Detail(_) => ("detail", true), .Search => ("search", false), .AddServer => ("add", false), .Servers => ("servers", false), .Server { .. } => ("server", false) }
+        let fade = v.style(ui.Style { fade_enter: true, fade_exit: true, group_opacity: true })
+        v.col(name, ui.Box { style: fade, w: .Fill, h: .Fill, pad: ui.Insets { top: if under { 0.0 } else { BAR_H } } }) { mut v =>
+            if s.screen is .Detail(_) { v.key(.Escape, ui.Mods {}, .Back) }
+            match s.screen {
+                .Home => home(mut v, s)
+                .Detail(key) => detail(mut v, s, key)
+                .Search => search(mut v, s)
+                .AddServer => add_server(mut v, s)
+                .Servers => server_list(mut v, s)
+                .Server { key, tab } => server(mut v, s, key, tab)
+            }
+        }
+        if s.error is .Some(why) {
+            v.col("refresh", ui.Box { pad: ui.Insets { left: GUTTER, top: BAR_H, right: GUTTER } }) { mut v => line(mut v, "error", "Couldn't refresh the library: $why", SMALL, ink(ERROR)) }
+        }
+        if s.intro is .Some(i) { intro(mut v, s, i) }
+    }
+}
+
+/// Where the logo begins: after the three buttons of the window.
+fn bar_left(s: Flicks) -> f32 { std.num.max<f32>(s.inset + 16.0, GUTTER) }
+
+/// The bar is clear over the top of Home and of a title, and solid once their backdrop is gone from under it.
+pub fn Flicks.is_solid(s: Flicks) -> bool {
+    match s.screen { .Home | .Detail(_) => s.scrolled > BAND_H - BAR_H - 160.0, _ => true }
+}
+
+fn bar(mut v: ui.View<Msg>, s: Flicks) {
+    let st = v.style(ui.Style { bg: .Some(ink(BG, if s.is_solid() { 0.94 } else { 0.22 })), overlay: true, blocks_input: false, frost: 1.0, transition: .Curve(motion.Spring { duration: 0.35, bounce: 0.0 }) })
+    v.row("bar", ui.Box { style: st, h: .Fixed { pt: BAR_H }, align: .Center, gap: 4.0, pad: ui.Insets { left: bar_left(s), right: GUTTER - 14.0 } }) { mut v =>
+        // While the intro's logo is on its way here.
+        let hidden = s.intro is .Some(_) && !s.reduced
+        let logo = v.style(ui.Style { opacity: if hidden { 0.0 } else { 1.0 }, transition: .Snap })
+        v.image_styled("logo", ui.Size { w: LOGO_W, h: LOGO_H }, s.pictures.lockup, logo)
+        v.describe_image("Flicks")
+        v.spacer("after", .Fixed { pt: 14.0 }, .Fixed { pt: 1.0 })
+        nav(mut v, s, "Home", .Home)
+        nav(mut v, s, "Search", .Search)
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        if s.servers.list.any({ p => p.admin }) { nav(mut v, s, "Servers", .Servers) }
+        nav(mut v, s, "Add Server", .AddServer)
+    }
+}
+
+fn nav(mut v: ui.View<Msg>, s: Flicks, label: str, move to: Screen) {
+    button(mut v, label, label, word_look(s.screen == to, ink(TEXT, 0.7)), .Some(.Go(to)))
+}
+
+// The lockup of `assets/brand/lockup.svg`, in points: the mark and the word in it.
+const LOCKUP: ui.Size = ui.Size { w: 441.0, h: 136.85 }
+const MARK: ui.Rect = ui.Rect { x: 11.5, y: 11.5, w: 108.445, h: 113.735 }
+const WORD: ui.Rect = ui.Rect { x: 145.7625, y: 13.8, w: 295.2395, h: 110.6875 }
+/// When each frame starts, timed to the sound: the middle one is there at its first hit, the front one at its second.
+const FLY_AT: [f64; 3] = [0.03, 0.15, 0.26]
+const WORD_AT: f64 = 0.85
+const EXIT_AT: f64 = 1.65
+const HOME_AT: f64 = 1.72
+const REDUCED_EXIT_AT: f64 = 0.9
+
+fn intro(mut v: ui.View<Msg>, s: Flicks, i: Intro) {
+    // Before it starts only the ground shows.
+    let t = i.at ?? -1.0
+    let st = v.style(ui.Style { bg: .Some(ink(BG, 1.0 - sprung(t - (if s.reduced { REDUCED_EXIT_AT } else { HOME_AT }), 0.45, 0.0).to_f32())), overlay: true, transition: .Snap })
+    v.stack("intro", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
+        v.on_click(.Skip)
+        v.describe_label("Flicks")
+        // From the middle of the window to the logo of the bar.
+        let out = if s.reduced { 0.0f32 } else { sprung(t - EXIT_AT, 0.5, 0.0).to_f32() }
+        let scale = 1.0 + (LOGO_H / LOCKUP.h - 1.0) * out
+        let x = s.w / 2.0 + (bar_left(s) + LOGO_W / 2.0 - s.w / 2.0) * out - LOCKUP.w / 2.0 * scale
+        let y = s.h / 2.0 + (BAR_H / 2.0 - s.h / 2.0) * out - LOCKUP.h / 2.0 * scale
+        let seen = if s.reduced { 1.0 - sprung(t - REDUCED_EXIT_AT, 0.3, 0.0) } else { 1.0 }
+        let slid = if s.reduced { 1.0 } else { sprung(t - WORD_AT, 0.7, 0.0) }
+        let shown = if s.reduced { seen } else { sprung(t - WORD_AT - 0.05, 0.5, 0.0) }
+        part(mut v, "word", s.pictures.wordmark, WORD, x - 48.0 * (1.0 - slid).to_f32() * scale, y, scale, 1.0, shown)
+        // The mark starts in the middle, and makes room for the word.
+        let aside = if s.reduced { 0.0 } else { (LOCKUP.w / 2.0 - MARK.x - MARK.w / 2.0) * (1.0 - sprung(t - WORD_AT + 0.05, 0.7, 0.0)).to_f32() }
+        for n in 0..3u64 {
+            let (grown, there) = if s.reduced { (1.0f64, seen) } else { (0.22 + 0.78 * sprung(t - FLY_AT[n], 0.6, 0.3), sprung(t - FLY_AT[n], 0.22, 0.0)) }
+            v.stack_ix(n, ui.Box { w: .Fill, h: .Fill }) { mut v => part(mut v, "frame", s.pictures.frames[n], MARK, x + aside * scale, y, scale, grown.to_f32(), there) }
+        }
+    }
+    // It goes to what was closed last.
+    v.on_input_masked(ui.InputMask.of(.Key)) { move e => if e.kind is .Key { .. } { .Send(.Skip) } else { .Pass } }
+}
+
+/// A part of the lockup, whose corner is at `x` and `y`. It grows about its own middle.
+fn part(mut v: ui.View<Msg>, key: str, image: ui.ImageId, at: ui.Rect, x: f32, y: f32, scale: f32, grown: f32, opacity: f64) {
+    let (w, h) = (at.w * scale * grown, at.h * scale * grown)
+    let (left, top) = (x + at.x * scale + (at.w * scale - w) / 2.0, y + at.y * scale + (at.h * scale - h) / 2.0)
+    v.col(key, ui.Box { w: .Fixed { pt: left + w }, pad: ui.Insets { left, top } }) { mut v =>
+        let st = v.style(ui.Style { opacity: std.num.clamp<f64>(opacity, 0.0, 1.0).to_f32(), transition: .Snap })
+        v.image_styled("image", ui.Size { w, h }, image, st)
+    }
+}
+
+/// What the person did. `now` in nanoseconds.
+pub fn Flicks.on(mut s: Flicks, move m: Msg, now: u64, mut c: ui.Cmds<Msg>) {
+    match move m {
+        .Go(to) => { if to is .Search { c.focus(ui.key("root").child("search").child("page").child("search").child("field")) }; s.go(to) }
+        .Back => s.go_back()
+        .Open(t) => { let key = s.catalog.groups[s.catalog.group_of[t]].key.clone(); s.go(.Detail(key)) }
+        .Play(t) => s.play(t, now)
+        .Season(n) => { s.season = n }
+        .Query(q) => s.search(q)
+        .Link(l) => { s.link = l }
+        .Pair => s.pair()
+        .Strip { row, dx, glide } => s.strip(row, dx, glide)
+        .Server { key, tab } => s.open_server(key, tab)
+        .Typed { field, text } => s.typed(field, text)
+        .Submit(field) => s.submit(field)
+        .UserAdmin => { s.servers.user_admin = !s.servers.user_admin }
+        .PairAdmin => { s.servers.pair_admin = !s.servers.pair_admin }
+        .Remove(op) => s.remove(op)
+        .Copy => { if s.servers.link.clone() is .Some(link) { s.asks.push(.Copy(link)) } }
+        .Toggle => { s.tell(.Toggle); s.stir(now) }
+        .SeekBy(by) => { s.tell(.SeekBy(by)); s.stir(now) }
+        .Scrub { part, done } => s.scrub(part, done, now)
+        .Unscrub => { s.stir(now); if !s.player.is_empty() { s.player[0].scrub = .None } }
+        .Stopped => s.close_player()
+        .Menu(menu) => {
+            s.stir(now)
+            if !s.player.is_empty() { s.player[0].menu = if s.player[0].menu == Option.Some(menu) { .None } else { .Some(menu) } }
+        }
+        .Pick(command) => { s.tell(command); s.stir(now); if !s.player.is_empty() { s.player[0].menu = .None } }
+        .Leave => {
+            if s.player.is_empty() { return }
+            if s.player[0].menu is .None { s.close_player() } else { s.player[0].menu = .None; s.stir(now) }
+        }
+        .Moved { over } => { if !s.player.is_empty() { s.player[0].over = over; s.stir(now) } }
+        .Skip => s.skip_intro()
+        .Start => c.focus(ui.key("root").child("intro"))
+    }
+}

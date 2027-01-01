@@ -1,0 +1,170 @@
+/// The state of the player. The app plays: it answers `Ask.Play` with `player_started`, and tells how it goes with the
+/// other `player_*`. What it says about an earlier play is left out.
+namespace screens
+
+/// How long the controls stay after the pointer stopped.
+const CONTROLS_NS: u64 = 2_500_000_000
+/// How far the arrow keys go, in seconds.
+const ARROW_SEEK: f64 = 10.0
+
+@derive(Eq, Show)
+pub enum Command {
+    Toggle
+    /// To this second.
+    Seek(f64)
+    SeekBy(f64)
+    Audio(u64)
+    Subtitle(Option<u64>)
+    /// A file with subtitles, in place of those of the film.
+    Sidecar(str)
+    Stop
+}
+
+@derive(Eq, Show)
+pub struct Track { pub id: u64, pub audio: bool, pub label: str }
+
+/// What the playback last said.
+@derive(Eq, Show)
+pub struct Shown {
+    pub playing: bool = false
+    /// It has waited for data for a while.
+    pub buffering: bool = false
+    pub audio: Option<u64> = .None
+    pub subtitle: Option<u64> = .None
+    /// The name of the file shown in place of `subtitle`.
+    pub sidecar: Option<str> = .None
+    pub cues: Vec<subtitle.Cue> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Menu { Audio, Subtitles }
+
+pub struct Player {
+    pub id: u64
+    /// The app plays and takes commands.
+    started: bool = false
+    pub name: str
+    pub server: str
+    pub file: i64
+    pub opening: bool
+    pub error: Option<str>
+    /// Something that doesn't stop the film: subtitles that didn't load.
+    pub notice: Option<str> = .None
+    /// In seconds.
+    pub duration: f64
+    pub position: f64 = 0.0
+    pub tracks: Vec<Track> = []
+    pub shown: Shown = Shown {}
+    /// Where the bar is dragged to.
+    pub scrub: Option<f64> = .None
+    pub controls: bool = true
+    moved_ns: u64
+    /// The pointer is on the controls.
+    over: bool = false
+    pub menu: Option<Menu> = .None
+}
+
+/// `now` in nanoseconds, here and below.
+pub fn Flicks.play(mut s: Flicks, title: u64, now: u64) {
+    let t = s.catalog.titles[title].clone()
+    let .Some(best) = t.best() else { return }
+    let name = t.item.title.clone()
+    if t.item.season is .Some(season) && t.item.episode is .Some(episode) { name.push("  ·  S$season E$episode") }
+    s.plays += 1
+    s.asks.push(.Video(.Some(s.plays)))
+    s.player = [Player {
+        id: s.plays, name, server: t.sources[best].server.clone(), file: t.sources[best].item.id, opening: s.connected
+        error: if s.connected { .None } else { .Some(UNCONNECTED) }, duration: (t.item.duration_ms ?? 0).to_f64() / 1000.0, moved_ns: now
+    }]
+    if s.connected { s.asks.push(.Play { id: s.plays, title: t }) }
+}
+
+pub fn Flicks.tell(mut s: Flicks, move command: Command) {
+    if !s.player.is_empty() && s.player[0].started { s.asks.push(.Tell { id: s.player[0].id, command }) }
+}
+
+pub fn Flicks.close_player(mut s: Flicks) {
+    if s.player.is_empty() { return }
+    s.asks.push(.Video(.None))
+    s.tell(.Stop)
+    s.player = []
+}
+
+fn Flicks.is_playing(s: Flicks, id: u64) -> bool { !s.player.is_empty() && s.player[0].id == id }
+
+/// One that was closed meanwhile is stopped.
+pub fn Flicks.player_started(mut s: Flicks, id: u64) {
+    if s.is_playing(id) { s.player[0].started = true } else { s.asks.push(.Tell { id, command: .Stop }) }
+}
+
+pub fn Flicks.player_opened(mut s: Flicks, id: u64, move tracks: Vec<Track>, duration: f64) {
+    if !s.is_playing(id) { return }
+    s.player[0].opening = false
+    s.player[0].tracks = tracks
+    s.player[0].duration = duration
+}
+
+pub fn Flicks.player_shown(mut s: Flicks, id: u64, move shown: Shown, position: f64, now: u64) {
+    if !s.is_playing(id) { return }
+    s.player[0].opening = false
+    s.player[0].position = position
+    let p = s.player[0]
+    if !shown.playing || !p.shown.playing { s.stir(now) }
+    else if p.menu is .None && p.scrub is .None && !p.over && now >= p.moved_ns + CONTROLS_NS { s.player[0].controls = false }
+    s.player[0].shown = shown
+}
+
+pub fn Flicks.player_ended(mut s: Flicks, id: u64) { if s.is_playing(id) { s.close_player() } }
+
+pub fn Flicks.player_failed(mut s: Flicks, id: u64, move why: str) {
+    if !s.is_playing(id) { return }
+    s.player[0].opening = false
+    s.player[0].controls = true
+    s.player[0].error = .Some(why)
+}
+
+pub fn Flicks.player_notice(mut s: Flicks, id: u64, move notice: str) {
+    if s.is_playing(id) { s.player[0].notice = .Some(notice) }
+}
+
+/// May come after the player was closed.
+pub fn Flicks.player_progress(mut s: Flicks, move key: client.Key, move server: str, file: i64, progress: client.Progress) {
+    if s.connected { s.asks.push(.Progress { key, server, file, progress }) }
+}
+
+/// The library after progress was saved.
+pub fn Flicks.progress_saved(mut s: Flicks, move catalog: Catalog) { s.catalog = catalog; s.catalog_artwork() }
+
+/// The person did something: the controls show for a while.
+fn Flicks.stir(mut s: Flicks, now: u64) {
+    if s.player.is_empty() { return }
+    s.player[0].moved_ns = now
+    s.player[0].controls = true
+}
+
+/// A file dropped on the window.
+pub fn Flicks.dropped(mut s: Flicks, move path: str) {
+    if !s.player.is_empty() { s.player[0].notice = .None }
+    s.tell(.Sidecar(path))
+}
+
+/// The bar, dragged to a part of it. `done` when it is let go.
+fn Flicks.scrub(mut s: Flicks, part: f64, done: bool, now: u64) {
+    if s.player.is_empty() { return }
+    s.stir(now)
+    let at = std.num.clamp<f64>(part, 0.0, 1.0) * s.player[0].duration
+    s.player[0].scrub = if done { .None } else { .Some(at) }
+    if done { s.player[0].position = at; s.tell(.Seek(at)) }
+}
+
+/// Whether the pointer has to go away with the controls.
+pub fn Flicks.hides_pointer(s: Flicks) -> bool { !s.player.is_empty() && !s.player[0].controls }
+
+/// `1:02:03` or `2:03`.
+pub fn clock(seconds: f64) -> str {
+    let n = std.num.max<f64>(seconds, 0.0).to_u64()
+    let two: fn(u64) -> str = pad2
+    if n >= 3600 { "${n / 3600}:${two(n / 60 % 60)}:${two(n % 60)}" } else { "${n / 60}:${two(n % 60)}" }
+}
+
+fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

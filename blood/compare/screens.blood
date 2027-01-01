@@ -1,0 +1,20 @@
+/// `tell SCRIPT`: what the screens show and ask for as the lines of a text say, see `Stage.obey`. `qr FILE`: the code of
+/// each line. The other half is in `compare/screens.patch`.
+namespace compare.screens
+
+pub fn main() fails { std.sys.IoError, std.NotFound, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let text = std.sys.Fs.read_text(args[1])?
+        if args[0] == "tell" { std.sys.Stdio.write_out(std.bytes.of_str(screens.tell(text)))?; return }
+        let out = std.bytes.Bytes.new()
+        for l in text.lines() {
+            if screens.Qr.of(l) is .Some(q) {
+                out.push_str("${q.size} ")
+                for d in q.dark { out.push_str(if d { "1" } else { "0" }) }
+            }
+            out.push_str("\n")
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}

@@ -1,0 +1,160 @@
+/// The library as the screens need it: films and shows, and the rows of Home.
+namespace screens
+
+/// A film or a show.
+@derive(Eq, Ord, Show)
+pub enum GroupKey {
+    /// `tmdb/` and a number, or the letters and digits of its name.
+    Show(str)
+    Movie(client.Key)
+}
+
+pub struct Group {
+    pub key: GroupKey
+    pub name: str
+    pub year: Option<u16>
+    /// Places in `Catalog.titles`, by season and episode.
+    pub titles: Vec<u64>
+}
+
+pub fn Group.is_show(g: Group) -> bool { g.key is .Show(_) }
+
+pub struct Row {
+    pub name: str
+    /// Places in `Catalog.titles`.
+    pub titles: Vec<u64>
+    /// Its tiles stand for a film or a whole show, not for one episode.
+    pub groups: bool
+}
+
+pub struct Catalog {
+    pub titles: Vec<client.Title> = []
+    pub groups: Vec<Group> = []
+    /// The group of each title.
+    pub group_of: Vec<u64> = []
+    /// Of Home, without the empty ones.
+    pub rows: Vec<Row> = []
+}
+
+/// The most titles that Recently Added has.
+const RECENT: u64 = 30
+/// The most tiles in a row of Home.
+const ROW: u64 = 60
+/// The most titles that a search finds.
+const FOUND: u64 = 200
+
+@derive(Eq, Ord)
+priv struct Place { name: str = "", a: Option<u16> = .None, b: Option<u16> = .None, c: i64 = 0, at: u64 }
+
+priv fn places(move order: Vec<Place>) -> Vec<u64> {
+    order.sort()
+    [o.at for o in order]
+}
+
+pub fn Catalog.of(move titles: Vec<client.Title>) -> Catalog {
+    let c = Catalog { titles }
+    let at: std.BTreeMap<GroupKey, u64> = std.BTreeMap.new()
+    for i in 0..c.titles.len() {
+        let item = c.titles[i].item
+        let key = group_key(c.titles[i])
+        let group = at.get_cloned(key) ?? c.groups.len()
+        if group == c.groups.len() {
+            at.insert(key.clone(), group)
+            c.groups.push(Group { key, name: item.title.clone(), year: item.year, titles: [] })
+        }
+        c.groups[group].titles.push(i)
+        c.group_of.push(group)
+    }
+    for g in mut c.groups {
+        g.titles = places([Place { a: c.titles[t].item.season, b: c.titles[t].item.episode, c: c.titles[t].item.id, at: t } for t in g.titles])
+    }
+    // The newest first. Those of the same time keep their order.
+    let watching: Vec<Place> = []
+    let added: Vec<Place> = []
+    for i in 0..c.titles.len() {
+        let t = c.titles[i]
+        if watched(t) is .Some(_) && t.progress is .Some(p) { watching.push(Place { c: -1 - p.updated_at, at: i }) }
+        added.push(Place { c: -1 - t.item.added_at, at: i })
+    }
+    c.add_row("Continue Watching", places(watching), ROW, false)
+    c.add_row("Recently Added", places(added), RECENT, false)
+    for (name, shows) in [("TV Shows", true), ("Movies", false)] {
+        let order: Vec<Place> = []
+        for i in 0..c.groups.len() {
+            let g = c.groups[i]
+            if g.is_show() == shows { order.push(Place { name: client.lower(g.name), a: g.year, at: i }) }
+        }
+        c.add_row(name, [c.groups[g].titles[0] for g in places(order)], ROW, true)
+    }
+    c
+}
+
+priv fn Catalog.add_row(mut c: Catalog, name: str, move titles: Vec<u64>, most: u64, groups: bool) {
+    titles.truncate(most)
+    if !titles.is_empty() { c.rows.push(Row { name: name.clone(), titles, groups }) }
+}
+
+pub fn Catalog.group(c: Catalog, key: GroupKey) -> Option<u64> { c.groups.find_index { g => g.key == key } }
+
+/// Whether a server with any title of it answered.
+pub fn Catalog.group_available(c: Catalog, group: u64) -> bool { c.groups[group].titles.any { t => c.titles[t].available() } }
+
+/// The titles whose name has every word of `query`, by name, season and episode.
+pub fn Catalog.search(c: Catalog, query: str) -> Vec<u64> {
+    let words = [client.lower(w) for w in std.text.split_whitespace(query)]
+    if words.is_empty() { return [] }
+    let found: Vec<Place> = []
+    for i in 0..c.titles.len() {
+        let item = c.titles[i].item
+        let name = client.lower(item.title)
+        if words.all({ w => name.contains(w) }) { found.push(Place { name, a: item.season, b: item.episode, c: item.id, at: i }) }
+    }
+    let out = places(found)
+    out.truncate(FOUND)
+    out
+}
+
+priv fn group_key(t: client.Title) -> GroupKey {
+    let item = t.item
+    if item.season is .None && item.episode is .None && item.tmdb_media != Option.Some("tv") { return .Movie(t.key.clone()) }
+    if item.tmdb_id is .Some(id) { return .Show("tmdb/$id") }
+    let name = ""
+    for c in item.title.chars() { if std.text.is_alphanumeric(c) { client.push_lower(mut name, c) } }
+    .Show(name)
+}
+
+/// The copy to play, or the first one, whose artwork is still the right one.
+pub fn source(t: client.Title) -> Option<u64> { if t.best() is .Some(i) { .Some(i) } else if t.sources.is_empty() { .None } else { .Some(0) } }
+
+/// How far in, 0 to 1, when it was begun and not finished.
+pub fn watched(t: client.Title) -> Option<f64> {
+    let (.Some(p), .Some(ms)) = (t.progress, t.item.duration_ms) else { return .None }
+    if p.played || p.position <= 0 || ms == 0 { return .None }
+    // As a number of 32 bits, like Rust, for the same minutes left.
+    .Some(std.num.min<f64>(p.position.to_f64() / ms.to_f64(), 1.0).to_f32().to_f64())
+}
+
+/// `S1 · E2`, or `S1 · E2–E3` for a file with more than one.
+pub fn episode_label(i: client.Item) -> Option<str> {
+    let .Some(e) = i.episode else { return .None }
+    let out = if i.season is .Some(s) { "S$s · E$e" } else { "E$e" }
+    if i.episode_end is .Some(end) && end > e { out.push("–E$end") }
+    .Some(out)
+}
+
+pub fn duration(ms: u64) -> str {
+    let m = ms / 60_000
+    if m >= 60 { "${m / 60}h ${m % 60}m" } else { "${m}m" }
+}
+
+/// What is left of a title that is `done` far.
+pub fn left(ms: u64, done: f64) -> str { "${duration(((1.0 - done) * ms.to_f64()).to_u64())} left" }
+
+/// `4K`, `HDR` and the like.
+pub fn push_quality(mut facts: Vec<str>, i: client.Item) {
+    let high = i.height ?? 0
+    if high >= 1000 { facts.push(if high >= 2000 { "4K" } else { "HD" }) }
+    if i.hdr is .Some(_) { facts.push("HDR") }
+}
+
+pub fn episodes(n: u64) -> str { if n == 1 { "1 episode" } else { "$n episodes" } }

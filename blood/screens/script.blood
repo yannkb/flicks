@@ -1,0 +1,221 @@
+/// Does to the app what a text says, and tells what it asks for and what it shows, for the tests and for `../compare`.
+/// A line has words with tabs between them.
+namespace screens
+
+@derive(std.Json)
+struct Library { servers: Vec<client.Server>, catalogs: std.Map<str, Vec<client.Entry>>, latencies: std.Map<str, u64> }
+
+/// The catalog in some JSON, or an empty one.
+pub fn read_catalog(json: str) -> Catalog {
+    let .Ok(l) = (try std.json.decode<Library>(json)) else { return Catalog {} }
+    Catalog.of(client.merge(l.servers, l.catalogs, l.latencies, std.i64.MAX))
+}
+
+@derive(std.Json)
+struct ListsText { folders: Vec<Folder>, users: Vec<User>, devices: Vec<Device> }
+
+@derive(std.Json)
+struct ShownText { playing: bool, buffering: bool, audio: Option<u64>, subtitle: Option<u64>, sidecar: Option<str>, cues: Vec<Vec<Vec<(str, bool)>>> }
+
+/// The app without a window.
+pub struct Stage {
+    pub app: Flicks = Flicks {}
+    pub scene: ui.Scene<Msg>
+    shell: ui.FakeShell = ui.FakeShell {}
+    /// In nanoseconds.
+    pub now: u64 = 1_000_000_000
+}
+
+pub fn Stage.new(w: f32 = 1180.0, h: f32 = 760.0) -> Stage {
+    let s = Stage { scene: ui.Scene.open<Msg>(4096, w, h) }
+    s.app.w = w
+    s.app.h = h
+    s
+}
+
+/// Draws until nothing moves.
+pub fn Stage.settle(mut s: Stage) { for _ in 0..90 { s.frame(1_000_000_000 / 60) } }
+
+pub fn Stage.frame(mut s: Stage, ns: u64) {
+    s.now += ns
+    s.input(.Tick { now_ns: s.now })
+    s.scene.invalidate()
+    let _ = s.scene.step_outline_with(s.app, mut s.shell, ui.OutlineText {}, draw)
+}
+
+pub fn Stage.input(mut s: Stage, e: ui.Input) {
+    let now = s.now
+    s.scene.input_with(mut s.app, e, draw, { mut a, move m, move c => a.on(move m, now, mut c); c })
+}
+
+pub fn Stage.send(mut s: Stage, move m: Msg) {
+    let now = s.now
+    ui.dispatch_with(mut s.scene, mut s.app, move m, draw, { mut a, move m, move c => a.on(move m, now, mut c); c })
+}
+
+const HINTS: [str; 5] = ["flicks://pair?…", "Movies and shows", "/Volumes/Media/Movies", "name", "user it belongs to"]
+
+/// What a node says: its text, and a tick for the icon of one.
+fn said(d: ui.engine.Decl, i: u64) -> str {
+    let (at, n) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+    let text = std.text.from_utf8_lossy(d.bytes[at..at + n])
+    match d.kind[i] {
+        .Icon => if text == "checkmark" { "✓" } else { "" }
+        // A field: what is typed, and not the hint of an empty one.
+        .Button => if HINTS[..].any({ h => h == text }) { "" } else { text }
+        _ => text
+    }
+}
+
+/// The texts on the screen, those of the bar apart and a line of subtitles as one.
+pub fn Stage.texts(s: Stage) -> (Vec<str>, Vec<str>) {
+    let d = s.scene.slab.v.decl
+    let (bar, page): (Vec<str>, Vec<str>) = ([], [])
+    let bar_end: u64 = 0
+    let line: Option<u32> = .None
+    for i in 0..d.id.len() {
+        if d.id[i] == ui.key("root").child("bar") { bar_end = d.end[i].to_u64() }
+        let text = said(d, i)
+        if text.is_empty() { continue }
+        let row = d.parent[d.parent[i].to_u64()]
+        if d.font[i].line_height == SUBTITLE_H {
+            if line == Option.Some(row) { page[page.len() - 1].push(text) } else { page.push(text) }
+            line = .Some(row)
+        } else if i < bar_end { bar.push(text) } else { page.push(text) }
+    }
+    (bar, page)
+}
+
+pub fn Stage.shows(s: Stage, text: str) -> bool { let (bar, page) = s.texts(); bar.contains(text) || page.contains(text) }
+
+fn told_op(op: Op) -> str {
+    match op {
+        .Load => "load"
+        .AddFolder(p) => "addfolder $p"
+        .RemoveFolder(id) => "removefolder $id"
+        .AddUser { name, admin } => "adduser $name $admin"
+        .RemoveDevice(id) => "removedevice $id"
+        .Pair { user, admin } => "pair $user $admin"
+    }
+}
+
+fn told_command(c: Command) -> str {
+    match c {
+        .Toggle => "toggle"
+        .Seek(t) => "seek ${t.to_bits()}"
+        .SeekBy(t) => "seekby ${t.to_bits()}"
+        .Audio(n) => "audio $n"
+        .Subtitle(n) => if n is .Some(n) { "subtitle $n" } else { "subtitle -" }
+        .Sidecar(p) => "sidecar $p"
+        .Stop => "stop"
+    }
+}
+
+fn told_ask(a: Ask) -> str {
+    match a {
+        .Refresh => "refresh"
+        .Pair(l) => "pair $l"
+        .Artwork { server, name } => "art $server/$name"
+        .Admin { server, op } => "admin $server ${told_op(op)}"
+        .Play { id, title } => "play $id ${title.item.id} ${title.sources.len()}"
+        .Tell { id, command } => "tell $id ${told_command(command)}"
+        .Progress { server, file, progress, .. } => "progress $server $file ${progress.position}"
+        .Video(n) => if n is .Some(n) { "video $n" } else { "video -" }
+        .Sound(_) => "sound"
+        .Copy(_) => "copy"
+        .Release(_) => "release"
+    }
+}
+
+/// Another word than these is a load.
+fn read_op(w: [str]) -> Op {
+    let first = if w.len() > 1 { w[1].clone() } else { "" }
+    let id = std.text.parse_i64(first) ?? 0
+    let admin = w.len() > 2 && w[2] == "true"
+    match w[0] { "addfolder" => .AddFolder(first), "removefolder" => .RemoveFolder(id), "adduser" => .AddUser { name: first, admin }, "removedevice" => .RemoveDevice(id), "pair" => .Pair { user: first, admin }, _ => .Load }
+}
+
+fn field_of(w: str) -> Field { match w { "folder" => .Folder, "user" => .User, _ => .PairUser } }
+
+fn some(w: str) -> Option<str> { if w == "-" { .None } else { .Some(w.clone()) } }
+
+pub fn Stage.obey(mut s: Stage, line: str) {
+    let w = line.split("\t")
+    while w.len() < 5 { w.push("") }
+    let n = std.text.parse_u64(w[1]) ?? 0
+    // A title, whatever the number.
+    let titles = s.app.catalog.titles.len()
+    match w[0] {
+        "connected" => { s.app.connected = n == 1 }
+        "loaded" => s.app.loaded(read_catalog(w[3]), some(w[2]), n == 1)
+        "saved" => s.app.progress_saved(read_catalog(w[1]))
+        "broken" => s.app.failed(w[1].clone())
+        "noservers" => s.app.no_servers()
+        "paired" => s.app.paired(some(w[1]))
+        "go" => s.send(.Go(match w[1] { "search" => .Search, "add" => .AddServer, "servers" => .Servers, _ => .Home }))
+        "back" => s.input(.Key { key: .Escape })
+        "open" => if titles > 0 { s.send(.Open(n % titles)) }
+        "play" => if titles > 0 { s.send(.Play(n % titles)) }
+        "season" => s.send(.Season(if w[1] == "-" { .None } else { .Some(n.to_u16()) }))
+        "query" => s.send(.Query(w[1].clone()))
+        "link" => s.send(.Link(w[1].clone()))
+        "pair" => s.send(.Pair)
+        "servers" => { s.app.servers.me = "me"; s.app.servers.list = [Paired { key: p[0..1].clone(), name: p[3..].clone(), admin: p[1..2] == "a", online: p[2..3] == "o" } for p in w[1].split("|") if p.len() > 3] }
+        "server" => s.send(.Server { key: w[1].clone(), tab: match w[2] { "users" => .Users, "devices" => .Devices, "add" => .AddDevice, _ => .Folders } })
+        "answered" => {
+            let op = read_op(w[2].split(" "))
+            if w[3].starts_with("!") { s.app.answered(w[1], op, .Err(w[3][1..].clone()), .None) }
+            else if (try std.json.decode<ListsText>(w[3])) is .Ok(l) {
+                s.app.answered(w[1], op, .Ok(Lists { folders: l.folders.clone(), users: l.users.clone(), devices: l.devices.clone() }), some(w[4]))
+            }
+        }
+        "remove" => s.send(.Remove(read_op(w[1].split(" "))))
+        "typed" => s.send(.Typed { field: field_of(w[1]), text: w[2].clone() })
+        "submit" => s.send(.Submit(field_of(w[1])))
+        "useradmin" => s.send(.UserAdmin)
+        "pairadmin" => s.send(.PairAdmin)
+        "started" => s.app.player_started(n)
+        "opened" => {
+            let tracks = [Track { id: std.text.parse_u64(t[1..2]) ?? 0, audio: t[0..1] == "a", label: t[2..].clone() } for t in w[3].split("|") if t.len() > 2]
+            s.app.player_opened(n, tracks, std.num.parse_f64(w[2]) ?? 0.0)
+        }
+        "shown" => {
+            let .Ok(t) = (try std.json.decode<ShownText>(w[3])) else { return }
+            let cues: Vec<subtitle.Cue> = [subtitle.Cue { start_ms: 0, end_ms: 1, lines: [[subtitle.Span { text: x.0.clone(), italic: x.1 } for x in l] for l in c] } for c in t.cues]
+            s.app.player_shown(n, Shown { playing: t.playing, buffering: t.buffering, audio: t.audio, subtitle: t.subtitle, sidecar: t.sidecar.clone(), cues }, std.num.parse_f64(w[2]) ?? 0.0, s.now)
+        }
+        "ended" => s.app.player_ended(n)
+        "trouble" => s.app.player_failed(n, w[2].clone())
+        "notice" => s.app.player_notice(n, w[2].clone())
+        "progress" => s.app.player_progress(.File { server: "s", id: 1 }, w[1].clone(), 7, client.Progress { position: 5, played: false, updated_at: 1 })
+        // Elsewhere it is a space in a field.
+        "toggle" => if !s.app.player.is_empty() { s.input(.Key { key: .Space }) }
+        "left" => s.input(.Key { key: .Left })
+        "right" => s.input(.Key { key: .Right })
+        "scrub" => s.send(.Scrub { part: std.num.parse_f64(w[1]) ?? 0.0, done: w[2] == "up" })
+        "unscrub" => s.send(.Unscrub)
+        "stop" => s.send(.Stopped)
+        "menu" => s.send(.Menu(if w[1] == "audio" { .Audio } else { .Subtitles }))
+        "pick" => s.send(.Pick(match w[1] { "audio" => .Audio(std.text.parse_u64(w[2]) ?? 0), "off" => .Subtitle(.None), _ => .Subtitle(.Some(std.text.parse_u64(w[2]) ?? 0)) }))
+        "moved" => s.send(.Moved { over: n == 1 })
+        "drop" => s.app.dropped(w[1].clone())
+        "wait" => { s.now += n * 1_000_000 }
+        _ => {}
+    }
+}
+
+/// One line for each line of `script`: what it asks for, the bar, and the page.
+pub fn tell(script: str) -> str {
+    // So wide that all tiles of a row are drawn.
+    let s = Stage.new(100_000.0, 4000.0)
+    let out = std.bytes.Bytes.new()
+    for l in script.lines() {
+        s.obey(l)
+        s.frame(1)
+        let (bar, page) = s.texts()
+        let asks = [told_ask(a) for a in s.app.asks]
+        s.app.asks = []
+        out.push_str("${std.text.join(asks, "; ")} # ${std.text.join(bar, " | ")} # ${std.text.join(page, " | ")}\n".replace("\u{a0}", " "))
+    }
+    out.into_str_lossy()
+}

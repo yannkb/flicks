@@ -1,0 +1,180 @@
+/// Colours, type and the pieces that the screens share: near black, artwork first, warm white text, one coral accent, and
+/// never a gradient.
+namespace screens
+
+const BG: u32 = 0x090a0c
+/// Fields, and what stands in for missing artwork.
+const RAISED: u32 = 0x1a1b1c
+const TEXT: u32 = 0xf3eee6
+const MUTED: u32 = 0xa3a5a8
+const ACCENT: u32 = 0xff6b7a
+const ERROR: u32 = 0xf47c70
+const ONLINE: u32 = 0x5dc879
+const WHITE: u32 = 0xffffff
+const BLACK: u32 = 0x000000
+
+/// White over the page: lines and hover, and buttons that aren't the first one.
+const FAINT: f32 = 0.08
+const GLASS: f32 = 0.16
+
+/// The margin left and right.
+const GUTTER: f32 = 48.0
+/// The bar over each screen.
+pub const BAR_H: f32 = 64.0
+/// The backdrop at the top of Home and of a title.
+const BAND_H: f32 = 400.0
+const TILE_GAP: f32 = 16.0
+const LOGO_H: f32 = 26.0
+const LOGO_W: f32 = 83.78
+
+pub enum Msg {
+    Go(Screen)
+    Back
+    /// The page of the film or show of a title.
+    Open(u64)
+    Play(u64)
+    Season(Option<u16>)
+    Query(str)
+    Link(str)
+    Pair
+    /// A row of Home, by this much.
+    Strip { row: u64, dx: f32, glide: bool }
+    Server { key: str, tab: Tab }
+    Typed { field: Field, text: str }
+    Submit(Field)
+    UserAdmin
+    PairAdmin
+    Remove(Op)
+    Copy
+    Toggle
+    SeekBy(f64)
+    Scrub { part: f64, done: bool }
+    /// The drag was called off.
+    Unscrub
+    Stopped
+    Menu(Menu)
+    Pick(Command)
+    /// Escape in the player.
+    Leave
+    /// The pointer moved, on the controls or beside them.
+    Moved { over: bool }
+    Skip
+    /// To put the focus where the keys go.
+    Start
+}
+
+fn ink(c: u32, a: f32 = 1.0) -> ui.Color { ui.Color.from_rgb(c, a) }
+
+@derive(Copy)
+struct Type { size: f32, face: u8, high: f32 }
+
+/// The name of the title on Home and on its page.
+const DISPLAY: Type = Type { size: 56.0, face: 3, high: 60.0 }
+const HERO: Type = Type { size: 40.0, face: 3, high: 46.0 }
+const HEADING: Type = Type { size: 19.0, face: 3, high: 24.0 }
+const EPISODE: Type = Type { size: 16.0, face: 2, high: 20.0 }
+const BUTTON: Type = Type { size: 15.0, face: 2, high: 19.0 }
+const NAME: Type = Type { size: 14.0, face: 2, high: 18.0 }
+const META: Type = Type { size: 14.0, face: 1, high: 18.0 }
+const BODY: Type = Type { size: 14.0, face: 0, high: 21.0 }
+const SMALL: Type = Type { size: 12.0, face: 1, high: 15.0 }
+
+fn Type.font(t: Type) -> ui.Font { ui.Font { size_pt: t.size, face: t.face, explicit_face: true, line_height: t.high, trim_line_height: false } }
+
+/// One line, cut off at the end of its place.
+fn line(mut v: ui.View<Msg>, key: str, text: str, t: Type, color: ui.Color) {
+    let st = v.style(ui.Style { font: t.font(), color: .Some(color) })
+    v.text_box(key, text, .Fill, .Fixed { pt: t.high }, st)
+}
+
+/// One line, as wide as it is.
+fn word(mut v: ui.View<Msg>, key: str, text: str, t: Type, color: ui.Color) {
+    let st = v.style(ui.Style { font: t.font(), color: .Some(color) })
+    v.text_box(key, text, .Hug, .Fixed { pt: t.high }, st)
+}
+
+/// As many lines as it needs.
+fn lines(mut v: ui.View<Msg>, key: str, text: str, t: Type, color: ui.Color) {
+    let st = v.style(ui.Style { font: t.font(), color: .Some(color) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fill, .Fixed { pt: h }) }
+
+fn hairline(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(ink(WHITE, FAINT)) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+/// A message in the middle of a screen.
+fn message(mut v: ui.View<Msg>, title: str, detail: str) {
+    v.col("message", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        word(mut v, "title", title, HEADING, ink(TEXT))
+        if !detail.is_empty() { word(mut v, "detail", detail, BODY, ink(MUTED)) }
+    }
+}
+
+/// What a button looks like, and how it answers the pointer.
+@derive(Copy)
+struct Look { bg: ui.Color, hover: ui.Color, text: ui.Color, radius: f32 = 10.0, type: Type = BUTTON, h: f32 = 46.0, pad: f32 = 22.0 }
+
+fn first_look() -> Look { Look { bg: ink(TEXT), hover: ink(0xe0dbd4), text: ink(BG), pad: 26.0 } }
+fn glass_look() -> Look { Look { bg: ink(WHITE, GLASS), hover: ink(WHITE, 0.26), text: ink(TEXT) } }
+/// One that can't be pressed yet.
+fn idle_look() -> Look { Look { bg: ink(WHITE, FAINT), hover: ink(WHITE, FAINT), text: ink(MUTED) } }
+/// A word that lights up, and stays lit when it is the one that is open.
+fn word_look(on: bool, off: ui.Color) -> Look {
+    Look { bg: if on { ink(WHITE, GLASS) } else { ui.Color.clear() }, hover: ink(WHITE, if on { 0.24 } else { FAINT }), text: if on { ink(TEXT) } else { off }, radius: 16.0, type: META, h: 32.0, pad: 14.0 }
+}
+
+/// A button with an icon before its label, or none. Without a message it doesn't answer.
+fn button(mut v: ui.View<Msg>, key: str, label: str, look: Look, move msg: Option<Msg>, icon: str = "") {
+    let st = v.style(ui.Style { bg: .Some(look.bg), hover_bg: .Some(look.hover), radius: look.radius })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: look.h }, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.xy(look.pad, 0.0) }) { mut v =>
+        if move msg is .Some(m) { v.on_click(move m); v.cursor(.Pointer) }
+        v.describe_label(label)
+        if !icon.is_empty() { glyph(mut v, "icon", icon, 14.0, look.text) }
+        word(mut v, "label", label, look.type, look.text)
+    }
+}
+
+fn glyph(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(color) })
+    v.icon_styled(key, symbol, ui.Size { w: size, h: size }, ui.IconSpec {}, st)
+}
+
+/// How far in a title is.
+fn progress(mut v: ui.View<Msg>, key: str, w: f32, done: f64, h: f32 = 3.0, track: f32 = FAINT) {
+    let st = v.style(ui.Style { bg: .Some(ink(WHITE, track)), radius: h / 2.0 })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let filled = v.style(ui.Style { bg: .Some(ink(ACCENT)), radius: h / 2.0 })
+        v.rect("done", ui.Box { style: filled, w: .Fixed { pt: w * done.to_f32() }, h: .Fill })
+    }
+}
+
+/// A picture that fills its place, its middle when the shapes differ, or a flat surface until it comes.
+fn artwork(mut v: ui.View<Msg>, key: str, art: Option<Art>, w: f32, h: f32, empty: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(empty), clip_children: true })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: .End }) { mut v =>
+        let .Some(a) = art else { return }
+        if a.w == 0 || a.h == 0 { return }
+        let scale = std.num.max<f32>(w / a.w.to_f32(), h / a.h.to_f32())
+        let (wide, high) = (a.w.to_f32() * scale, a.h.to_f32() * scale)
+        // What is too much is cut off left and above by boxes that reach out of their place on those sides.
+        v.row("down", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: (h + high) / 2.0 }, justify: .End }) { mut v =>
+            v.row("across", ui.Box { w: .Fixed { pt: (w + wide) / 2.0 }, h: .Fixed { pt: high } }) { mut v =>
+                let fade = v.style(ui.Style { fade_enter: true })
+                v.image_styled("picture", ui.Size { w: wide, h: high }, a.id, fade)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct Entry { w: f32 = 0.0, h: f32 = 46.0, radius: f32 = 8.0, type: Type = BODY, pad: f32 = 14.0 }
+
+/// A field for one line of text. `hint` shows while it is empty.
+fn entry(mut v: ui.View<Msg>, key: str, hint: str, value: str, e: Entry, send: |move str| -> Msg) {
+    let st = v.style(ui.Style { bg: .Some(ink(RAISED)), border: .Some(ink(WHITE, FAINT)), border_w: 1.0, radius: e.radius, color: .Some(ink(TEXT)), caret_ink: .Some(ink(ACCENT)), pad: ui.Insets.xy(e.pad, 0.0), font: e.type.font() })
+    v.field(key, hint, value, ui.FieldSpec { w: if e.w > 0.0 { .Fixed { pt: e.w } } else { .Fill }, h: .Fixed { pt: e.h }, style: st }, send)
+}

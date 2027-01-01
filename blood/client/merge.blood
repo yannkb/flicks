@@ -24,11 +24,11 @@ priv const AHEAD_MS: i64 = 60_000
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000 }
 
 /// Lower case as Rust has it, but for a capital sigma at the end of a word.
-priv fn push_lower(mut out: str, c: std.text.Char) {
+pub fn push_lower(mut out: str, c: std.text.Char) {
     if c == 304 { out.push("i\u{307}") } else { std.text.push_char(mut out, std.text.lower_char(c)) }
 }
 
-priv fn lower(text: str) -> str {
+pub fn lower(text: str) -> str {
     let out = ""
     for c in text.chars() { push_lower(mut out, c) }
     out

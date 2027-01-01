@@ -1,0 +1,64 @@
+/// A small library for the tests and for pictures of the screens: two episodes, one half watched, and a film on a server
+/// that didn't answer. The link is a dummy.
+namespace screens
+
+pub const LINK: str = "flicks://pair?dummy-link-for-headless-scenes"
+
+pub fn made_title(id: i64, name: str, episode: Option<u16>, added_at: i64, minutes: u64, position: i64 = 0, server: str = "fixture") -> client.Title {
+    let season: Option<u16> = if episode is .Some(_) { .Some(1) } else { .None }
+    let item = client.Item {
+        id, title: name.clone(), year: .Some(if episode is .Some(_) { 2026 } else { 2016 }), season, episode, added_at, size: 1_200_000_000, oshash: "$id", container: "mp4"
+        duration_ms: .Some(minutes * 60_000), video_codec: .Some("hevc"), width: .Some(3840), height: .Some(2160), hdr: .Some("hdr10")
+    }
+    let progress: Option<client.Progress> = if position > 0 { .Some(client.Progress { position, played: false, updated_at: 1 }) } else { .None }
+    let source = client.Source { server: server.clone(), server_name: server.clone(), item: item.clone(), progress, available: server == "fixture", latency_ns: .None }
+    client.Title { key: .Name { title: client.lower(name), year: item.year, season, episode }, item, sources: [source], progress }
+}
+
+pub fn fixture() -> Catalog {
+    Catalog.of([
+        made_title(1, "VisionQuest", .Some(2), 1_790_000_000, 52, 20 * 60_000)
+        made_title(2, "VisionQuest", .Some(6), 1_790_000_100, 58)
+        made_title(3, "Arrival", .None, 1_780_000_000, 116, 0, "away")
+    ])
+}
+
+pub fn fixture_lists() -> Lists {
+    Lists {
+        folders: [Folder { id: 1, path: "/Volumes/Media/Movies" }, Folder { id: 2, path: "/Volumes/Media/TV" }]
+        users: [User { id: 1, name: "admin", admin: true }, User { id: 2, name: "ana", admin: false }]
+        devices: [Device { id: 1, user: "admin", name: "Flicks for Mac", key: "this" }, Device { id: 2, user: "ana", name: "Ana's iPhone", key: "other" }]
+    }
+}
+
+pub const SCENES: [str; 13] = ["home", "detail", "search", "add-server", "empty", "servers", "server-folders", "server-users", "server-devices", "server-pairing", "film", "film-menu", "intro"]
+
+/// The app in one of `SCENES`.
+pub fn Flicks.scene(mut s: Flicks, name: str, now: u64) {
+    s.loaded(fixture(), .None, true)
+    s.servers.me = "this"
+    s.servers.list = [Paired { key: "home", name: "Living Room Mac", admin: true, online: true }, Paired { key: "away", name: "Ana's PC", admin: false, online: false }]
+    if !name.starts_with("server") { s.servers.list = [] }
+    s.servers.lists = .Some(fixture_lists())
+    match name {
+        "detail" => s.go(.Detail(s.catalog.groups[0].key.clone()))
+        "search" => { s.go(.Search); s.search("vision") }
+        "add-server" => s.no_servers()
+        "empty" => { s.catalog = Catalog {} }
+        "servers" => s.go(.Servers)
+        "server-folders" => { s.screen = .Server { key: "home", tab: .Folders } }
+        "server-users" => { s.screen = .Server { key: "home", tab: .Users } }
+        "server-devices" => { s.screen = .Server { key: "home", tab: .Devices } }
+        "server-pairing" => { s.screen = .Server { key: "home", tab: .AddDevice }; s.servers.pair_user = "ana"; s.servers.link = .Some(LINK) }
+        "film" | "film-menu" => {
+            s.connected = true
+            s.play(0, now)
+            s.player_opened(1, [Track { id: 1, audio: true, label: "English" }, Track { id: 2, audio: true, label: "Français" }, Track { id: 3, audio: false, label: "English (SDH)" }], 3120.0)
+            let line: Vec<subtitle.Span> = [subtitle.Span { text: "I never " }, subtitle.Span { text: "said", italic: true }, subtitle.Span { text: " it would be easy." }]
+            s.player_shown(1, Shown { playing: true, audio: .Some(1), subtitle: .Some(3), cues: [subtitle.Cue { start_ms: 0, end_ms: 9, lines: [line, [subtitle.Span { text: "– Nobody asked you to.", bold: true, underline: true }]] }] }, 1260.0, now)
+            if name == "film-menu" { s.player[0].menu = .Some(.Subtitles) }
+        }
+        "intro" => { s.intro = .Some(Intro {}) }
+        _ => {}
+    }
+}

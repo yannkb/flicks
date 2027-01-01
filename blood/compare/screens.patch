@@ -1,0 +1,539 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b12fd49..a5b1640 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1630,6 +1630,7 @@ dependencies = [
+ name = "flicks-player"
+ version = "0.0.0"
+ dependencies = [
++ "data-encoding",
+  "flicks-aac",
+  "flicks-ac3",
+  "flicks-audio",
+@@ -1731,6 +1732,7 @@ dependencies = [
+  "qrcode",
+  "rune",
+  "serde",
++ "serde_json",
+ ]
+ 
+ [[package]]
+diff --git a/crates/ui/Cargo.toml b/crates/ui/Cargo.toml
+index 1b16788..97ca573 100644
+--- a/crates/ui/Cargo.toml
++++ b/crates/ui/Cargo.toml
+@@ -16,3 +16,4 @@ flicks-subtitle = { path = "../subtitle" }
+ qrcode = { version = "0.14.1", default-features = false }
+ rune = { git = "https://github.com/anomalyco/rune", rev = "e450c92b26a6bf4a85304f6ee4a2fe5d55db617b", default-features = false }
+ serde = { version = "1.0.229", features = ["derive"] }
++serde_json = "1"
+diff --git a/crates/ui/examples/screens.rs b/crates/ui/examples/screens.rs
+new file mode 100644
+index 0000000..1679020
+--- /dev/null
++++ b/crates/ui/examples/screens.rs
+@@ -0,0 +1,15 @@
++//! The other half of `blood/compare/screens.blood`.
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let text = std::fs::read_to_string(&args[1]).unwrap();
++    if args[0] == "tell" {
++        print!("{}", flicks_ui::script::tell(&text));
++        return;
++    }
++    for line in text.lines() {
++        if let Some((width, dark)) = flicks_ui::script::qr(line) {
++            print!("{width} {}", dark.iter().map(|d| if *d { '1' } else { '0' }).collect::<String>());
++        }
++        println!();
++    }
++}
+diff --git a/crates/ui/src/lib.rs b/crates/ui/src/lib.rs
+index 918447b..917fb5c 100644
+--- a/crates/ui/src/lib.rs
++++ b/crates/ui/src/lib.rs
+@@ -9,6 +9,7 @@ mod add_server;
+ pub mod intro;
+ pub mod library;
+ pub mod player;
++pub mod script;
+ pub mod server;
+ mod style;
+ #[cfg(test)]
+@@ -158,7 +159,7 @@ impl Flicks {
+         self.screen = screen;
+     }
+ 
+-    fn go_back(&mut self) {
++    pub(crate) fn go_back(&mut self) {
+         let back = std::mem::replace(&mut self.back, Screen::Home);
+         self.go(back);
+     }
+diff --git a/crates/ui/src/player.rs b/crates/ui/src/player.rs
+index cdd61d0..0ede0b4 100644
+--- a/crates/ui/src/player.rs
++++ b/crates/ui/src/player.rs
+@@ -5,7 +5,9 @@
+ //! `player_*` methods. Progress goes back to the app as [`Request::Progress`].
+ 
+ use std::path::PathBuf;
+-use std::time::{Duration, Instant};
++use std::time::Duration;
++
++use crate::script::Instant;
+ 
+ use flicks_client::Progress;
+ use flicks_client::merge::{self, Key};
+@@ -64,44 +66,44 @@ pub struct Shown {
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+-enum Menu {
++pub(crate) enum Menu {
+     Audio,
+     Subtitles,
+ }
+ 
+ pub struct Screen {
+     /// Which play this is: reports from an earlier one are ignored.
+-    id: u64,
++    pub(crate) id: u64,
+     /// Where commands go, once the app has started playing.
+-    commands: Option<Box<dyn Fn(Command)>>,
+-    name: String,
++    pub(crate) commands: Option<Box<dyn Fn(Command)>>,
++    pub(crate) name: String,
+     pub server: String,
+     pub file: i64,
+-    opening: bool,
+-    error: Option<String>,
++    pub(crate) opening: bool,
++    pub(crate) error: Option<String>,
+     /// A message that doesn't stop playback (a subtitle file that didn't load).
+-    notice: Option<String>,
+-    duration: f64,
+-    position: f64,
+-    tracks: Vec<Track>,
+-    shown: Shown,
++    pub(crate) notice: Option<String>,
++    pub(crate) duration: f64,
++    pub(crate) position: f64,
++    pub(crate) tracks: Vec<Track>,
++    pub(crate) shown: Shown,
+     /// Where the seek bar is being dragged to, in seconds.
+-    scrub: Option<f64>,
+-    controls: bool,
+-    moved: Instant,
++    pub(crate) scrub: Option<f64>,
++    pub(crate) controls: bool,
++    pub(crate) moved: Instant,
+     /// The pointer is over the controls: they stay.
+-    over_controls: bool,
+-    menu: Option<Menu>,
++    pub(crate) over_controls: bool,
++    pub(crate) menu: Option<Menu>,
+ }
+ 
+ impl Screen {
+-    fn send(&self, command: Command) {
++    pub(crate) fn send(&self, command: Command) {
+         if let Some(send) = &self.commands {
+             send(command);
+         }
+     }
+ 
+-    fn show_controls(&mut self) {
++    pub(crate) fn show_controls(&mut self) {
+         self.moved = Instant::now();
+         self.controls = true;
+     }
+@@ -444,7 +446,7 @@ fn bottom(p: &Screen) -> El {
+ }
+ 
+ /// The controls stay while the pointer rests on them.
+-fn over_controls(s: &mut Flicks, over: bool, _: &mut Tx) {
++pub(crate) fn over_controls(s: &mut Flicks, over: bool, _: &mut Tx) {
+     if let Some(p) = &mut s.player {
+         p.over_controls = over;
+         p.show_controls();
+diff --git a/crates/ui/src/script.rs b/crates/ui/src/script.rs
+new file mode 100644
+index 0000000..b3a3768
+--- /dev/null
++++ b/crates/ui/src/script.rs
+@@ -0,0 +1,344 @@
++//! Does to the app what a text says, and tells what it asks for and what it shows.
++
++use std::cell::{Cell, RefCell};
++use std::collections::{BTreeMap, HashMap};
++use std::rc::Rc;
++use std::time::Duration;
++
++use flicks_client::{Entry, Progress, Server, merge};
++use flicks_subtitle::{Cue, Span};
++use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
++use serde::Deserialize;
++
++use crate::player::{Command, Menu, Shown, Track};
++use crate::server::{self, Device, Folder, Lists, Op, Tab, User};
++use crate::{Catalog, Flicks, GroupKey, Request, Screen, spec};
++
++thread_local!(static CLOCK: Cell<u64> = const { Cell::new(0) });
++
++/// A clock that the text moves.
++#[derive(Clone, Copy)]
++pub struct Instant(u64);
++impl Instant {
++    pub fn now() -> Instant {
++        Instant(CLOCK.get())
++    }
++    pub fn elapsed(&self) -> Duration {
++        Duration::from_nanos(CLOCK.get() - self.0)
++    }
++}
++
++#[derive(Deserialize)]
++struct Library {
++    servers: Vec<Server>,
++    catalogs: BTreeMap<String, Vec<Entry>>,
++    latencies: HashMap<String, u64>,
++}
++
++fn read_catalog(json: &str) -> Catalog {
++    let Ok(l) = serde_json::from_str::<Library>(json) else { return Catalog::default() };
++    let latencies = l.latencies.into_iter().map(|(k, v)| (k, Duration::from_nanos(v))).collect();
++    Catalog::build(merge::merge(&l.servers, &l.catalogs, &latencies))
++}
++
++#[derive(Deserialize)]
++struct ListsText {
++    folders: Vec<Folder>,
++    users: Vec<User>,
++    devices: Vec<Device>,
++}
++
++#[derive(Deserialize)]
++struct ShownText {
++    playing: bool,
++    buffering: bool,
++    audio: Option<usize>,
++    subtitle: Option<usize>,
++    sidecar: Option<String>,
++    cues: Vec<Vec<Vec<(String, bool)>>>,
++}
++
++fn told_op(op: &Op) -> String {
++    match op {
++        Op::Load => "load".into(),
++        Op::AddFolder(p) => format!("addfolder {p}"),
++        Op::RemoveFolder(id) => format!("removefolder {id}"),
++        Op::AddUser { name, admin } => format!("adduser {name} {admin}"),
++        Op::RemoveDevice(id) => format!("removedevice {id}"),
++        Op::Pair { user, admin } => format!("pair {user} {admin}"),
++    }
++}
++
++fn told_command(c: &Command) -> String {
++    match c {
++        Command::Toggle => "toggle".into(),
++        Command::Seek(t) => format!("seek {}", t.to_bits()),
++        Command::SeekBy(t) => format!("seekby {}", t.to_bits()),
++        Command::Audio(n) => format!("audio {n}"),
++        Command::Subtitle(Some(n)) => format!("subtitle {n}"),
++        Command::Subtitle(None) => "subtitle -".into(),
++        Command::Sidecar(p) => format!("sidecar {}", p.display()),
++        Command::Stop => "stop".into(),
++    }
++}
++
++fn told(r: &Request) -> String {
++    match r {
++        Request::Refresh => "refresh".into(),
++        Request::Pair(l) => format!("pair {l}"),
++        Request::Artwork(server, name) => format!("art {server}/{name}"),
++        Request::Admin(server, op) => format!("admin {server} {}", told_op(op)),
++        Request::Play(id, t) => format!("play {id} {} {}", t.item.id, t.sources.len()),
++        Request::Progress(_, server, file, p) => format!("progress {server} {file} {}", p.position),
++    }
++}
++
++fn read_op(w: &[&str]) -> Op {
++    let first = w.get(1).copied().unwrap_or_default().to_string();
++    let id = first.parse().unwrap_or(0);
++    let admin = w.get(2) == Some(&"true");
++    match w.first().copied().unwrap_or_default() {
++        "addfolder" => Op::AddFolder(first),
++        "removefolder" => Op::RemoveFolder(id),
++        "adduser" => Op::AddUser { name: first, admin },
++        "removedevice" => Op::RemoveDevice(id),
++        "pair" => Op::Pair { user: first, admin },
++        _ => Op::Load,
++    }
++}
++
++fn remove_key(op: &Op) -> String {
++    match op {
++        Op::RemoveFolder(id) => format!("remove-folder-{id}"),
++        Op::RemoveDevice(id) => format!("remove-device-{id}"),
++        op => told_op(op),
++    }
++}
++
++fn some(w: &str) -> Option<String> {
++    (w != "-").then(|| w.to_string())
++}
++
++type Asks = Rc<RefCell<Vec<String>>>;
++
++fn obey(rt: &mut Runtime<Flicks>, asks: &Asks, line: &str) {
++    let mut w: Vec<String> = line.split('\t').map(str::to_string).collect();
++    w.resize(5.max(w.len()), String::new());
++    let n: u64 = w[1].parse().unwrap_or(0);
++    let titles = rt.state.catalog.titles.len();
++    let key = |rt: &mut Runtime<Flicks>, key: Key| rt.key(KeyEvent { key, mods: Mods::default() });
++    match w[0].as_str() {
++        "back" => return key(rt, Key::Escape),
++        "toggle" if rt.state.player.is_none() => return,
++        "toggle" => return key(rt, Key::Text(" ".into())),
++        "left" => return key(rt, Key::Left),
++        "right" => return key(rt, Key::Right),
++        "wait" => return CLOCK.set(CLOCK.get() + n * 1_000_000),
++        _ => {}
++    }
++    let asks = asks.clone();
++    rt.update(move |s, tx| {
++        let id = n;
++        match w[0].as_str() {
++            "connected" => {
++                let asks = asks.clone();
++                s.network = (n == 1).then(|| -> Box<dyn Fn(Request)> { Box::new(move |r| asks.borrow_mut().push(told(&r))) });
++            }
++            "loaded" => s.loaded(read_catalog(&w[3]), some(&w[2]), n == 1, tx),
++            "saved" => s.progress_saved(read_catalog(&w[1]), tx),
++            "broken" => s.failed(w[1].clone()),
++            "noservers" => s.no_servers(tx),
++            "paired" => s.paired(some(&w[1]).map_or(Ok(String::new()), Err)),
++            "go" => s.go(match w[1].as_str() {
++                "search" => Screen::Search,
++                "add" => Screen::AddServer,
++                "servers" => Screen::Servers,
++                _ => Screen::Home,
++            }),
++            "open" if titles > 0 => {
++                let key: GroupKey = s.catalog.group_for(n as usize % titles).unwrap().key.clone();
++                s.go(Screen::Detail(key));
++            }
++            "play" if titles > 0 => s.open_player(n as usize % titles),
++            "season" => s.season = w[1].parse().ok(),
++            "query" => {
++                s.query.replace_text(&w[1]);
++                s.search_changed();
++            }
++            "link" => s.link.replace_text(&w[1]),
++            "pair" => s.pair(),
++            "servers" => {
++                s.servers.me = "me".into();
++                s.servers.list = w[1]
++                    .split('|')
++                    .filter(|p| p.len() > 3)
++                    .map(|p| server::Row { key: p[..1].into(), name: p[3..].into(), admin: &p[1..2] == "a", online: &p[2..3] == "o" })
++                    .collect();
++            }
++            "server" => {
++                let tab = match w[2].as_str() {
++                    "users" => Tab::Users,
++                    "devices" => Tab::Devices,
++                    "add" => Tab::AddDevice,
++                    _ => Tab::Folders,
++                };
++                server::open(s, &w[1], tab);
++            }
++            "answered" => {
++                let op = read_op(&w[2].split(' ').collect::<Vec<_>>());
++                if let Some(why) = w[3].strip_prefix('!') {
++                    server::answered(s, &w[1], op, Err(why.into()));
++                } else if let Ok(l) = serde_json::from_str::<ListsText>(&w[3]) {
++                    let lists = Lists { folders: l.folders, users: l.users, devices: l.devices };
++                    server::answered(s, &w[1], op, Ok((lists, some(&w[4]))));
++                }
++            }
++            "remove" => {
++                let op = read_op(&w[1].split(' ').collect::<Vec<_>>());
++                server::remove(s, remove_key(&op), op);
++            }
++            "typed" => match w[1].as_str() {
++                "folder" => s.servers.folder.replace_text(&w[2]),
++                "user" => s.servers.user.replace_text(&w[2]),
++                _ => s.servers.pair_user.replace_text(&w[2]),
++            },
++            "submit" => match w[1].as_str() {
++                "folder" => server::add_folder(s),
++                "user" => server::add_user(s),
++                _ => server::open_pairing(s),
++            },
++            "useradmin" => s.servers.user_admin = !s.servers.user_admin,
++            "pairadmin" => s.servers.pair_admin = !s.servers.pair_admin,
++            "started" => s.player_started(id, Box::new(move |c| asks.borrow_mut().push(format!("tell {id} {}", told_command(&c))))),
++            "opened" => {
++                let tracks = w[3]
++                    .split('|')
++                    .filter(|t| t.len() > 2)
++                    .map(|t| Track { id: t[1..2].parse().unwrap_or(0), audio: &t[..1] == "a", label: t[2..].into() })
++                    .collect();
++                s.player_opened(id, tracks, w[2].parse().unwrap_or(0.0));
++            }
++            "shown" => {
++                let Ok(t) = serde_json::from_str::<ShownText>(&w[3]) else { return };
++                let span = |(text, italic): (String, bool)| Span { text, italic, ..Span::default() };
++                let cues = t
++                    .cues
++                    .into_iter()
++                    .map(|c| Cue {
++                        start_ms: 0,
++                        end_ms: 1,
++                        lines: c.into_iter().map(|l| l.into_iter().map(span).collect()).collect(),
++                    })
++                    .collect();
++                let position: f64 = w[2].parse().unwrap_or(0.0);
++                let shown = Shown {
++                    second: position as u64,
++                    playing: t.playing,
++                    buffering: t.buffering,
++                    audio: t.audio,
++                    subtitle: t.subtitle,
++                    sidecar: t.sidecar,
++                    cues,
++                };
++                s.player_shown(id, shown, position);
++            }
++            "ended" => s.player_ended(id),
++            "trouble" => s.player_failed(id, w[2].clone()),
++            "notice" => s.player_notice(id, w[2].clone()),
++            "progress" => {
++                let key = merge::Key::File { server: "s".into(), id: 1 };
++                s.player_progress(key, w[1].clone(), 7, Progress { position: 5, played: false, updated_at: 1 });
++            }
++            // What the closures of the player's buttons and bar do.
++            "scrub" | "unscrub" => {
++                let Some(p) = &mut s.player else { return };
++                p.show_controls();
++                let at = w[1].parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0) as f64 * p.duration;
++                if w[0] == "unscrub" {
++                    p.scrub = None;
++                } else if w[2] == "up" {
++                    p.scrub = None;
++                    p.position = at;
++                    p.send(Command::Seek(at));
++                } else {
++                    p.scrub = Some(at);
++                }
++            }
++            "stop" => s.close_player(),
++            "menu" => {
++                let Some(p) = &mut s.player else { return };
++                p.show_controls();
++                let menu = if w[1] == "audio" { Menu::Audio } else { Menu::Subtitles };
++                p.menu = if p.menu == Some(menu) { None } else { Some(menu) };
++            }
++            "pick" => {
++                let Some(p) = &mut s.player else { return };
++                let track = w[2].parse().unwrap_or(0);
++                p.send(match w[1].as_str() {
++                    "audio" => Command::Audio(track),
++                    "off" => Command::Subtitle(None),
++                    _ => Command::Subtitle(Some(track)),
++                });
++                p.menu = None;
++                p.show_controls();
++            }
++            "moved" => crate::player::over_controls(s, n == 1, tx),
++            "drop" => {
++                let Some(p) = &mut s.player else { return };
++                p.notice = None;
++                p.send(Command::Sidecar(w[1].clone().into()));
++            }
++            _ => {}
++        }
++    });
++}
++
++pub fn tell(script: &str) -> String {
++    CLOCK.set(1_000_000_000);
++    let mut spec = spec();
++    spec.setup = None;
++    let asks: Asks = Rc::default();
++    let video = asks.clone();
++    let app = App::new(spec).init(move || {
++        let mut s = Flicks::new();
++        s.player_video = Some(Box::new(move |id| {
++            video.borrow_mut().push(id.map_or("video -".into(), |id| format!("video {id}")));
++        }));
++        s
++    });
++    let mut rt = app.headless_runtime((1180.0, 760.0), Env { system_dark: true, scale: 2.0 });
++    rt.frame(0.0);
++    let mut out = String::new();
++    for line in script.lines() {
++        obey(&mut rt, &asks, line);
++        rt.frame(1.0 / 60.0);
++        let elements = rt.elements();
++        let (mut bar, mut page) = (Vec::new(), Vec::new());
++        for e in &elements {
++            let Some(text) = e.text.clone().filter(|t| !t.is_empty() && !e.exiting) else { continue };
++            let mut up = e.parent;
++            let mut in_bar = false;
++            while let Some(p) = up {
++                in_bar |= elements[p].key.as_deref() == Some("top-bar");
++                up = elements[p].parent;
++            }
++            if in_bar { bar.push(text) } else { page.push(text) }
++        }
++        let asked = std::mem::take(&mut *asks.borrow_mut());
++        out += &format!("{} # {} # {}\n", asked.join("; "), bar.join(" | "), page.join(" | ")).replace('\u{a0}', " ");
++    }
++    out
++}
++
++/// The code of a text as one run of bytes.
++pub fn qr(text: &str) -> Option<(usize, Vec<bool>)> {
++    for v in 1..=40 {
++        let mut bits = qrcode::bits::Bits::new(qrcode::Version::Normal(v));
++        if bits.push_byte_data(text.as_bytes()).is_err() || bits.push_terminator(qrcode::EcLevel::M).is_err() {
++            continue;
++        }
++        let code = qrcode::QrCode::with_bits(bits, qrcode::EcLevel::M).ok()?;
++        return Some((code.width(), code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect()));
++    }
++    None
++}
+diff --git a/crates/ui/src/server/mod.rs b/crates/ui/src/server/mod.rs
+index 943aacf..040efd2 100644
+--- a/crates/ui/src/server/mod.rs
++++ b/crates/ui/src/server/mod.rs
+@@ -293,7 +293,7 @@ fn folders(s: &Flicks, lists: &Lists) -> El {
+         .child(add.mt(12.0))
+ }
+ 
+-fn add_folder(s: &mut Flicks) {
++pub(crate) fn add_folder(s: &mut Flicks) {
+     let path = s.servers.folder.text.trim().to_string();
+     if !path.is_empty() {
+         send(s, Op::AddFolder(path));
+@@ -322,7 +322,7 @@ fn users(s: &Flicks, lists: &Lists) -> El {
+     col().w_full().gap(8.0).child(lines(rows)).child(add.mt(12.0))
+ }
+ 
+-fn add_user(s: &mut Flicks) {
++pub(crate) fn add_user(s: &mut Flicks) {
+     let name = s.servers.user.text.trim().to_string();
+     if !name.is_empty() {
+         send(s, Op::AddUser { name, admin: s.servers.user_admin });
+@@ -386,7 +386,7 @@ fn add_device(s: &Flicks) -> El {
+     content
+ }
+ 
+-fn open_pairing(s: &mut Flicks) {
++pub(crate) fn open_pairing(s: &mut Flicks) {
+     let user = s.servers.pair_user.text.trim().to_string();
+     if !user.is_empty() {
+         s.servers.link = None;

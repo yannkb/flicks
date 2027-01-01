@@ -1,0 +1,172 @@
+/// Adding a server, and the screens of those where this device is an admin.
+namespace screens
+
+/// A column in the middle of the window.
+fn column(mut v: ui.View<Msg>, widest: f32, top: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { align: .Center, pad: ui.Insets { left: GUTTER, top, right: GUTTER, bottom: 48.0 } }) { mut v =>
+            v.col("column", ui.Box { max_w: widest, gap: 16.0 }) { mut v => body(mut v) }
+        }
+    }
+}
+
+fn add_server(mut v: ui.View<Msg>, s: Flicks) {
+    column(mut v, 560.0, 72.0) { mut v =>
+        line(mut v, "title", "Add a server", HERO, ink(TEXT))
+        lines(mut v, "how", "On the computer with your movies, run flicks pair and paste the link it prints here.", BODY, ink(MUTED))
+        gap(mut v, "over", 0.0)
+        entry(mut v, "link", "flicks://pair?…", s.link, Entry {}, { move t => .Link(t) })
+        v.on_key(.Enter, ui.Mods {}, .Pair)
+        let ready = !std.text.trim_view(s.link).is_empty() && !s.pairing
+        button(mut v, "add", if s.pairing { "Adding…" } else { "Add Server" }, if ready { first_look() } else { idle_look() }, if ready { .Some(.Pair) } else { .None })
+        if s.pair_error is .Some(why) { lines(mut v, "error", why, BODY, ink(ERROR)) }
+    }
+}
+
+/// The servers that this device is paired with. Those where it is an admin open.
+fn server_list(mut v: ui.View<Msg>, s: Flicks) {
+    column(mut v, 664.0, 32.0) { mut v =>
+        line(mut v, "title", "Servers", HERO, ink(TEXT))
+        v.col("list", ui.Box {}) { mut v =>
+            for i in 0..s.servers.list.len() {
+                let p = s.servers.list[i]
+                if i > 0 { v.col_ix(i, ui.Box {}) { mut v => hairline(mut v, "line") } }
+                v.row_ix(1000 + i, ui.Box { h: .Fixed { pt: 64.0 }, gap: 14.0, align: .Center }) { mut v =>
+                    if p.admin { v.on_click(.Server { key: p.key.clone(), tab: .Folders }); v.cursor(.Pointer) }
+                    line(mut v, "name", p.name, HEADING, ink(TEXT))
+                    let dot = v.style(ui.Style { bg: .Some(ink(if p.online { ONLINE } else { MUTED })), radius: 4.0 })
+                    v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+                    word(mut v, "state", if p.online { "Online" } else { "Offline" }, META, ink(MUTED))
+                    v.row("role", ui.Box { w: .Fixed { pt: 60.0 } }) { mut v => word(mut v, "role", if p.admin { "Admin" } else { "Viewer" }, META, ink(MUTED)) }
+                }
+            }
+        }
+    }
+}
+
+fn server(mut v: ui.View<Msg>, s: Flicks, key: str, tab: Tab) {
+    let name = "Server"
+    for p in s.servers.list { if p.key == key { name = p.name.clone() } }
+    column(mut v, 664.0, 32.0) { mut v =>
+        v.row("back", ui.Box { w: .Hug }) { mut v => v.margin_x(-10.0, 0.0); button(mut v, "button", "‹ Servers", small_look(MUTED), .Some(.Go(.Servers))) }
+        line(mut v, "title", name, HERO, ink(TEXT))
+        v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+            v.margin_x(-12.0, 0.0)
+            for (label, t) in [("Folders", Tab.Folders), ("Users", .Users), ("Devices", .Devices), ("Add Device", .AddDevice)] {
+                button(mut v, label, label, Look { radius: 6.0, h: 30.0, pad: 12.0, ..word_look(t == tab, ink(MUTED)) }, .Some(.Server { key: key.clone(), tab: t }))
+            }
+        }
+        if s.servers.error is .Some(why) { lines(mut v, "error", why, BODY, ink(ERROR)) }
+        if tab is .AddDevice { add_device(mut v, s); return }
+        let .Some(l) = s.servers.lists else { line(mut v, "loading", "Loading…", BODY, ink(MUTED)); return }
+        match tab { .Folders => folders(mut v, s, l.folders), .Users => users(mut v, s, l.users), _ => devices(mut v, s, l.devices) }
+    }
+}
+
+fn small_look(color: u32) -> Look { Look { bg: ui.Color.clear(), hover: ink(WHITE, FAINT), text: ink(color), radius: 6.0, type: META, h: 30.0, pad: 10.0 } }
+
+/// Hairlines between the rows of a list.
+fn rows(mut v: ui.View<Msg>, n: u64, row: |mut ui.View<Msg>, u64| -> ()) {
+    v.col("rows", ui.Box {}) { mut v =>
+        for i in 0..n {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if i > 0 { hairline(mut v, "line") }
+                v.row("row", ui.Box { min_h: 52.0, gap: 14.0, align: .Center, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => row(mut v, i) }
+            }
+        }
+    }
+}
+
+/// Remove, which has to be pressed again.
+fn remove(mut v: ui.View<Msg>, s: Flicks, move op: Op) {
+    let armed = s.servers.confirm == Option.Some(op.clone())
+    let look = if armed { Look { bg: ink(ERROR), hover: ink(0xff9388), ..small_look(WHITE) } } else { small_look(MUTED) }
+    button(mut v, "remove", if armed { "Confirm Remove" } else { "Remove" }, look, .Some(.Remove(op)))
+}
+
+/// A field and the button that sends it, with a box to tick between them or none.
+fn form(mut v: ui.View<Msg>, s: Flicks, field: Field, hint: str, label: str, tick: Option<bool>) {
+    let text = match field { .Folder => s.servers.folder, .User => s.servers.user, .PairUser => s.servers.pair_user }
+    let ready = !std.text.trim_view(text).is_empty() && !s.servers.busy
+    v.row("form", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { top: 12.0 } }) { mut v =>
+        entry(mut v, "field", hint, text, Entry { h: 44.0 }, { move t => .Typed { field, text: t } })
+        v.on_key(.Enter, ui.Mods {}, .Submit(field))
+        if tick is .Some(on) { check(mut v, "Admin", on, if field is .User { .UserAdmin } else { .PairAdmin }) }
+        button(mut v, "send", label, Look { radius: 6.0, h: 44.0, pad: 20.0, ..if ready { Look { bg: ink(WHITE), hover: ink(0xe0e0e0), text: ink(BLACK) } } else { idle_look() } }, if ready { .Some(.Submit(field)) } else { .None })
+    }
+}
+
+fn check(mut v: ui.View<Msg>, label: str, on: bool, move msg: Msg) {
+    v.row("check", ui.Box { w: .Hug, h: .Fixed { pt: 44.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.cursor(.Pointer)
+        v.describe_switch(on)
+        let st = v.style(ui.Style { bg: .Some(if on { ink(WHITE) } else { ui.Color.clear() }), border: .Some(ink(MUTED)), border_w: 1.5, radius: 4.0 })
+        v.row("box", ui.Box { style: st, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center }) { mut v => if on { glyph(mut v, "mark", "checkmark", 10.0, ink(BLACK)) } }
+        word(mut v, "label", label, BODY, ink(TEXT))
+    }
+}
+
+fn folders(mut v: ui.View<Msg>, s: Flicks, list: [Folder]) {
+    rows(mut v, list.len()) { mut v, i =>
+        line(mut v, "path", list[i].path, BODY, ink(TEXT))
+        remove(mut v, s, .RemoveFolder(list[i].id))
+    }
+    if list.is_empty() { line(mut v, "none", "No folders yet.", BODY, ink(MUTED)) }
+    form(mut v, s, .Folder, "/Volumes/Media/Movies", "Add Folder", .None)
+}
+
+fn users(mut v: ui.View<Msg>, s: Flicks, list: [User]) {
+    rows(mut v, list.len()) { mut v, i =>
+        line(mut v, "name", list[i].name, BODY, ink(TEXT))
+        word(mut v, "role", if list[i].admin { "Admin" } else { "Viewer" }, META, ink(MUTED))
+    }
+    form(mut v, s, .User, "name", "Add User", .Some(s.servers.user_admin))
+}
+
+fn devices(mut v: ui.View<Msg>, s: Flicks, list: [Device]) {
+    rows(mut v, list.len()) { mut v, i =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            line(mut v, "name", list[i].name, BODY, ink(TEXT))
+            line(mut v, "user", list[i].user, SMALL, ink(MUTED))
+        }
+        if list[i].key == s.servers.me { word(mut v, "this", "This device", META, ink(MUTED)) } else { remove(mut v, s, .RemoveDevice(list[i].id)) }
+    }
+    if list.is_empty() { line(mut v, "none", "No devices.", BODY, ink(MUTED)) }
+}
+
+fn add_device(mut v: ui.View<Msg>, s: Flicks) {
+    lines(mut v, "how", "Pair a phone, TV or computer: choose the user it belongs to, then scan the code in Flicks there or paste the link in its Add Server.", BODY, ink(MUTED))
+    form(mut v, s, .PairUser, "user it belongs to", "Open Pairing Window", .Some(s.servers.pair_admin))
+    let .Some(link) = s.servers.link else { return }
+    v.row("pairing", ui.Box { gap: 28.0, pad: ui.Insets { top: 12.0 } }) { mut v =>
+        qr(mut v, link)
+        v.col("side", ui.Box { gap: 14.0 }) { mut v =>
+            line(mut v, "open", "Open for 5 minutes, for one device.", BODY, ink(TEXT))
+            button(mut v, "copy", "Copy Link", Look { bg: ink(WHITE), hover: ink(0xe0e0e0), text: ink(BLACK), radius: 6.0, h: 44.0, pad: 20.0 }, .Some(.Copy))
+        }
+    }
+}
+
+/// How large a code is at most, with four modules of white around it.
+const QR_SIZE: f32 = 220.0
+
+fn qr(mut v: ui.View<Msg>, link: str) {
+    let .Some(q) = Qr.of(link) else { lines(mut v, "long", "The link is too long for a QR code; copy it instead.", BODY, ink(MUTED)); return }
+    let across = q.size.to_f32() + 8.0
+    // Whole pixels for each module.
+    let m = std.num.max<f32>((QR_SIZE / across * 2.0).floor() / 2.0, 0.5)
+    let st = v.style(ui.Style { bg: .Some(ink(WHITE)), radius: 8.0 })
+    v.stack("qr", ui.Box { style: st, w: .Fixed { pt: across * m }, h: .Fixed { pt: across * m } }) { mut v =>
+        for y in 0..q.size {
+            let x: u64 = 0
+            while x < q.size {
+                let from = x
+                while x < q.size && q.dark[y * q.size + x] { x += 1 }
+                if x > from { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((from.to_f32() + 4.0) * m, (y.to_f32() + 4.0) * m, (x - from).to_f32() * m, m), fill: ink(BLACK) }) }
+                x += 1
+            }
+        }
+        v.describe_image("QR code of the pairing link")
+    }
+}

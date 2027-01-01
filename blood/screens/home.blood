@@ -1,0 +1,300 @@
+/// Home, the page of a title, and the search.
+namespace screens
+
+const POSTER: ui.Size = ui.Size { w: 168.0, h: 252.0 }
+/// Of an episode, in Continue Watching.
+const STILL: ui.Size = ui.Size { w: 320.0, h: 180.0 }
+const ART_RADIUS: f32 = 6.0
+/// How much the tile under the pointer grows, and the room above it for that.
+const LIFT: f32 = 1.08
+const ABOVE: f32 = 16.0
+/// Under the picture: a line of progress, the name and the facts.
+const CAPTION_H: f32 = 72.0
+const DOT: str = "  ·  "
+
+fn home(mut v: ui.View<Msg>, s: Flicks) {
+    match s.status {
+        .Loading => { message(mut v, "Loading your library…", ""); return }
+        .Failed(why) => { message(mut v, "Something went wrong", why); return }
+        .NoServers => { message(mut v, "No servers yet", "Add one to see its movies and shows."); return }
+        .Ready => if s.catalog.rows.is_empty() { message(mut v, "Nothing here yet", "Add a folder of movies or shows on your server."); return }
+    }
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        hero(mut v, s)
+        gap(mut v, "over", 40.0)
+        for i in 0..s.catalog.rows.len() { shelf(mut v, s, i) }
+        gap(mut v, "end", 28.0)
+    }
+}
+
+/// The title that Home begins with: its backdrop, then its name, facts and buttons on the page under it.
+fn hero(mut v: ui.View<Msg>, s: Flicks) {
+    let .Some(t) = featured(s.catalog) else { return }
+    let title = s.catalog.titles[t]
+    let group = s.catalog.groups[s.catalog.group_of[t]]
+    let done = watched(title)
+    let facts: Vec<str> = []
+    if episode_label(title.item) is .Some(e) { facts.push(e) }
+    if group.year is .Some(y) { facts.push("$y") }
+    if title.item.duration_ms is .Some(ms) { facts.push(duration(ms)) }
+    push_quality(mut facts, title.item)
+    let top = band(mut v, s, t)
+    v.col("hero", ui.Box { max_w: 620.0 + 2.0 * GUTTER, gap: 14.0, pad: ui.Insets { left: GUTTER, top, right: GUTTER } }) { mut v =>
+        lines(mut v, "name", group.name, DISPLAY, ink(TEXT))
+        line(mut v, "facts", std.text.join(facts, DOT), META, ink(MUTED))
+        if done is .Some(d) && title.item.duration_ms is .Some(ms) {
+            v.row("progress", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                progress(mut v, "bar", 180.0, d)
+                word(mut v, "left", left(ms, d), SMALL, ink(MUTED))
+            }
+        }
+        v.row("buttons", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            if s.offline(t) { word(mut v, "offline", OFFLINE, BODY, ink(MUTED)) }
+            else { button(mut v, "play", if done is .Some(_) { "Resume" } else { "Play" }, first_look(), .Some(.Play(t)), "play.fill") }
+            button(mut v, "more", "More Info", glass_look(), .Some(.Open(t)))
+        }
+    }
+}
+
+const OFFLINE: str = "Offline: its server didn't answer."
+
+/// The backdrop of a title over the width of the window. Without one there is room for the bar instead. Returns the
+/// space between it and what follows.
+fn band(mut v: ui.View<Msg>, s: Flicks, t: u64) -> f32 {
+    let title = s.catalog.titles[t]
+    let .Some(from) = source(title) else { return BAR_H + 28.0 }
+    if art_name(title.sources[from].item, .Backdrop) is .None { return BAR_H + 28.0 }
+    v.row_ix(t, ui.Box {}) { mut v => artwork(mut v, "band", s.art(t, .Backdrop), s.w, BAND_H, ui.Color.clear()) }
+    28.0
+}
+
+priv fn is_wide(name: str) -> bool { name == "Continue Watching" }
+
+/// How far a row can scroll.
+fn most(s: Flicks, row: u64) -> f32 {
+    let r = s.catalog.rows[row]
+    let w = if is_wide(r.name) { STILL.w } else { POSTER.w }
+    std.num.max<f32>(2.0 * GUTTER + r.titles.len().to_f32() * (w + TILE_GAP) - TILE_GAP - s.w, 0.0)
+}
+
+fn Flicks.strip(mut s: Flicks, row: u64, dx: f32, glide: bool) {
+    if row >= s.catalog.rows.len() { return }
+    while s.strips.len() <= row { s.strips.push(0.0) }
+    s.strips[row] = std.num.clamp<f32>(std.num.min<f32>(s.strips[row], most(s, row)) + dx, 0.0, most(s, row))
+    s.glide = if glide { .Some(row) } else { .None }
+}
+
+/// A row of tiles that scrolls sideways, with an arrow at each end while the pointer is over it. `pkg/ui` has no such
+/// container, so the place is kept here, and only the tiles in view are drawn.
+fn shelf(mut v: ui.View<Msg>, s: Flicks, i: u64) {
+    let r = s.catalog.rows[i]
+    let wide = is_wide(r.name)
+    let size = if wide { STILL } else { POSTER }
+    let pitch = size.w + TILE_GAP
+    let high = ABOVE + size.h + CAPTION_H
+    let end = most(s, i)
+    let at = if i < s.strips.len() { std.num.min<f32>(s.strips[i], end) } else { 0.0 }
+    let glide = s.glide == Option.Some(i)
+    // While it glides, what leaves and what comes are both in view.
+    let margin = if glide { s.w } else { pitch }
+    let n = r.titles.len()
+    let first = std.num.min<u64>((std.num.max<f32>(at - margin - GUTTER, 0.0) / pitch).to_u64(), n)
+    let last = std.num.min<u64>(((at + s.w + margin) / pitch).to_u64() + 1, n)
+    v.col_ix(i, ui.Box { h: .Hug }) { mut v =>
+        v.row("head", ui.Box { pad: ui.Insets.xy(GUTTER, 0.0) }) { mut v => line(mut v, "name", r.name, HEADING, ink(TEXT)) }
+        v.stack("shelf", ui.Box { h: .Fixed { pt: high } }) { mut v =>
+            let id = v.scope_id()
+            let clip = v.style(ui.Style { clip_children: true })
+            v.row("strip", ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: high }, justify: .End }) { mut v =>
+                let slide = v.style(ui.Style { animate: glide })
+                v.row("all", ui.Box { style: slide, w: .Fixed { pt: s.w + at }, h: .Fixed { pt: high }, pad: ui.Insets { top: ABOVE } }) { mut v =>
+                    v.spacer("lead", .Fixed { pt: GUTTER + first.to_f32() * pitch }, .Fixed { pt: 1.0 })
+                    for k in first..last {
+                        v.col_ix(r.titles[k], ui.Box { w: .Fixed { pt: pitch }, h: .Fill }) { mut v => tile(mut v, s, r.titles[k], r.groups, wide) }
+                    }
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+                match e.kind {
+                    .Wheel { dx, dy, .. } => if dx.abs() > dy.abs() { .Send(.Strip { row: i, dx, glide: false }) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+            if end > 0.0 && v.hover_within(id) {
+                let page = std.num.max<f32>(s.w - 2.0 * GUTTER, size.w)
+                v.row("arrows", ui.Box { w: .Fixed { pt: s.w }, justify: .SpaceBetween, pad: ui.Insets { left: 10.0, right: 10.0, top: ABOVE + size.h / 2.0 - 22.0 } }) { mut v =>
+                    arrow(mut v, "back", "Back", "chevron.left", i, 0.0 - page, at > 0.0)
+                    arrow(mut v, "next", "More", "chevron.right", i, page, at < end)
+                }
+            }
+        }
+    }
+}
+
+fn arrow(mut v: ui.View<Msg>, key: str, label: str, symbol: str, row: u64, dx: f32, on: bool) {
+    if !on { v.spacer(key, .Fixed { pt: 44.0 }, .Fixed { pt: 44.0 }); return }
+    let st = v.style(ui.Style { bg: .Some(ink(BG, 0.72)), hover_bg: .Some(ink(0x242527, 0.9)), border: .Some(ink(WHITE, 0.12)), border_w: 1.0, radius: 22.0, fade_enter: true })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Strip { row, dx, glide: true })
+        v.cursor(.Pointer)
+        v.describe_label(label)
+        glyph(mut v, "chevron", symbol, 16.0, ink(WHITE))
+    }
+}
+
+/// A poster, or a still in Continue Watching, with the name and one line under it: the episode, how many there are, or
+/// the year. In a row of shows or films it stands for the whole group.
+fn tile(mut v: ui.View<Msg>, s: Flicks, t: u64, whole: bool, wide: bool) {
+    let title = s.catalog.titles[t]
+    let g = s.catalog.group_of[t]
+    let group = s.catalog.groups[g]
+    let offline = if whole { s.refreshed && !s.catalog.group_available(g) } else { s.offline(t) }
+    let done = watched(title)
+    let sub = if offline { "Offline" }
+        else if !whole && episode_label(title.item) is .Some(e) { if wide && done is .Some(d) && title.item.duration_ms is .Some(ms) { "$e$DOT${left(ms, d)}" } else { e } }
+        else if group.is_show() { episodes(group.titles.len()) }
+        else if group.year is .Some(y) { "$y" }
+        else { "" }
+    let size = if wide { STILL } else { POSTER }
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), opacity: if offline { 0.4 } else { 1.0 } })
+    v.col("tile", ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Hug }) { mut v =>
+        let id = v.scope_id()
+        v.on_click(.Open(t))
+        v.cursor(.Pointer)
+        v.describe_label("${group.name}, $sub")
+        let lift = v.style(ui.Style { radius: ART_RADIUS, clip_children: true, scale: if v.hover_within(id) { LIFT } else { 1.0 }, transition: .Curve(motion.Spring { duration: 0.32, bounce: 0.18 }) })
+        v.col("art", ui.Box { style: lift, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+            artwork(mut v, "picture", s.art(t, if wide { .Still } else { .Poster }), size.w, size.h, ink(RAISED))
+        }
+        gap(mut v, "under", 12.0)
+        if done is .Some(d) { progress(mut v, "progress", size.w, d); gap(mut v, "after", 9.0) }
+        line(mut v, "name", group.name, NAME, ink(TEXT))
+        gap(mut v, "between", 3.0)
+        line(mut v, "sub", sub, SMALL, ink(MUTED))
+    }
+}
+
+/// The page of a film or a show, with the episodes of one season.
+fn detail(mut v: ui.View<Msg>, s: Flicks, key: GroupKey) {
+    let .Some(g) = s.catalog.group(key) else { message(mut v, "Not in your library", "It may have been removed from its server."); return }
+    let group = s.catalog.groups[g]
+    let titles = group.titles
+    let lead = s.catalog.titles[titles[0]]
+    // The one in progress, or the first that can play.
+    let next = titles[titles.find_index({ t => watched(s.catalog.titles[t]) is .Some(_) }) ?? titles.find_index({ t => !s.offline(t) }) ?? 0]
+    let begun = watched(s.catalog.titles[next]) is .Some(_)
+
+    let facts: Vec<str> = []
+    if group.year is .Some(y) { facts.push("$y") }
+    if group.is_show() { facts.push(episodes(titles.len())) } else if lead.item.duration_ms is .Some(ms) { facts.push(duration(ms)) }
+    push_quality(mut facts, lead.item)
+    let label = if begun { "Resume" } else { "Play" }
+    if group.is_show() && episode_label(s.catalog.titles[next].item) is .Some(e) { label = "$label  $e" }
+
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let top = band(mut v, s, titles[0])
+        v.col("info", ui.Box { max_w: 680.0 + 2.0 * GUTTER, gap: 14.0, pad: ui.Insets { left: GUTTER, top, right: GUTTER } }) { mut v =>
+            lines(mut v, "name", group.name, DISPLAY, ink(TEXT))
+            line(mut v, "facts", std.text.join(facts, DOT), META, ink(MUTED))
+            gap(mut v, "over", if s.offline(next) { 0.0 } else { 2.0 })
+            if s.offline(next) { word(mut v, "offline", OFFLINE, BODY, ink(MUTED)) }
+            else { button(mut v, "play", label, first_look(), .Some(.Play(next)), "play.fill") }
+        }
+        if group.is_show() { season(mut v, s, titles, next) }
+        gap(mut v, "end", 56.0)
+    }
+}
+
+/// The name of a season.
+fn season_name(n: Option<u16>) -> str { if n is .Some(n) { "Season $n" } else { "Episodes" } }
+
+fn season(mut v: ui.View<Msg>, s: Flicks, titles: [u64], next: u64) {
+    let seasons: Vec<Option<u16>> = []
+    for t in titles {
+        let n = s.catalog.titles[t].item.season
+        if seasons.is_empty() || seasons[seasons.len() - 1] != n { seasons.push(n) }
+    }
+    let open = if s.season is .Some(_) && seasons.any({ n => n == s.season }) { s.season } else { s.catalog.titles[next].item.season }
+    v.col("episodes", ui.Box { pad: ui.Insets { left: GUTTER, top: 40.0, right: GUTTER } }) { mut v =>
+        if seasons.len() == 1 { line(mut v, "season", season_name(seasons[0]), HEADING, ink(TEXT)) }
+        else {
+            v.row("seasons", ui.Box { gap: 6.0 }) { mut v =>
+                v.margin_x(-16.0, 0.0)
+                for i in 0..seasons.len() {
+                    let on = seasons[i] == open
+                    let look = Look { bg: if on { ink(WHITE) } else { ink(WHITE, GLASS) }, hover: if on { ink(WHITE) } else { ink(WHITE, 0.24) }, text: ink(if on { BLACK } else { TEXT }), radius: 18.0, type: META, h: 34.0, pad: 16.0 }
+                    v.row_ix(i, ui.Box { w: .Hug }) { mut v => button(mut v, "season", season_name(seasons[i]), look, .Some(.Season(seasons[i]))) }
+                }
+            }
+        }
+        gap(mut v, "under", 6.0)
+        let any = false
+        for t in titles {
+            if seasons.len() > 1 && s.catalog.titles[t].item.season != open { continue }
+            v.col_ix(t, ui.Box {}) { mut v =>
+                if any { hairline(mut v, "line") }
+                episode(mut v, s, t)
+            }
+            any = true
+        }
+    }
+}
+
+/// A still, the name and facts of an episode, and how far in it is.
+fn episode(mut v: ui.View<Msg>, s: Flicks, t: u64) {
+    let item = s.catalog.titles[t].item
+    let offline = s.offline(t)
+    let name = if item.episode is .Some(a) { if item.episode_end is .Some(b) && b > a { "Episodes $a–$b" } else { "Episode $a" } } else { item.title.clone() }
+    let facts: Vec<str> = []
+    if offline { facts.push("Offline") }
+    if episode_label(item) is .Some(e) { facts.push(e) }
+    if item.duration_ms is .Some(ms) { facts.push(duration(ms)) }
+    push_quality(mut facts, item)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), opacity: if offline { 0.4 } else { 1.0 } })
+    v.row("episode", ui.Box { style: st, gap: 20.0, align: .Center, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
+        let id = v.scope_id()
+        if !offline { v.on_click(.Play(t)); v.cursor(.Pointer) }
+        let round = v.style(ui.Style { radius: ART_RADIUS, clip_children: true })
+        v.stack("still", ui.Box { style: round, w: .Fixed { pt: 176.0 }, h: .Fixed { pt: 99.0 } }) { mut v =>
+            artwork(mut v, "picture", s.art(t, .Still), 176.0, 99.0, ink(RAISED))
+            if !offline && v.hover_within(id) {
+                v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    let disc = v.style(ui.Style { bg: .Some(ink(BLACK, 0.45)), radius: 20.0, fade_enter: true })
+                    v.row("disc", ui.Box { style: disc, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v => glyph(mut v, "play", "play.fill", 14.0, ink(WHITE)) }
+                }
+            }
+        }
+        v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+            line(mut v, "name", name, EPISODE, ink(TEXT))
+            line(mut v, "facts", std.text.join(facts, DOT), SMALL, ink(MUTED))
+            if watched(s.catalog.titles[t]) is .Some(d) { gap(mut v, "over", 0.0); progress(mut v, "progress", 160.0, d) }
+        }
+    }
+}
+
+const SEARCH_ENTRY: Entry = Entry { h: 68.0, radius: 14.0, type: Type { size: 28.0, face: 3, high: 36.0 }, pad: 24.0 }
+
+fn search(mut v: ui.View<Msg>, s: Flicks) {
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("search", ui.Box { gap: 32.0, pad: ui.Insets { left: GUTTER, top: 20.0, right: GUTTER, bottom: 56.0 } }) { mut v =>
+            entry(mut v, "field", "Movies and shows", s.query, SEARCH_ENTRY, { move q => .Query(q) })
+            let query = std.text.trim(s.query)
+            if query.is_empty() { line(mut v, "none", "Type to search every server's movies and shows.", BODY, ink(MUTED)) }
+            else if s.results.is_empty() { line(mut v, "none", "Nothing matches “$query”.", BODY, ink(MUTED)) }
+            else {
+                // As many as fit next to each other.
+                let pitch = POSTER.w + TILE_GAP
+                let across = std.num.max<u64>(((s.w - 2.0 * GUTTER + TILE_GAP) / pitch).to_u64(), 1)
+                v.col("results", ui.Box { gap: 28.0 }) { mut v =>
+                    for r in 0..(s.results.len() + across - 1) / across {
+                        v.row_ix(r, ui.Box { gap: TILE_GAP }) { mut v =>
+                            for k in r * across..std.num.min(r * across + across, s.results.len()) {
+                                v.col_ix(s.results[k], ui.Box { w: .Fixed { pt: POSTER.w } }) { mut v => tile(mut v, s, s.results[k], false, false) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

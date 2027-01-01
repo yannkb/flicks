@@ -1,0 +1,242 @@
+/// The state of the app, and what the person and the network do to it. Whatever it wants from outside goes in `asks`,
+/// which the app empties after each turn.
+namespace screens
+
+@derive(Eq, Show)
+pub enum Screen {
+    Home
+    /// A film or a show.
+    Detail(GroupKey)
+    Search
+    AddServer
+    Servers
+    Server { key: str, tab: Tab }
+}
+
+@derive(Eq, Show)
+pub enum Status {
+    Loading
+    Ready
+    NoServers
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub enum Ask {
+    /// The catalogs of every server, again.
+    Refresh
+    /// Pair with the server of a `flicks://pair` link.
+    Pair(str)
+    Artwork { server: str, name: str }
+    /// A change on a server, or its lists.
+    Admin { server: str, op: Op }
+    /// Play a title. Whatever is said about it has the number of the play.
+    Play { id: u64, title: client.Title }
+    Tell { id: u64, command: Command }
+    Progress { key: client.Key, server: str, file: i64, progress: client.Progress }
+    /// Show the pictures of this play, or none.
+    Video(Option<u64>)
+    /// The sound of the intro.
+    Sound(Cue)
+    /// Put a link that works for a few minutes on the clipboard, and take it back after them.
+    Copy(str)
+    /// Forget a picture.
+    Release(ui.ImageId)
+}
+
+/// A decoded poster, still or backdrop.
+@derive(Copy, Eq, Show)
+pub struct Art { pub id: ui.ImageId, pub w: u32, pub h: u32 }
+
+/// The most pictures in memory, about 1 MB each.
+const MAX_ARTWORK: u64 = 400
+
+pub struct Flicks {
+    pub screen: Screen = .Home
+    /// Where Back goes.
+    pub back: Screen = .Home
+    pub status: Status = .Loading
+    pub catalog: Catalog = Catalog {}
+    /// The catalog isn't only from last time, so what no server has is offline.
+    pub refreshed: bool = false
+    /// Why the last refresh failed.
+    pub error: Option<str> = .None
+    pub query: str = ""
+    /// Places in `Catalog.titles`.
+    pub results: Vec<u64> = []
+    pub link: str = ""
+    pub pairing: bool = false
+    pub pair_error: Option<str> = .None
+    /// None or one, over every screen.
+    pub player: Vec<Player> = []
+    /// The plays so far.
+    plays: u64 = 0
+    /// The season that a show lists.
+    pub season: Option<u16> = .None
+    /// How far each row of Home is scrolled, and the one that glides there.
+    pub strips: Vec<f32> = []
+    pub glide: Option<u64> = .None
+    pub servers: Servers = Servers {}
+    /// The pictures asked for, by server and name, the oldest first. None until they come.
+    artwork: std.Map<str, Option<Art>> = std.Map.new()
+    /// The network is there.
+    pub connected: bool = false
+    pub asks: Vec<Ask> = []
+    pub intro: Option<Intro> = .None
+    pub pictures: Pictures = Pictures {}
+    /// The size of the window, in points, and where the three buttons end.
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    pub inset: f32 = 0.0
+    /// How far the page is scrolled.
+    pub scrolled: f32 = 0.0
+    /// A picture of the film is there to draw.
+    pub filmed: bool = false
+    /// The person wants less motion.
+    pub reduced: bool = false
+}
+
+/// The parts of the logo, from `assets/brand`.
+@derive(Copy)
+pub struct Pictures {
+    pub lockup: ui.ImageId = ui.ImageId.none()
+    pub frames: [ui.ImageId; 3] = [ui.ImageId.none(); 3]
+    pub wordmark: ui.ImageId = ui.ImageId.none()
+}
+
+pub fn Flicks.go(mut s: Flicks, move screen: Screen) {
+    s.servers.link = .None
+    if screen is .Detail(key) {
+        if !(s.screen is .Detail(_)) { s.back = s.screen.clone() }
+        s.want_detail(key)
+        if s.screen != screen { s.season = .None }
+    }
+    s.screen = screen
+}
+
+pub fn Flicks.go_back(mut s: Flicks) {
+    let back = s.back.clone()
+    s.back = .Home
+    s.go(back)
+}
+
+pub fn Flicks.search(mut s: Flicks, move query: str) {
+    s.query = query
+    s.found()
+}
+
+fn Flicks.found(mut s: Flicks) {
+    s.results = s.catalog.search(s.query)
+    for t in s.results.clone() { s.want(t, .Poster) }
+}
+
+pub fn Flicks.pair(mut s: Flicks) {
+    let link = std.text.trim(s.link)
+    if link.is_empty() || s.pairing { return }
+    s.pair_error = .None
+    if s.connected {
+        s.pairing = true
+        s.asks.push(.Pair(link))
+    } else {
+        s.pair_error = .Some(UNCONNECTED)
+    }
+}
+
+const UNCONNECTED: str = "Not connected to the network yet."
+
+/// No server that answered has it.
+pub fn Flicks.offline(s: Flicks, title: u64) -> bool { s.refreshed && !s.catalog.titles[title].available() }
+
+pub fn Flicks.failed(mut s: Flicks, move why: str) { s.status = .Failed(why) }
+
+pub fn Flicks.no_servers(mut s: Flicks) { s.status = .NoServers; s.screen = .AddServer }
+
+/// The catalog of last time, or after a refresh.
+pub fn Flicks.loaded(mut s: Flicks, move catalog: Catalog, move error: Option<str>, refreshed: bool) {
+    // What didn't come may come now.
+    if refreshed { s.artwork.retain { _, art => art is .Some(_) } }
+    s.catalog = catalog
+    s.refreshed = refreshed
+    s.error = error
+    s.status = .Ready
+    s.catalog_artwork()
+}
+
+fn Flicks.catalog_artwork(mut s: Flicks) {
+    s.found()
+    let shown: Vec<u64> = []
+    for r in s.catalog.rows { shown.append_copy(r.titles) }
+    for t in shown { s.want(t, .Poster) }
+    let watching: Vec<u64> = []
+    for r in s.catalog.rows { if r.name == "Continue Watching" { watching.append_copy(r.titles) } }
+    for t in watching { s.want(t, .Still) }
+    if featured(s.catalog) is .Some(t) { s.want(t, .Backdrop) }
+    if s.screen.clone() is .Detail(key) { s.want_detail(key) }
+}
+
+/// What Home begins with: the newest title in progress, or the newest one.
+pub fn featured(c: Catalog) -> Option<u64> {
+    for name in ["Continue Watching", "Recently Added"] { for r in c.rows { if r.name == name { return .Some(r.titles[0]) } } }
+    .None
+}
+
+pub fn Flicks.paired(mut s: Flicks, move error: Option<str>) {
+    s.pairing = false
+    if error is .Some(_) { s.pair_error = error; return }
+    s.link = ""
+    s.status = .Loading
+    s.screen = .Home
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Poster, Still, Backdrop }
+
+/// The name of a picture of a file. An episode without a still has the picture of its show.
+fn art_name(i: client.Item, kind: Kind) -> Option<str> {
+    let wide = if i.backdrop is .Some(_) { i.backdrop } else { i.poster }
+    match kind { .Poster => i.poster.clone(), .Backdrop => wide.clone(), .Still => if i.still is .Some(_) { i.still.clone() } else { wide.clone() } }
+}
+
+pub fn Flicks.art(s: Flicks, title: u64, kind: Kind) -> Option<Art> {
+    let t = s.catalog.titles[title]
+    let .Some(from) = source(t) else { return .None }
+    let .Some(name) = art_name(t.sources[from].item, kind) else { return .None }
+    s.artwork.lookup("${t.sources[from].server}/$name") ?? .None
+}
+
+fn Flicks.want(mut s: Flicks, title: u64, kind: Kind) {
+    let t = s.catalog.titles[title]
+    let .Some(from) = source(t) else { return }
+    let server = t.sources[from].server.clone()
+    if art_name(t.sources[from].item, kind) is .Some(name) { s.want_artwork(server, name) }
+}
+
+fn Flicks.want_detail(mut s: Flicks, key: GroupKey) {
+    let .Some(g) = s.catalog.group(key) else { return }
+    let titles = s.catalog.groups[g].titles.clone()
+    s.want(titles[0], .Backdrop)
+    for t in titles { s.want(t, .Still) }
+}
+
+/// Asks once. Past the most, the oldest goes.
+fn Flicks.want_artwork(mut s: Flicks, move server: str, move name: str) {
+    let key = "$server/$name"
+    if !s.connected || s.artwork.contains(key) { return }
+    if s.artwork.len() >= MAX_ARTWORK {
+        let oldest = s.artwork.keys_view()[0].clone()
+        if s.artwork.shift_remove(oldest) is .Some(.Some(a)) { s.asks.push(.Release(a.id)) }
+    }
+    s.artwork.insert(key, .None)
+    s.asks.push(.Artwork { server, name })
+}
+
+/// Whether a picture that arrives is still wanted.
+pub fn Flicks.wants(s: Flicks, server: str, name: str) -> bool { s.artwork.contains("$server/$name") }
+
+/// One that failed stays asked for until the next refresh, so that typing in the search doesn't ask again.
+pub fn Flicks.arrived(mut s: Flicks, server: str, name: str, art: Art) {
+    if !s.wants(server, name) { s.asks.push(.Release(art.id)); return }
+    let key = "$server/$name"
+    if s.artwork.lookup(key) is .Some(.Some(old)) { s.asks.push(.Release(old.id)) }
+    s.artwork.insert(key, .Some(art))
+}
