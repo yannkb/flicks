@@ -410,6 +410,94 @@ test "damaged films give a picture or an error" {
     }
 }
 
+/// Numbers that look random, the same as in the test that Rust answered.
+fn next(mut n: u64) -> u64 {
+    n = (n * 1_103_515_245 + 12345) % 2_147_483_648
+    n / 65536
+}
+
+fn plane_of(v: [u16], more: u64) -> Plane { if more == 0 { .Small([x.to_u8() for x in v]) } else { .Large(v.to_vec()) } }
+
+test "pictures that were made up" {
+    // Width, height, bits, whether the range is full, matrix, black lines above, below, left and right, the darkest light,
+    // how many more there are, and how many of 100 samples aren't black.
+    for (numbers, want) in [
+        ("64 36 8 0 1 0 0 0 0 40 180 100", "64x36 1fa4799f useful")
+        ("64 36 10 0 1 0 0 0 0 40 180 100", "64x36 02892888 useful")
+        ("64 36 12 1 1 0 0 0 0 40 180 100", "64x36 b9b2e2ab useful")
+        ("66 37 8 1 5 0 0 0 0 40 180 100", "64x36 81616f78 useful")
+        ("65 39 8 0 6 0 0 0 0 40 180 100", "64x36 5bcb4990 useful")
+        ("64 36 8 0 9 0 0 0 0 40 180 100", "64x36 556b31cd useful")
+        ("64 36 8 0 10 0 0 0 0 40 180 100", "64x36 556b31cd useful")
+        ("64 36 8 0 2 0 0 0 0 40 180 100", "64x36 1fa4799f useful")
+        ("160 100 8 0 1 3 3 0 0 40 180 100", "160x90 619ae42e useful")
+        ("160 100 8 0 1 2 2 0 0 40 180 100", "160x90 a4b71506 useful")
+        ("160 100 8 1 1 0 0 3 3 40 180 100", "144x81 00b9f6ca useful")
+        ("160 100 8 0 1 0 0 2 2 40 180 100", "160x90 297bab3d useful")
+        ("160 100 8 0 1 12 5 7 9 40 180 100", "144x81 86c9b031 useful")
+        ("160 100 10 0 9 10 10 0 8 40 180 100", "160x90 d60ea392 useful")
+        ("200 50 8 0 1 0 0 20 30 40 180 100", "80x45 553900c1 useful")
+        ("160 100 8 0 1 30 0 0 0 40 180 100", "128x72 63f677f9 useful")
+        ("160 100 8 0 1 0 40 50 0 40 180 100", "112x63 98f1c6cd useful")
+        ("1400 800 8 0 1 0 0 0 0 40 180 100", "1280x720 cf8c372a useful")
+        ("1296 729 8 1 1 0 0 0 0 40 180 100", "1280x720 3b04db65 useful")
+        ("4096 16 8 0 1 0 0 0 0 40 180 100", "16x9 0dbaac0d useful")
+        ("16 2160 8 0 1 0 0 0 0 40 180 100", "16x9 6c49d1ed")
+        ("16 9 8 0 1 0 0 0 0 40 180 100", "16x9 195dd962 useful")
+        ("15 9 8 0 1 0 0 0 0 40 180 100", "picture dimensions")
+        ("16 8 8 0 1 0 0 0 0 40 180 100", "picture dimensions")
+        ("17 10 8 0 1 0 0 0 0 40 180 100", "16x9 456ee271 useful")
+        ("4097 16 8 0 1 0 0 0 0 40 180 100", "picture dimensions")
+        ("64 2161 8 0 1 0 0 0 0 40 180 100", "picture dimensions")
+        ("31 18 8 0 1 0 0 0 0 40 180 100", "16x9 9a390be6 useful")
+        ("32 17 8 0 1 0 0 0 0 40 180 100", "16x9 e4627b34 useful")
+        ("160 96 8 1 1 0 0 0 0 0 40 100", "160x90 e8d4f9a3 useful")
+        ("160 96 8 1 1 0 0 0 0 10 20 100", "160x90 ed3f58c6 useful")
+        ("160 96 8 1 1 0 0 0 0 0 60 100", "160x90 af21bf02 useful")
+        ("160 96 8 1 1 0 0 0 0 100 1 100", "160x90 6b6f6c8d")
+        ("160 96 8 1 1 0 0 0 0 100 30 100", "160x90 3ef73d81")
+        ("160 96 8 1 1 0 0 0 0 100 38 100", "160x90 93dd36be useful")
+        ("160 96 8 1 1 0 0 0 0 20 200 65", "160x90 7d76d094 useful")
+        ("160 96 8 1 1 0 0 0 0 20 200 75", "160x90 e7b065e5 useful")
+        ("160 96 8 1 1 0 0 0 0 20 200 70", "160x90 7c411d69 useful")
+        ("160 96 8 1 1 0 0 0 0 20 200 25", "160x90 3019598d useful")
+        ("160 96 8 1 1 0 0 0 0 13 36 100", "160x90 695e311c useful")
+    ] {
+        let c: Vec<u64> = []
+        for x in numbers.split(" ") { c.push(std.text.parse_u64(x) ?? 0) }
+        let (w, h, n) = (c[0], c[1], 12345u64)
+        let s = c[2] - 8
+        let light: Vec<u16> = []
+        for y in 0..h {
+            for x in 0..w {
+                let v = if y < c[5] || y + c[6] >= h || x < c[7] || x + c[8] >= w { (if c[3] == 1 { 0u64 } else { 16 }) + next(mut n) % 11 } else if next(mut n) % 100 >= c[11] { 0 } else { c[9] + next(mut n) % c[10] }
+                light.push((v << s | next(mut n) % (1 << s)).to_u16())
+            }
+        }
+        let colors: [Vec<u16>; 2] = [[], []]
+        for i in 0..2u64 { for _ in 0..(w + 1) / 2 * ((h + 1) / 2) { colors[i].push((next(mut n) % 256 << s).to_u16()) } }
+        let d = Decoded { width: w, height: h, bits: c[2].to_u32(), planes: [plane_of(light, s), plane_of(colors[0], s), plane_of(colors[1], s)], full_range: c[3] == 1, matrix: c[4].to_u8() }
+        let got = match try to_rgb(d) {
+            .Ok(p) => "${p.width}x${p.height} ${std.enc.hex_str(std.crypto.sha256(p.data)[0..4])}${if is_useful(p) { " useful" } else { "" }}"
+            .Err(why) => why.message().replace("unsupported: ", "")
+        }
+        assert "$numbers $got" == "$numbers $want"
+    }
+}
+
+test "pictures worth showing" {
+    // Two greys, and how many of 100 samples have the first.
+    for (a, b, part, want) in [(200u8, 0u8, 25u64, false), (200, 0, 28, false), (200, 0, 32, false), (200, 0, 40, true), (24, 0, 90, false), (25, 0, 95, false), (26, 0, 70, false), (30, 0, 55, false), (30, 0, 65, true), (30, 0, 75, true), (40, 24, 50, false), (44, 24, 50, false), (46, 24, 50, true), (255, 24, 20, false), (255, 24, 35, true), (60, 12, 15, false), (60, 12, 35, true)] {
+        let n: u64 = 12345
+        let data: Vec<u8> = []
+        for _ in 0..160 * 90 {
+            let v = if next(mut n) % 100 < part { a } else { b }
+            for _ in 0..3 { data.push(v) }
+        }
+        assert is_useful(Rgb { width: 160, height: 90, data }) == want
+    }
+}
+
 // ---------------------------------------------------------------- who asks
 
 test "the header of a request" {
@@ -483,6 +571,10 @@ test "a proof is for one key and one code" {
 }
 
 // ---------------------------------------------------------------- files
+
+test "names of pictures" {
+    for (id, want) in [("a", true), ("aZ09", true), ("a".repeat(64), true), ("a".repeat(65), false), ("", false), ("a-b", false), ("é", false), ("..", false)] { assert is_image_id(id) == want }
+}
 
 test "a part of a file" {
     for (text, size, want) in [("bytes=0-", 10u64, "0-10"), ("bytes=2-4", 10, "2-5"), ("bytes=2-99", 10, "2-10"), ("bytes=9-9", 10, "9-10"), ("bytes=10-", 10, ""), ("bytes=-3", 10, "7-10"), ("bytes=-30", 10, "0-10"), ("bytes=-0", 10, ""), ("bytes=-5", 0, ""), ("bytes=0-", 0, ""), ("bytes=4-3", 10, "")] {
@@ -614,7 +706,7 @@ test "command lines" {
         ("nope", "! unknown command 'nope'."), ("folder", "! 'folder' needs another word."), ("folder nope", "! unknown command 'folder nope'."), ("folder add", "! 'folder add' needs a value."), ("user add a b", "! unexpected 'b'."), ("serve x", "! unexpected 'x'.")
         ("status -V", "! unexpected option '-V'."), ("status --name x", "! unexpected option '--name'."), ("pair --admin=1", "! unexpected option '--admin=1'."), ("pair --user", "! --user needs a value."), ("pair --user a --user b", "! --user can't be given twice.")
         ("folder rm x", "! 'x' is not an id."), ("folder rm -1", "! unexpected option '-1'."), ("device rm 9223372036854775808", "! '9223372036854775808' is not an id."), ("get 1", "! 'get' needs --range."), ("get x --range 0-1", "! 'x' is not an id."), ("downloads rm", "! 'downloads rm' needs a value.")
-        ("--name x", "! unexpected option '--name'."), ("downloads nope", "! unexpected 'nope'.")
+        ("status -é", "! unexpected option '-é'."), ("status --é", "! unexpected option '--é'."), ("--name x", "! unexpected option '--name'."), ("downloads nope", "! unexpected 'nope'.")
     ]
     for (line, want) in cases { assert taken(line) == want }
     assert taken("") == "! $HELP"
@@ -769,4 +861,170 @@ test "sizes, times and choices" {
     assert pick([a.clone(), b.clone()], .Some("B"))?.key == "kb"
     assert pick([a.clone(), b.clone()], .Some("ka"))?.key == "ka"
     assert (if (try pick([a, b], .None)) is .Err(e) { e.message() } else { "" }) == "several servers are paired; say which with --server <name>"
+}
+
+// ---------------------------------------------------------------- requests
+
+/// What a head is read as, or the status it is refused with.
+fn head_of(text: str) -> str {
+    match try parse_head(std.bytes.of_str(text)) {
+        .Ok(h) => "${h.method} ${h.target} ${h.path} ${h.query ?? "-"} ${if h.stays { "stays" } else { "ends" }} ${match h.body { .Empty => "0", .Sized { len } => "$len", .Chunked => "chunks", .Lost => "lost" }}${if h.expects { " expects" } else { "" }}"
+        .Err(BadHead { status }) => "$status"
+    }
+}
+
+test "heads of requests" {
+    let cases: Vec<(str, str)> = [
+        ("GET /a?b=c HTTP/1.1\r\n\r\n", "GET /a?b=c /a b=c stays 0"), ("\r\n\nGET / HTTP/1.1\n\n", "GET / / - stays 0"), ("GET / HTTP/1.0\r\n\r\n", "GET / / - ends 0"), ("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n", "GET / / - stays 0")
+        ("GET / HTTP/1.1\r\nconnection: x, CLOSE\r\nconnection: keep-alive\r\n\r\n", "GET / / - ends 0"), ("PUT / HTTP/1.1\r\nContent-Length: 12\r\nExpect: 100-Continue\r\n\r\n", "PUT / / - stays 12 expects"), ("PUT / HTTP/1.1\r\ncontent-length: 5\r\ncontent-length: 5\r\n\r\n", "PUT / / - stays 5")
+        ("PUT / HTTP/1.1\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n", "400"), ("PUT / HTTP/1.1\r\ncontent-length: -5\r\n\r\n", "400"), ("PUT / HTTP/1.1\r\ncontent-length: 18446744073709551615\r\n\r\n", "400"), ("PUT / HTTP/1.1\r\ncontent-length: 0\r\n\r\n", "PUT / / - stays 0")
+        ("PUT / HTTP/1.1\r\ntransfer-encoding: gzip, Chunked\r\n\r\n", "PUT / / - stays chunks"), ("PUT / HTTP/1.1\r\ntransfer-encoding: chunked, gzip\r\n\r\n", "400"), ("PUT / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n", "400"), ("PUT / HTTP/1.1\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n", "PUT / / - ends chunks")
+        ("GET http://x:1/a?b HTTP/1.1\r\n\r\n", "GET /a?b /a b stays 0"), ("GET http://x HTTP/1.1\r\n\r\n", "GET / / - stays 0"), ("OPTIONS * HTTP/1.1\r\n\r\n", "OPTIONS * * - stays 0"), ("GET /a#b HTTP/1.1\r\n\r\n", "GET /a /a - stays 0"), ("CONNECT x:1 HTTP/1.1\r\n\r\n", "CONNECT   - stays 0")
+        ("GET / HTTP/2.0\r\n\r\n", "400"), ("GET /\r\n\r\n", "400"), ("GET  / HTTP/1.1\r\n\r\n", "400"), ("G(T / HTTP/1.1\r\n\r\n", "400"), ("GET /\t HTTP/1.1\r\n\r\n", "400"), ("GET /< HTTP/1.1\r\n\r\n", "400"), ("GET /` HTTP/1.1\r\n\r\n", "400"), ("GET /?` HTTP/1.1\r\n\r\n", "GET /?` / ` stays 0"), ("GET /?\" HTTP/1.1\r\n\r\n", "400")
+        ("GET / HTTP/1.1\r\nx\r\n\r\n", "400"), ("GET / HTTP/1.1\r\n: x\r\n\r\n", "400"), ("GET / HTTP/1.1\r\na b: x\r\n\r\n", "400"), ("GET / HTTP/1.1\r\na: \x01\r\n\r\n", "400"), ("\r\n\r\n", "400")
+    ]
+    for (text, want) in cases { assert "$text ${head_of(text)}" == "$text $want" }
+    for (n, want) in [(65_534u64, ""), (65_535, "414")] { assert (if head_of("GET /${"a".repeat(n - 1)} HTTP/1.1\r\n\r\n") == want { want } else { "" }) == want }
+    for (n, want) in [(100u64, false), (101, true)] { assert (head_of("GET / HTTP/1.1\r\n${"a: b\r\n".repeat(n)}\r\n") == "431") == want }
+    assert head_end(std.bytes.of_str("GET / HTTP/1.1\r\na: b\r\n\r\nrest")) == .Some(24)
+    assert head_end(std.bytes.of_str("GET / HTTP/1.1\r\na: b\r\n")) is .None
+}
+
+test "dates" {
+    for (at, want) in [(0i64, "Thu, 01 Jan 1970 00:00:00 GMT"), (951_782_399, "Mon, 28 Feb 2000 23:59:59 GMT"), (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT"), (951_868_800, "Wed, 01 Mar 2000 00:00:00 GMT"), (1_798_736_461, "Thu, 31 Dec 2026 17:01:01 GMT"), (4_107_542_400, "Mon, 01 Mar 2100 00:00:00 GMT"), (-1, "Wed, 31 Dec 1969 23:59:59 GMT")] { assert http_date(at) == want }
+}
+
+fn hex_of(n: u64) -> str {
+    let d: Vec<u8> = []
+    std.Vec.push_hex(mut d, n, 6, .Lower)
+    std.text.from_utf8_lossy(d)
+}
+
+/// The status of each answer that comes to these bytes.
+fn statuses(s: State, port: u16, raw: [u8]) -> str needs { World } fails { client.Error, std.sys.IoError } {
+    let out: Vec<str> = []
+    for part in std.text.split(std.text.from_utf8_lossy(exchange(s, port, raw)?), "HTTP/1.1 ")[1..] { out.push(part[..3].clone()) }
+    std.text.join(out, " ")
+}
+
+test "bodies that nobody reads, or that are too long" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, client.Native, metadata.Web.Live, platform.Mac, System } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            running(dir, |s, port| {
+                let more = "GET /info HTTP/1.1\r\nconnection: close\r\n\r\n"
+                for (path, size, kind, want) in [
+                    ("/x", 1_048_576u64, "cut", "401"), ("/x", 1_048_577, "cut", "401"), ("/x", 65_536, "hidden", "401"), ("/x", 3, "whole", "401 400"), ("/x", 3, "long", "401")
+                    ("/pair/redeem", 65_536, "cut", "408"), ("/pair/redeem", 65_536, "whole", "400 400"), ("/pair/redeem", 65_537, "cut", "413"), ("/pair/redeem", 65_537, "hidden", "413"), ("/pair/redeem", 1_048_576, "cut", "413")
+                    ("/pair/redeem", 65_536, "hidden", "400"), ("/pair/redeem", 3, "long", "413"), ("/x", 4, "expect", "401 400"), ("/x", 0, "expect", "401 400"), ("/pair/redeem", 4, "expect", "100 400 400")
+                ] {
+                    s.limiter.with { mut l => l = Limiter.new() }
+                    let window = Window.new(User { id: 1, name: "Ana", admin: false })?
+                    s.pairing.with { mut w => w = .Some(window.clone()) }
+                    let raw = "POST $path HTTP/1.1\r\nhost: x\r\n"
+                    if kind == "expect" {
+                        raw.push("expect: 100-continue\r\ncontent-length: 4\r\n\r\n${"a".repeat(size)}$more")
+                    } else {
+                        raw.push("transfer-encoding: chunked\r\n\r\n${hex_of(size)}\r\n")
+                        if kind == "hidden" { raw.push("0\r\n\r\n$more") }
+                        raw.push("a".repeat(size - (if kind == "hidden" { 5 + more.len() } else { 0 })))
+                        raw.push(match kind { "cut" => "\r", "long" => "a\r\n0\r\n\r\n$more", "whole" => "\r\n0\r\n\r\n$more", _ => "\r\n0\r\n\r\n" })
+                    }
+                    let got = statuses(s, port, std.bytes.of_str(raw))?
+                    assert "$path $size $kind $got" == "$path $size $kind $want"
+                }
+            })?
+        }?
+    }
+}
+
+test "names that Windows keeps" {
+    for name in ["con.mkv", "CON\u{a0}.mkv", "Nul .x.mkv", "com¹.mkv", "LPT9\u{3000}.mkv", "CONIN$$.mkv"] { assert !is_film_name(name) }
+    for name in ["cone.mkv", "com0.mkv", "a con.mkv", "\u{a0}con.mkv", "com10.mkv"] { assert is_film_name(name) }
+}
+
+// ---------------------------------------------------------------- what is left behind
+
+test "old pictures and uploads go" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, client.Native, metadata.Web.Live, platform.Mac, System } {
+        std.test.with_temp_dir("server") { at =>
+            let dir = std.sys.Fs.resolve(at)?
+            std.sys.Fs.make_dir_all("$dir/lib")?
+            for line in std.text.from_utf8(std.sys.Fs.read("server/answers.txt")?)?.split("\n")[..3] {
+                let d = std.json.decode<Did>(line)?
+                std.sys.Fs.write("$dir/lib/${d.path}", std.enc.base64_decode_vec(std.bytes.of_str(d.body), .Standard)?)?
+            }
+            // Takes what it is asked, and answers for two of the three films.
+            std.sys.Fs.write("$dir/worker", std.bytes.of_str("#!/bin/sh\nread -r job\necho \"$$FLICKS_TMDB_KEY $$1 $$(ps -o nice= -p $$$$) $$job\" >> $dir/asked\nout=$${job##*output\\\":\\\"}; out=$${out%%\\\"*}\ntouch $${out%.jpg}.part\ncase \"$$job\" in *b.mp4*) exit 1;; esac\necho picture > $$out\n"))?
+            let _ = std.sys.Process.run_status(std.sys.Command { program: "/bin/chmod", args: ["755", "$dir/worker"], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 10 * SECOND })?
+            std.sys.Fs.make_dir_all("$dir/data/artwork")?
+            let art = "$dir/data/artwork"
+            for name in ["still-v2-0123456789abcdef.jpg", "still-v2-0123456789abcdef.skip", "still-v2-0123456789abcdef.part", "still-v2-0123456789abcdeg.jpg", "still-v2-0123456789abcdef.txt", "p1.jpg", "still-v1-0123456789abcdef.jpg"] { std.sys.Fs.write("$art/$name", [1])? }
+            let s = State.open("$dir/data", 1, .Some("Den"), .None)?
+            defer State.close(move s)
+            s.program = "$dir/worker"
+            s.db.with({ mut db => add_folder(mut db, "$dir/lib")? })
+            let scanner = library.Scanner { tmdb: .None, artwork_dir: art.clone() }
+            s.db.with({ mut db => scanner.scan(mut db, "$dir/lib")? })
+            s.db.with { mut db =>
+                let _ = library.run(mut db, "UPDATE library_files SET duration_ms=10000 WHERE id=1", [])?
+                let keys = [library.Keyframe { time_ms: t, offset: 0 } for t in [0u32, 1000, 2000, 2400, 2600, 3100]]
+                let _ = library.run(mut db, "UPDATE library_files SET keyframes=?1 WHERE id=1", [.Blob(library.encode_keyframes(keys))])?
+                let _ = library.run(mut db, "UPDATE library_files SET backdrop='/p1.jpg' WHERE id=3", [])?
+            }
+            let wanted = std.sync.Channel.new<u8>(4)
+            let _ = wanted.send(1)
+            let _ = wanted.send(1)
+            wanted.close()
+            s.take_pictures(wanted)
+            std.sync.Channel.release(move wanted)
+            let asked = std.text.from_utf8(std.sys.Fs.read("$dir/asked")?)?
+            // Without the key for TMDB, of low priority, near a fifth of the film first. What failed isn't tried again.
+            let films = std.text.split(asked, "\n")
+            assert films.len() == 4
+            for (i, name, times) in [(0u64, "a.mkv", "2000,2400,1000,2600"), (1, "b.mp4", "0,0,0,0"), (2, "c.mp4", "0,0,0,0")] {
+                assert films[i].starts_with(" --still-worker 19 {\"root\":\"$dir/lib\",\"path\":\"$dir/lib/$name\",\"size\":")
+                assert films[i].contains(",\"times\":[$times],\"output\":\"$art/still-v2-")
+            }
+            let all = std.sys.Fs.list(art)?
+            let left = [e.name.clone() for e in all]
+            left.sort_by { a, b => a.cmp(b) }
+            assert left == ["p1.jpg", "still-v1-0123456789abcdef.jpg", "still-v2-0123456789abcdef.txt", "still-v2-0123456789abcdeg.jpg", "still-v2-65c0866891105b23.skip", "still-v2-95765ac11f54f7e4.jpg", "still-v2-b1bac437bc12ba0d.jpg"]
+            let rows = s.db.with { mut db => library.ask(mut db, "SELECT COALESCE(still,'-'), COALESCE(backdrop,'-') FROM library_files ORDER BY id", [])? }
+            for (i, still, backdrop) in [(0u64, "still-v2-95765ac11f54f7e4.jpg", "still-v2-95765ac11f54f7e4.jpg"), (1, "-", "-"), (2, "still-v2-b1bac437bc12ba0d.jpg", "/p1.jpg")] {
+                assert library.text_at(rows, i, 0)? == still
+                assert library.text_at(rows, i, 1)? == backdrop
+            }
+            // Another episode has another picture, but the same one keeps it.
+            for (body, still) in [("{\"season\":null,\"tags\":[\"x\"]}", "still-v2-95765ac11f54f7e4.jpg"), ("{\"episode\":null}", "still-v2-95765ac11f54f7e4.jpg"), ("{\"episode\":4}", "-")] {
+                let r = s.manage(Head { method: "PATCH", target: "", path: "" }, "items/1", std.bytes.of_str(body))?
+                assert r.status == 200
+                Reply.drop(move r)
+                let rows = s.db.with { mut db => library.ask(mut db, "SELECT COALESCE(still,'-') FROM library_files WHERE id=1", [])? }
+                assert library.text_at(rows, 0, 0)? == still
+            }
+            // Uploads that a server with this key didn't end.
+            let mine = ".flicks-upload-${s.public.text()}"
+            let token = client.encode([7; 16])
+            let other = ".flicks-upload-${client.SecretKey.generate()?.public().text()}.$token.part"
+            let kept = [other.clone(), "$mine.short.part", "$mine.$token.mkv", "$mine.$token.part.mkv"]
+            for name in kept { std.sys.Fs.write("$dir/lib/$name", [1])? }
+            std.sys.Fs.write("$dir/lib/$mine.$token.part", [1])?
+            std.sys.Fs.make_dir_all("$dir/lib/$mine.${client.encode([8; 16])}.part")?
+            s.clean_uploads()?
+            for name in kept { assert is_file("$dir/lib/$name") }
+            assert !is_file("$dir/lib/$mine.$token.part")
+            assert (try std.sys.Fs.stat("$dir/lib/$mine.${client.encode([8; 16])}.part")).is_ok()
+            // One that nobody goes on with for half an hour.
+            let r = s.upload(Head { method: "POST", target: "", path: "" }, "uploads", std.bytes.of_str("{\"folder_id\":1,\"filename\":\"a.mkv\",\"size\":5}"))?
+            assert r.status == 200
+            Reply.drop(move r)
+            let now = now_ns()
+            s.uploads.expire(now + 1799 * SECOND)
+            assert s.uploads.ids.with({ mut ids => ids.any({ x => !x.is_empty() }) })
+            s.uploads.expire(now + 1801 * SECOND)
+            assert s.uploads.ids.with({ mut ids => ids.all({ x => x.is_empty() }) })
+            assert std.sys.Fs.list("$dir/lib")?.len() == 3 + kept.len() + 1
+        }?
+    }
 }

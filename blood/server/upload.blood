@@ -82,9 +82,9 @@ fn State.clean_uploads(s: State) needs { World } fails { library.Error } {
 
 /// Names that Windows keeps for itself, which a shared disk can meet.
 priv fn is_reserved(name: str) -> bool {
-    let stem = name[0..(name.find(".") ?? name.len())].clone()
-    while stem.ends_with(" ") { stem = stem[0..stem.len() - 1].clone() }
-    stem = std.text.ascii_upper_str(stem)
+    // A name that starts with a space isn't reserved.
+    let stem = client.trim("|${name[0..(name.find(".") ?? name.len())]}")
+    stem = std.text.ascii_upper_str(stem[1..].clone())
     if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$$" || stem == "CONOUT$$" { return true }
     if !(stem.starts_with("COM") || stem.starts_with("LPT")) { return false }
     match stem[3..] { "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true, _ => false }

@@ -11,7 +11,13 @@ const HEAD_NS: u64 = 10 * SECOND
 priv const NEVER: u64 = std.u64.MAX
 
 @derive(Copy, Eq, Show)
-enum Framing { Empty, Sized { len: u64 }, Chunked }
+enum Framing {
+    Empty
+    Sized { len: u64 }
+    Chunked
+    /// Some of it was read, and where the rest ends isn't known any more.
+    Lost
+}
 
 /// What a request says before its body.
 @derive(Eq, Show)
@@ -342,6 +348,7 @@ enum BadBody { TooLarge, TooSlow }
 fn Conn.read_body(mut c: Conn, most: u64, until: u64) -> Vec<u8> needs { World } fails { BadBody } {
     if c.body is .Sized { len } && len > most { fail .TooLarge }
     if c.body is .Empty { return [] }
+    if c.body is .Lost { fail .TooLarge }
     if c.expects {
         c.expects = false
         let _ = try c.wire.write("HTTP/1.1 100 Continue\r\n\r\n", until)
@@ -353,14 +360,17 @@ fn Conn.read_body(mut c: Conn, most: u64, until: u64) -> Vec<u8> needs { World }
         c.body = .Empty
         return out
     }
+    c.body = .Lost
     let out: Vec<u8> = []
     while true {
         let line = c.line(until)?
         let size = hex(line[0..(line.find(";") ?? line.len())]) ?? fail .TooLarge
         if size == 0 { break }
+        // What is too much is refused once it is there, as Rust does.
         let left = most - out.len()
         while c.rest.len() < std.num.min(size + 2, left + 1) { c.need(until)? }
         if size > left { fail .TooLarge }
+        while c.rest.len() < size + 2 { c.need(until)? }
         if c.rest[size] != '\r' || c.rest[size + 1] != '\n' { fail .TooLarge }
         out.push_bytes(c.rest[0..size])
         c.rest = c.rest[size + 2..].to_vec()
@@ -452,7 +462,9 @@ priv fn Conn.send_file(mut c: Conn, mut f: FilePart) -> bool needs { World } {
 /// Reads on for a moment after an answer that didn't wait for the body: closing with something unread would take the
 /// answer back on its way.
 priv fn Conn.drain(mut c: Conn) needs { World } {
-    let until = std.sync.wait_clock_ns() + SECOND / 2
+    // Who still waits to be asked for it can go on with another request instead: only what came already counts.
+    let until = std.sync.wait_clock_ns() + if c.expects { 0 } else { SECOND / 2 }
+    c.expects = false
     if (try c.read_body(1 << 20, until)) is .Err(_) {
         let seen: u64 = 0
         while seen < 16 << 20 {

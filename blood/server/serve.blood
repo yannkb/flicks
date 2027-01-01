@@ -32,23 +32,30 @@ pub fn State.run(s: State, listener: std.os.Fd) needs { World } fails { Error } 
         let taking = fork { s.take_pictures(pictures) }
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..MOST_CONNECTIONS { workers.push_linear(fork { State.take_connections(s, chain, waiting) }) }
+        // None, or the one that waits for a thread.
+        let next = Vec.new_linear<std.os.Fd>()
         while !s.stops() {
             if now_ns() - swept > 30 * SECOND {
                 swept = now_ns()
                 s.uploads.expire(swept)
             }
-            match move try std.sys.Net.accept_nonblocking(listener) {
-                .Ok(fd) => match move waiting.send(move fd) {
+            if move (try next.pop()) is .Ok(fd) {
+                match move waiting.try_send(move fd) {
                     .Ok(_) => {}
-                    .Err(.Closed { item }) => {
-                        std.sys.Net.close_quiet(move item)
-                        break
+                    .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                    .Err(.Full { item }) => {
+                        next.push_linear(move item)
+                        std.sys.Clock.sleep(std.time.millis(20))
                     }
-                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
                 }
+                continue
+            }
+            match move try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => next.push_linear(move fd)
                 .Err(why) => if why.kind == .WouldBlock { client.wait_readable(listener, now_ns() + SECOND / 4) } else { std.sys.Clock.sleep(std.time.millis(100)) }
             }
         }
+        Vec.drain_with(move next) { move fd => std.sys.Net.close_quiet(move fd) }
         pictures.close()
         waiting.close()
         std.tasks.Task.join_ok(move scanning)

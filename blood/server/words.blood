@@ -90,7 +90,7 @@ fn read_words(words: [str]) -> Asked fails { Error } {
                 if word.len() > 2 { value = .Some(word[(if word.starts_with("-o=") { 3u64 } else { 2 })..].clone()) }
             }
             let known: [str] = if shape is .Some(s) { s.options.split(" ") } else { [] }
-            let bare = name[std.num.min<u64>(2, name.len())..].clone()
+            let bare = if name.starts_with("--") { name[2..].clone() } else { "" }
             if name.starts_with("--") && known.any({ k => k == "$bare=" }) {
                 if value is .None && i < words.len() {
                     value = .Some(words[i].clone())
