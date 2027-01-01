@@ -1,0 +1,45 @@
+/// The calls into `native/*.c`, which `native/server.h` describes, and all that a request can need. The environment isn't
+/// in it: only the first thread may read it.
+namespace server
+
+pub shareable extern service System {
+    fn addresses(mut out: [u8]) -> i32 = "sv_addresses"
+    fn folder(path: [u8]) -> i32 = "sv_folder"
+    fn folder_in(dir: i32, name: [u8], create: i32) -> i32 = "sv_folder_in"
+    fn file_in(dir: i32, name: [u8], create: i32) -> i32 = "sv_file_in"
+    fn remove_in(dir: i32, name: [u8]) -> i32 = "sv_remove_in"
+    fn is_link_in(dir: i32, name: [u8]) -> i32 = "sv_is_link_in"
+    fn move_new(from: i32, name: [u8], to: i32, as_name: [u8]) -> i32 = "sv_move_new"
+    fn same(a: i32, b: i32) -> i32 = "sv_same"
+}
+
+pub bundle World = { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, client.Native, metadata.Web, platform.Mac, System }
+
+/// `host:port` for each address of this machine, in order.
+fn addresses(port: u16) -> Vec<str> needs { System } {
+    let raw: Vec<u8> = Vec.filled(256 * 17, 0)
+    let n = System.addresses(mut raw).to_u64()
+    let found: Vec<Vec<u8>> = [raw[i * 17..i * 17 + 17].to_vec() for i in 0..n]
+    found.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = []
+    for a in found {
+        let text = if a[0] == 4 { "${std.sys.Ipv4Addr.from_octets([a[1], a[2], a[3], a[4]]).text()}:$port" } else {
+            let octets: [u8; 16] = [0; 16]
+            std.slice.copy_bytes(mut octets, a[1..17])
+            "[${std.sys.Ipv6Addr.from_octets(octets).text()}]:$port"
+        }
+        if out.is_empty() || out[out.len() - 1] != text { out.push(text) }
+    }
+    out
+}
+
+/// This machine's name: what its owner calls it on macOS, its host name elsewhere.
+fn machine_name() -> str needs { std.sys.Process } {
+    let words: Vec<str> = if std.os.target() is .MacOs { ["scutil", "--get", "ComputerName"] } else { ["hostname"] }
+    let cmd = std.sys.Command { program: words[0].clone(), args: words[1..].to_vec(), cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 5_000_000_000 }
+    if (try std.sys.Process.run_status(cmd)) is .Ok(o) && (o.status == .Code { code: 0 }) {
+        let name = client.trim(o.stdout)
+        if client.valid_name(name) { return name }
+    }
+    "Flicks"
+}

@@ -1,0 +1,233 @@
+/// A film for players that only know HLS: a list of its parts, and each part made when it is asked for, of one picture or
+/// sound track. Nothing is written to disk. Requests are signed like all others, but a player can't sign, so
+/// `POST /hls/ID/token` gives an address that works for this film and device for five minutes.
+///
+/// Ported from `crates/server/src/api/hls.rs` and `hls/`.
+namespace server.hls
+
+/// Why there is no answer, as a status of HTTP.
+struct No { status: u16 }
+
+const BAD: No = No { status: 422 }
+const MISSING: No = No { status: 404 }
+/// Too much at once, or it took too long.
+const BUSY: No = No { status: 503 }
+
+const PLAYLIST: str = "application/vnd.apple.mpegurl"
+const VIDEO: str = "video/mp4"
+
+/// What can wait for a request, and how long a part may take.
+priv const TOKEN_SECONDS: u64 = 300
+priv const MOST_NS: u64 = 12 * server.SECOND
+
+/// How many parts are read, and how many are encoded at once.
+pub struct Slots { priv readers: std.sync.Semaphore, priv encoders: std.sync.Semaphore, cache: std.sync.Mutex<Cache> }
+
+pub fn Slots.close(move s: Slots) {
+    let Slots { cache, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+pub fn Slots.new() -> Slots { Slots { readers: std.sync.Semaphore.new(4), encoders: std.sync.Semaphore.new(2), cache: std.sync.Mutex.new(Cache {}) } }
+
+fn on_time(until: u64) fails { No } { if server.now_ns() >= until { fail BUSY } }
+
+/// The film and what is asked of it.
+priv fn location(path: str) -> Option<(i64, str)> {
+    if !path.starts_with("/hls/") { return .None }
+    let rest = path[5..].clone()
+    let Result.Ok(at) = try rest.find("/") else { return .None }
+    .Some((server.id_of(rest[..at])?, rest[at + 1..].clone()))
+}
+
+// ---------------------------------------------------------------- addresses for players
+
+/// What only this server can know, about a film, a device and a time.
+priv fn mac(key: client.SecretKey, film: i64, device: i64, expires: u64, prefix: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_str("flicks-hls-v2")
+    b.push_byte(0)
+    b.push_u64_be(film.cast_unsigned())
+    b.push_u64_be(device.cast_unsigned())
+    b.push_u64_be(expires)
+    b.push_bytes(prefix)
+    let secret: [u8; 32] = [0; 32]
+    let _ = try std.crypto.hkdf_sha256_expand_into(std.crypto.hkdf_sha256_extract([], key.bytes()), std.bytes.of_str("flicks-hls-v2"), mut secret)
+    std.crypto.hmac_sha256(secret, b.view_of())
+}
+
+struct Token { device: i64, expires: u64, prefix: Vec<u8>, tag: Vec<u8> }
+
+fn read_token(text: str) -> Option<Token> {
+    if text.len() > 150 { return .None }
+    let parts: Vec<str> = [p.clone() for p in text.split(".")]
+    if parts.len() != 4 { return .None }
+    let t = Token { device: server.id_of(parts[0])?, expires: number(parts[1])?, prefix: client.decode(parts[2], 16)?, tag: client.decode(parts[3], 32)? }
+    if t.prefix.len() == 16 && t.tag.len() == 32 { .Some(t) } else { .None }
+}
+
+/// Rust takes a `+` before a number.
+fn number(text: str) -> Option<u64> { client.digits(if text.starts_with("+") { text[1..] } else { text }) }
+
+/// Answers a request that has such an address. None for all others.
+pub fn answer_token(s: server.State, h: server.Head) -> Option<server.Reply> needs { server.World } {
+    let (film, _) = location(h.path)?
+    let signed = h.get("authorization").is_some()
+    if h.query is .None && signed { return .None }
+    let caller: Option<server.Caller> = if signed || h.method != "GET" { .None } else { token_caller(s, film, h.query ?? "") }
+    let r = match caller {
+        .Some(c) => match move try route(s, c, h) { .Ok(r) => move r, .Err(_) => no_referrer(server.Reply.status(500)) }
+        .None => no_referrer(server.Reply.status(if s.allows() { 401 } else { 429 }))
+    }
+    .Some(move r)
+}
+
+/// Whose address it is. A device that was removed has none from then on.
+priv fn token_caller(s: server.State, film: i64, query: str) -> Option<server.Caller> needs { server.World } {
+    if !query.starts_with("token=") { return .None }
+    let t = read_token(query[6..])?
+    let now = server.unix_now().to_u64()
+    if t.expires <= now || t.expires > now + TOKEN_SECONDS { return .None }
+    // Before the database has any work with it.
+    if !std.crypto.ct_eq(mac(s.key, film, t.device, t.expires, t.prefix), t.tag) { return .None }
+    let owner: Option<(i64, Vec<u8>)> = try { s.db.with { mut db => device(mut db, t.device)? } } catch { _ => .None }
+    let (user, key) = owner?
+    if key.len() < 16 || key[..16] != t.prefix[..] { return .None }
+    .Some(server.Caller { user: .Some(user), admin: false, device: .Some(t.device) })
+}
+
+/// The user and the key of a device.
+priv fn device(mut db: bsqlite.Database, id: i64) -> Option<(i64, Vec<u8>)> needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT user_id,key FROM devices WHERE id=?1", [.Int(id)])?
+    if rows.is_empty() { return .None }
+    let Option.Some(.Blob(key)) = rows.cell(0, 1) else { fail library.Error.Row { column: 1 } }
+    .Some((library.int_at(rows, 0, 0)?, key.clone()))
+}
+
+@derive(std.Json)
+priv struct Address { expires: u64, url: str }
+
+priv fn give_token(s: server.State, device_id: Option<i64>, film: i64) -> server.Reply needs { server.World } fails { library.Error } {
+    let .Some(id) = device_id else { return server.Reply.status(403) }
+    let expires = server.unix_now().to_u64() + TOKEN_SECONDS
+    let .Some((_, key)) = s.db.with({ mut db => device(mut db, id)? }) else { return server.Reply.status(500) }
+    if key.len() < 16 { return server.Reply.status(500) }
+    let tag = client.encode(mac(s.key, film, id, expires, key[..16]))
+    server.Reply.json(Address { expires, url: "/hls/$film/master.m3u8?token=$id.$expires.${client.encode(key[..16])}.$tag" })
+}
+
+// ---------------------------------------------------------------- answers
+
+priv fn no_referrer(move r: server.Reply) -> server.Reply {
+    r.header("referrer-policy", "no-referrer")
+    move r
+}
+
+pub fn route(s: server.State, caller: server.Caller, h: server.Head) -> server.Reply needs { server.World } fails { library.Error } { no_referrer(answer(s, caller, h)?) }
+
+priv fn answer(s: server.State, caller: server.Caller, h: server.Head) -> server.Reply needs { server.World } fails { library.Error } {
+    let .Some((id, what)) = location(h.path) else { return server.Reply.status(404) }
+    let .Some((item, _)) = s.db.with({ mut db => server.visible(mut db, id)? }) else { return server.Reply.status(404) }
+    if h.method == "POST" && what == "token" && h.query is .None { return give_token(s, caller.device, id)? }
+    if h.method != "GET" { return server.Reply.status(405) }
+    // These are small and made here, so `Range` gets all of it, as HTTP allows: players ask for `bytes=0-`.
+    let suffix = match h.query {
+        .None => ""
+        .Some(q) if q.starts_with("token=") => "?$q"
+        _ => return server.Reply.status(400)
+    }
+    let .Some(part) = Part.read(what) else { return server.Reply.status(404) }
+    match try render(s, item, part, suffix, server.now_ns() + MOST_NS) {
+        .Ok(made) => {
+            let r = server.Reply.bytes(200, made.data)
+            r.header("content-type", made.kind)
+            r.header("cache-control", "private, no-store")
+            move r
+        }
+        .Err(No { status }) => server.Reply.status(status)
+    }
+}
+
+priv fn render(s: server.State, item: library.Item, part: Part, suffix: str, until: u64) -> Made needs { server.World } fails { No } {
+    let (fd, stat) = match move try server.open_inside(item.root, item.path) {
+        .Ok((fd, stat)) => (move fd, stat)
+        .Err(why) => fail No { status: match why.kind { .NotFound => 404, .Denied => 403, _ => 422 } }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Not the file that was scanned.
+    if stat.len != item.size { fail BAD }
+    // A new file under the same name is another one.
+    let name = "${item.id} ${item.oshash} ${stat.modified.ns} ${stat.changed.ns} ${stat.dev} ${stat.inode} ${part.text()}"
+    if part.is_encoded() && s.hls.cache.with({ mut c => c.get(name) }) is .Some(data) { return Made { kind: VIDEO, data } }
+    // Who waits to encode takes no place from those that only read.
+    if part.is_encoded() && !s.hls.encoders.acquire_timeout(1, std.time.nanos(until.saturating_sub(server.now_ns()))) { fail BUSY }
+    defer { if part.is_encoded() { s.hls.encoders.release(1) } }
+    if !s.hls.readers.try_acquire_one() { fail BUSY }
+    defer s.hls.readers.release(1)
+    // Another one may have made it in the meantime.
+    if part.is_encoded() && s.hls.cache.with({ mut c => c.get(name) }) is .Some(data) { return Made { kind: VIDEO, data } }
+    let keys = try { s.db.with { mut db => library.keyframes(mut db, item.id)? } } catch { _ => fail No { status: 500 } }
+    let made = try { provide { Cut(fd, stat.len, std.sync.Atomic.new(0u64), until) } { generate(item, keys, part, suffix, until)? } } catch { why => {
+        // What was cut short by time looks like a bad file.
+        on_time(until)?
+        fail why
+    } }
+    if part.is_encoded() {
+        let start = name[..name.len() - part.text().len()].clone()
+        if made.start is .Some(x) {
+            // Each part of a picture track has to go with the same start.
+            let first = "$start${Part.Start { of: part.track() ?? fail BAD }.text()}"
+            if s.hls.cache.with({ mut c => c.get(first) }) is .Some(old) && old != x { fail BAD }
+            s.hls.cache.with { mut c => c.put(first, x) }
+            s.hls.cache.with { mut c => c.put("$start${made.part.text()}", made.data) }
+            if part is .Start { .. } { return Made { kind: VIDEO, data: x.clone() } }
+        } else { s.hls.cache.with { mut c => c.put(name, made.data) } }
+    }
+    made
+}
+
+/// The most to read for one answer.
+priv const MOST_READ: u64 = 256 << 20
+
+/// A film, as long as there is time and not too much was read.
+layer Cut(fd: std.os.Fd, length: u64, used: std.sync.Atomic<u64>, until: u64): container.Source needs { std.sys.Fs } {
+    fn size() -> u64 { length }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+        if count > MOST_READ || used.fetch_add(count, .Relaxed) > MOST_READ - count || server.now_ns() >= until { fail container.Error.Io { message: "HLS read limit" } }
+        try { std.sys.Fs.read_exact_at(fd, at, count)? } catch { std.sys.IoError { kind, .. } => fail container.Error.Io { message: "$kind" } }
+    }
+}
+
+// ---------------------------------------------------------------- the list of parts
+
+/// Where the film is cut, in milliseconds: at the first place to start from after each four seconds. Fewer of those make
+/// longer parts.
+fn cuts_of(keys: [library.Keyframe], duration: u64) -> Vec<u64> fails { No } {
+    if duration == 0 || duration > 7 * 24 * 3600 * 1000 || keys.is_empty() || keys.len() > 1_000_000 { fail BAD }
+    let out: Vec<u64> = [0]
+    let (last, before): (u64, u64) = (0, 0)
+    for k in keys {
+        let time = k.time_ms.to_u64()
+        if time < before { fail BAD }
+        before = time
+        // The pictures can go on a little longer than the sound. A part of its own for that would have no sound.
+        if time >= last + 4000 && time + 1000 <= duration {
+            out.push(time)
+            last = time
+        }
+    }
+    out.push(duration)
+    out
+}
+
+fn list_of(cuts: [u64], track: Rendition, suffix: str) -> str {
+    let most: u64 = 0
+    for i in 1..cuts.len() { most = std.num.max<u64>(most, cuts[i] - cuts[i - 1]) }
+    let out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${(most + 999) / 1000}\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"${track.text()}/init.mp4$suffix\"\n"
+    for i in 1..cuts.len() {
+        let ms = cuts[i] - cuts[i - 1]
+        out.push("#EXTINF:${ms / 1000}.${ms % 1000 / 100}${ms % 100 / 10}${ms % 10}000,\n${track.text()}/${i - 1}.m4s$suffix\n")
+    }
+    out.push("#EXT-X-ENDLIST\n")
+    out
+}

@@ -1,0 +1,464 @@
+/// HTTP/1.1 and 1.0 over one connection, request after request, as strict as hyper, which the server in Rust uses.
+namespace server
+
+/// The most a head can have, in bytes and lines, and its first line.
+priv const MOST_HEAD: u64 = 8192 + 4096 * 100
+priv const MOST_HEADERS: u64 = 100
+priv const MOST_TARGET: u64 = 65_534
+/// For TLS, for a head, and between two requests.
+const HEAD_NS: u64 = 10 * SECOND
+/// A reader can take as long as it wants: a film that is paused.
+priv const NEVER: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show)
+enum Framing { Empty, Sized { len: u64 }, Chunked }
+
+/// What a request says before its body.
+@derive(Eq, Show)
+pub struct Head {
+    pub method: str
+    /// The path and its query, as they were sent: a signature covers this.
+    pub target: str
+    pub path: str
+    pub query: Option<str> = .None
+    /// By name, in lower case.
+    headers: Vec<(str, str)> = []
+    is_old: bool = false
+    /// Whether another request may follow on this connection.
+    stays: bool = true
+    body: Framing = .Empty
+    expects: bool = false
+}
+
+/// The first of this name.
+fn Head.get(h: Head, name: str) -> Option<str> {
+    for x in h.headers { if x.0 == name { return .Some(x.1.clone()) } }
+    .None
+}
+
+fn Head.count(h: Head, name: str) -> u64 {
+    let n: u64 = 0
+    for x in h.headers { if x.0 == name { n += 1 } }
+    n
+}
+
+priv fn is_token(b: u8) -> bool { std.text.is_ascii_alnum(b) || b is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' }
+
+/// The parts of a list such as `gzip, chunked`, in lower case.
+priv fn words_of(value: str) -> Vec<str> { [std.text.ascii_lower_str(std.text.trim(p)) for p in value.split(",")] }
+
+fn newline(d: [u8]) -> Option<u64> { std.bytes.find_byte_opt(d, '\n') }
+
+/// Where the head ends, after the empty line.
+fn head_end(d: [u8]) -> Option<u64> {
+    let from: u64 = 0
+    // Empty lines before a request don't count.
+    while from < d.len() && (d[from] == '\n' || d[from] == '\r' && from + 1 < d.len() && d[from + 1] == '\n') { from += if d[from] == '\r' { 2 } else { 1 } }
+    while newline(d[from..]) is .Some(n) {
+        let at = from + n + 1
+        if at < d.len() && d[at] == '\n' { return .Some(at + 1) }
+        if at + 1 < d.len() && d[at] == '\r' && d[at + 1] == '\n' { return .Some(at + 2) }
+        from = at
+    }
+    .None
+}
+
+/// Reads a whole head. Fails with the status to answer.
+struct BadHead { status: u16 }
+
+fn parse_head(d: [u8]) -> Head fails { BadHead } {
+    let bad = BadHead { status: 400 }
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at + (newline(d[at..]) ?? d.len() - at)
+        let to = if end > at && d[end - 1] == '\r' { end - 1 } else { end }
+        if to > at || !lines.is_empty() {
+            // A target is text. In a header, other bytes become U+FFFD: nothing here needs them.
+            if lines.is_empty() && (try std.text.from_utf8_slice(d[at..to])) is .Err(_) { fail bad }
+            lines.push(std.text.from_utf8_lossy(d[at..to]))
+        }
+        for b in d[at..to] { if b < 32 && b != '\t' || b == 127 { fail bad } }
+        at = end + 1
+    }
+    if lines.is_empty() { fail bad }
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0].is_empty() || words[1].is_empty() || lines[0].contains("\t") { fail bad }
+    for b in std.bytes.of_str(words[0]) { if !is_token(b) { fail bad } }
+    let h = Head { method: words[0].clone(), target: "", path: "" }
+    match words[2] {
+        "HTTP/1.1" => {}
+        "HTTP/1.0" => {
+            h.is_old = true
+            h.stays = false
+        }
+        _ => fail bad
+    }
+    if words[1].len() > MOST_TARGET { fail BadHead { status: 414 } }
+    h.aim(words[1])?
+    h.read_headers(lines)?
+    h
+}
+
+/// `/path?query`, `*`, a host alone, which has no path, or the address of a whole page, as a proxy gets it.
+priv fn Head.aim(mut h: Head, text: str) fails { BadHead } {
+    let bad = BadHead { status: 400 }
+    let target = text.clone()
+    if !target.starts_with("/") && target != "*" {
+        let from = scheme_end(text) ?? 0
+        if from > 67 { fail bad }
+        let end = from + (host_end(text[from..]) ?? fail bad)
+        if from == 0 {
+            if end != text.len() { fail bad }
+            return
+        }
+        if end == from { fail bad }
+        target = text[end..].clone()
+    }
+    if (try target.find("#")) is .Ok(at) { target = target[0..at].clone() }
+    let question = target.find("?") ?? target.len()
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b <= 32 || b is '<' | '>' | 127 || (if i < question { b == '`' } else { b == '"' }) { fail bad }
+    }
+    h.path = if question == 0 { "/" } else { target[0..question].clone() }
+    if question < target.len() { h.query = .Some(target[question + 1..].clone()) }
+    h.target = if target.is_empty() { "/" } else { target }
+}
+
+/// Where the host starts after `http://` or another scheme.
+priv fn scheme_end(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ':' { return if text[i..].starts_with("://") { .Some(i + 3) } else { .None } }
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None }
+    }
+    .None
+}
+
+/// Where a host ends, with its user and port. None if it isn't one.
+priv fn host_end(text: str) -> Option<u64> {
+    let (colons, opened, closed, percent, end, at): (u64, bool, bool, bool, u64, Option<u64>) = (0, false, false, false, text.len(), .None)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b is '/' | '?' | '#' {
+            end = i
+            break
+        }
+        match b {
+            '%' => percent = true
+            ':' => {
+                if colons >= 8 { return .None }
+                colons += 1
+            }
+            '[' => {
+                if percent || opened { return .None }
+                opened = true
+            }
+            ']' => {
+                if !opened || closed { return .None }
+                closed = true
+                colons = 0
+                percent = false
+            }
+            '@' => {
+                at = .Some(i)
+                colons = 0
+                percent = false
+            }
+            _ => if !std.text.is_ascii_alnum(b) && !(b is '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | ';' | '=' | '_' | '~') { return .None }
+        }
+    }
+    if text.is_empty() || opened != closed || colons > 1 || percent { return .None }
+    if at is .Some(i) && i + 1 == end { return .None }
+    .Some(end)
+}
+
+priv fn Head.read_headers(mut h: Head, lines: [str]) fails { BadHead } {
+    let bad = BadHead { status: 400 }
+    let (length, sized, chunked, coded, closes): (Option<u64>, bool, bool, bool, bool) = (.None, false, false, false, false)
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        if i > MOST_HEADERS { fail BadHead { status: 431 } }
+        let Result.Ok(colon) = try line.find(":") else { fail bad }
+        if colon == 0 { fail bad }
+        for b in std.bytes.of_str(line)[0..colon] { if !is_token(b) { fail bad } }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = std.text.trim(line[colon + 1..]).clone()
+        match name {
+            "transfer-encoding" => {
+                if h.is_old { fail bad }
+                coded = true
+                let parts = words_of(value)
+                chunked = parts[parts.len() - 1] == "chunked"
+            }
+            "content-length" => {
+                sized = true
+                if !coded {
+                    let n = client.digits(value) ?? fail bad
+                    if (length ?? n) != n || n > std.u64.MAX - 2 { fail bad }
+                    length = .Some(n)
+                }
+            }
+            "connection" => {
+                let parts = words_of(value)
+                if closes || parts.contains("close") {
+                    closes = true
+                    h.stays = false
+                } else if !h.stays { h.stays = parts.contains("keep-alive") }
+            }
+            "expect" => h.expects = std.text.ascii_lower_str(value) == "100-continue"
+            _ => {}
+        }
+        h.headers.push((name, value))
+    }
+    if coded && !chunked { fail bad }
+    if coded && sized { h.stays = false }
+    h.body = if coded { .Chunked } else if (length ?? 0) > 0 { .Sized { len: length ?? 0 } } else { .Empty }
+}
+
+// ---------------------------------------------------------------- answers
+
+/// A part of an open file.
+linear struct FilePart { fd: std.os.Fd, at: u64, left: u64 }
+
+/// An answer. Its body is `body`, or else `file`.
+pub linear struct Reply { status: u16, headers: Vec<(str, str)>, body: Vec<u8>, file: Option<FilePart> }
+
+/// An answer without a body.
+fn Reply.status(status: u16) -> Reply { Reply { status, headers: [], body: [], file: .None } }
+
+/// Adds a header. Names are in lower case.
+fn Reply.header(mut r: Reply, name: str, value: str) { r.headers.push((name.clone(), value.clone())) }
+
+fn Reply.json_text(status: u16, text: str) -> Reply { Reply { status, headers: [("content-type", "application/json")], body: std.bytes.of_str(text), file: .None } }
+
+fn Reply.bytes(status: u16, move body: Vec<u8>) -> Reply { Reply { status, headers: [], body, file: .None } }
+
+fn Reply.json<T: std.Json>(value: T) -> Reply { Reply.json_text(200, std.json.encode(value)) }
+
+@derive(std.Json)
+struct Why { error: str }
+
+/// An error with what an app shows.
+fn Reply.error(status: u16, why: str) -> Reply { Reply.json_text(status, std.json.encode(Why { error: why.clone() })) }
+
+/// The first `left` bytes of a file from `at` on.
+fn Reply.part(status: u16, move fd: std.os.Fd, at: u64, left: u64) -> Reply { Reply { status, headers: [("content-length", "$left")], body: [], file: .Some(FilePart { fd, at, left }) } }
+
+fn Reply.drop(move r: Reply) needs { std.sys.Fs } {
+    let Reply { file, status: _, headers: _, body: _ } = move r
+    if move file is .Some(f) {
+        let FilePart { fd, at: _, left: _ } = move f
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed"
+        408 => "Request Timeout", 409 => "Conflict", 411 => "Length Required", 413 => "Payload Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable", 422 => "Unprocessable Entity", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout", 507 => "Insufficient Storage", _ => "Unknown"
+    }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The year, month and day that comes this many days after 1 January 1970.
+fn date_of(days: i64) -> (i64, u64, u64) {
+    // From 1 March of the year 0, in eras of 400 years.
+    let z = days + 719_468
+    let era = z.div_floor(146_097)
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe.to_i64() + era * 400 + (if month <= 2 { 1 } else { 0 }), month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// `Thu, 31 Dec 2026 15:28:00 GMT`.
+fn http_date(seconds: i64) -> str {
+    let days = seconds.div_floor(86_400)
+    let rest = (seconds - days * 86_400).to_u64()
+    let (year, month, day) = date_of(days)
+    let names: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${names[(days - days.div_floor(7) * 7).to_u64()]}, ${two(day)} ${months[month - 1]} $year ${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)} GMT"
+}
+
+// ---------------------------------------------------------------- a connection
+
+/// `rest` came and wasn't read yet.
+pub linear struct Conn { wire: client.Wire, rest: Vec<u8>, body: Framing = .Empty, expects: bool = false }
+
+fn Conn.close(move c: Conn) needs { client.Native, std.sys.Net } {
+    let Conn { wire, .. } = move c
+    client.Wire.close(move wire)
+}
+
+/// More of the connection into `rest`. False at its end, or when it takes too long.
+priv fn Conn.more(mut c: Conn, until: u64) -> bool needs { client.Native, std.sys.Net, std.sys.Poll } { (try c.wire.read(mut c.rest, until)) is .Ok(true) }
+
+/// The next request. None when there is no other, after an answer if what came is no request.
+fn Conn.next(mut c: Conn) -> Option<Head> needs { World } {
+    let until = std.sync.wait_clock_ns() + HEAD_NS
+    while true {
+        if head_end(c.rest) is .Some(end) && end <= MOST_HEAD {
+            match try parse_head(c.rest[0..end]) {
+                .Ok(h) => {
+                    c.rest = c.rest[end..].to_vec()
+                    c.body = h.body
+                    c.expects = h.expects && !h.is_old
+                    return .Some(h)
+                }
+                .Err(BadHead { status }) => {
+                    // Who starts with HTTP/2 gets no answer.
+                    if !(std.bytes.starts_with(c.rest, std.bytes.of_str("PRI * HTTP/2.0\r\n"))) { c.refuse(status) }
+                    return .None
+                }
+            }
+        }
+        if c.rest.len() >= MOST_HEAD {
+            c.refuse(431)
+            return .None
+        }
+        if !c.more(until) { return .None }
+    }
+    .None
+}
+
+priv fn Conn.refuse(mut c: Conn, status: u16) needs { World } {
+    let r = Reply.status(status)
+    let _ = c.send(Head { method: "GET", target: "", path: "", stays: false }, move r)
+}
+
+@derive(Copy, Eq, Show)
+enum BadBody { TooLarge, TooSlow }
+
+/// The body of the request that `next` gave.
+fn Conn.read_body(mut c: Conn, most: u64, until: u64) -> Vec<u8> needs { World } fails { BadBody } {
+    if c.body is .Sized { len } && len > most { fail .TooLarge }
+    if c.body is .Empty { return [] }
+    if c.expects {
+        c.expects = false
+        let _ = try c.wire.write("HTTP/1.1 100 Continue\r\n\r\n", until)
+    }
+    if c.body is .Sized { len } {
+        while c.rest.len() < len { c.need(until)? }
+        let out = c.rest[0..len].to_vec()
+        c.rest = c.rest[len..].to_vec()
+        c.body = .Empty
+        return out
+    }
+    let out: Vec<u8> = []
+    while true {
+        let line = c.line(until)?
+        let size = hex(line[0..(line.find(";") ?? line.len())]) ?? fail .TooLarge
+        if size == 0 { break }
+        let left = most - out.len()
+        while c.rest.len() < std.num.min(size + 2, left + 1) { c.need(until)? }
+        if size > left { fail .TooLarge }
+        if c.rest[size] != '\r' || c.rest[size + 1] != '\n' { fail .TooLarge }
+        out.push_bytes(c.rest[0..size])
+        c.rest = c.rest[size + 2..].to_vec()
+    }
+    // What can follow the last piece counts for nothing.
+    for _ in 0..MOST_HEADERS {
+        if c.line(until)?.is_empty() {
+            c.body = .Empty
+            return out
+        }
+    }
+    fail .TooLarge
+}
+
+priv fn Conn.need(mut c: Conn, until: u64) needs { World } fails { BadBody } {
+    if !c.more(until) { if std.sync.wait_clock_ns() >= until { fail .TooSlow } else { fail .TooLarge } }
+}
+
+/// A line of the frame of a body, without its end.
+priv fn Conn.line(mut c: Conn, until: u64) -> str needs { World } fails { BadBody } {
+    while true {
+        if newline(c.rest) is .Some(at) {
+            if at == 0 || c.rest[at - 1] != '\r' { fail .TooLarge }
+            let text = std.text.from_utf8_lossy(c.rest[0..at - 1])
+            c.rest = c.rest[at + 1..].to_vec()
+            return text
+        }
+        if c.rest.len() > 16_384 { fail .TooLarge }
+        c.need(until)?
+    }
+    ""
+}
+
+fn hex(text: str) -> Option<u64> {
+    let t = std.text.trim(text)
+    if t.is_empty() || t.len() > 15 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(t) {
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        n = n << 4 | (if std.text.is_ascii_digit(b) { b - '0' } else { (b | 32) - 'a' + 10 }).to_u64()
+    }
+    .Some(n)
+}
+
+/// Answers a request. True if the next one can come.
+fn Conn.send(mut c: Conn, h: Head, move r: Reply) -> bool needs { World } {
+    let has_body = h.method != "HEAD" && r.status != 204
+    let head = "HTTP/1.${if h.is_old { 0u64 } else { 1 }} ${r.status} ${reason(r.status)}\r\n"
+    let sized = false
+    for x in r.headers {
+        if x.0 == "content-length" { sized = true }
+        head.push("${x.0}: ${x.1}\r\n")
+    }
+    if !h.stays && !h.is_old { head.push("connection: close\r\n") }
+    if h.stays && h.is_old { head.push("connection: keep-alive\r\n") }
+    if !sized && r.status != 204 && (has_body || !r.body.is_empty()) { head.push("content-length: ${r.body.len()}\r\n") }
+    head.push("date: ${http_date(unix_now())}\r\n\r\n")
+    let out = std.bytes.of_str(head)
+    if has_body { out.push_bytes(r.body) }
+    let whole: Option<()> = try c.wire.write(out, NEVER)
+    let ok = whole.is_some()
+    let Reply { file, status: _, headers: _, body: _ } = move r
+    if move file is .Some(f) {
+        if ok && has_body { ok = c.send_file(mut f) }
+        let FilePart { fd, at: _, left: _ } = move f
+        std.sys.Fs.close_quiet(move fd)
+    }
+    // Who gets less than was said must not take it for all: no word of goodbye.
+    if !ok { return false }
+    if !(c.body is .Empty) { c.drain() }
+    if h.stays && c.body is .Empty { return true }
+    c.wire.end(std.sync.wait_clock_ns() + SECOND)
+    false
+}
+
+priv fn Conn.send_file(mut c: Conn, mut f: FilePart) -> bool needs { World } {
+    let piece = std.bytes.Bytes.with_capacity(65_536)
+    while f.left > 0 {
+        piece.clear()
+        let Result.Ok(n) = try std.sys.Fs.read_at(f.fd, f.at, std.num.min<u64>(f.left, 65_536), mut piece) else { return false }
+        if n == 0 { return false }
+        if (try c.wire.write(piece.view_of(), NEVER)).is_err() { return false }
+        f.at += n
+        f.left -= n
+    }
+    true
+}
+
+/// Reads on for a moment after an answer that didn't wait for the body: closing with something unread would take the
+/// answer back on its way.
+priv fn Conn.drain(mut c: Conn) needs { World } {
+    let until = std.sync.wait_clock_ns() + SECOND / 2
+    if (try c.read_body(1 << 20, until)) is .Err(_) {
+        let seen: u64 = 0
+        while seen < 16 << 20 {
+            seen += c.rest.len()
+            c.rest.clear()
+            if !c.more(until) { break }
+        }
+    }
+}

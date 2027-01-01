@@ -1,0 +1,54 @@
+/// The files of the web app (`flicks serve --web <folder>`), without a signature at `/`, so that what the app asks comes
+/// from the same place. Only a `GET` without a signature, for a file that is in the folder.
+namespace server
+
+/// Its own code, and films, pictures and signed requests from the servers it is paired with.
+priv const POLICY: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: http:; img-src 'self' blob: data: https: http:; media-src 'self' blob: https: http:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+
+priv const MOST_PAGE: u64 = 64 * 1024 * 1024
+
+/// The real path of the folder given to `--web`.
+fn check_web(dir: str, p: Places) -> str needs { std.sys.Fs } fails { Error } {
+    let found = try { p.check(dir)? } catch { why => fail other("--web: ${why.message()}") }
+    if find_web(found, "/") is .None { fail other("--web: $found has no index.html") }
+    found
+}
+
+/// The file that a path names. Each part has letters, digits, `-`, `_` and `.` only, and doesn't start with a dot. Links
+/// are none, at any place.
+fn find_web(dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .None }
+    let asked = if path == "/" { "index.html" } else { path[1..].clone() }
+    if asked.len() > 256 { return .None }
+    let file = dir.clone()
+    let parts = asked.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.starts_with(".") { return .None }
+        for b in std.bytes.of_str(part) { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return .None } }
+        file.push("/$part")
+        let Result.Ok(s) = try std.sys.Fs.lstat(file) else { return .None }
+        if s.kind == .Symlink || i + 1 == parts.len() && (s.kind != .File || s.len > MOST_PAGE) { return .None }
+    }
+    .Some(file)
+}
+
+/// It is asked again each time, so that a new app shows at the next visit.
+fn serve_web(file: str) -> Reply needs { std.sys.Fs } {
+    let Result.Ok(data) = try std.sys.Fs.read(file) else { return Reply.status(404) }
+    let ending = file[(std.text.rfind(file, "/") ?? 0)..]
+    let kind = match ending[(std.text.rfind(ending, ".") ?? 0)..] {
+        ".html" => "text/html; charset=utf-8"
+        ".js" => "text/javascript"
+        ".wasm" => "application/wasm"
+        ".css" => "text/css"
+        ".json" => "application/json"
+        ".png" => "image/png"
+        ".svg" => "image/svg+xml"
+        _ => "application/octet-stream"
+    }
+    let r = Reply.status(200)
+    r.body = data
+    for (name, value) in [("content-type", kind), ("cache-control", "no-cache"), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("content-security-policy", POLICY)] { r.header(name, value) }
+    move r
+}

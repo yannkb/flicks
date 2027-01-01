@@ -1,0 +1,112 @@
+/// What an admin can ask: who may use the server, and its folders.
+namespace server
+
+@derive(std.Json)
+pub struct Status {
+    pub version: str
+    pub port: u16
+    pub users: i64
+    pub devices: i64
+    pub folders: i64
+    /// Seconds left of the invitation that is open.
+    pub pairing: Option<u64>
+}
+
+@derive(std.Json)
+pub struct AddFolder { pub path: str }
+
+@derive(std.Json)
+pub struct AddUser { pub name: str, pub admin: bool }
+
+/// Invites a device of a user, who is made if there is none.
+@derive(std.Json)
+pub struct Invite {
+    pub user: str
+    pub admin: bool
+    /// More `host:port` for the link, such as a tunnel, before those found here.
+    pub addrs: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Invitation { pub link: str, pub expires_in: u64 }
+
+@derive(std.Json)
+priv struct FolderShown { id: i64, name: str, path: str }
+
+/// The last part of a path, or nothing for `/`.
+fn name_of(path: str) -> str { path[(if (try std.text.rfind(path, "/")) is .Ok(at) { at + 1 } else { 0 })..].clone() }
+
+priv fn read<T: std.Json>(body: [u8]) -> Option<T> {
+    let got: Option<T> = try std.json.decode_bytes<T>(body)
+    got
+}
+
+/// A whole number, as Rust reads it: with a sign, if it likes.
+fn whole(text: str) -> Option<i64> {
+    let bare = if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    let n = client.digits(bare)?
+    if text.starts_with("-") { if n <= 1 << 63 { .Some(0i64.wrapping_sub(n.cast_signed())) } else { .None } } else if n < 1 << 63 { .Some(n.to_i64()) } else { .None }
+}
+
+fn State.admin(s: State, h: Head, path: str, body: [u8]) -> Reply needs { World } fails { library.Error } {
+    if path == "uploads" || path.starts_with("uploads/") { return s.upload(h, path, body)? }
+    if path.starts_with("items/") || path == "tmdb/search" { return s.manage(h, path, body)? }
+    match "${h.method} $path" {
+        "GET status" => {
+            let (users, devices, folders) = s.db.with { mut db => (count(mut db, "users")?, count(mut db, "devices")?, count(mut db, "folders")?) }
+            let left: Option<u64> = s.pairing.with { mut w => if w is .Some(w) && w.is_open() && w.taken is .None { .Some((w.until - now_ns()) / SECOND) } else { .None } }
+            Reply.json(Status { version: VERSION, port: s.port, users, devices, folders, pairing: left })
+        }
+        "GET folders" => {
+            let all = s.db.with { mut db => folders(mut db)? }
+            Reply.json([FolderShown { id: f.id, name: name_of(f.path), path: f.path.clone() } for f in all])
+        }
+        "POST folders" => {
+            let .Some(asked) = read<AddFolder>(body) else { return Reply.status(400) }
+            match try s.places.check(asked.path) {
+                .Err(why) => Reply.error(403, why.message())
+                .Ok(path) => match (s.db.with { mut db => add_folder(mut db, path)? }) {
+                    .Some(f) => {
+                        s.changed()
+                        Reply.json(f)
+                    }
+                    .None => Reply.error(409, "that folder is already added")
+                }
+            }
+        }
+        "GET users" => Reply.json(s.db.with { mut db => users(mut db)? })
+        "POST users" => {
+            let .Some(asked) = read<AddUser>(body) else { return Reply.status(400) }
+            if !client.valid_name(asked.name) { return Reply.error(400, "not a valid user name") }
+            match (s.db.with { mut db => add_user(mut db, asked.name, asked.admin)? }) {
+                .Some(u) => Reply.json(u)
+                .None => Reply.error(409, "that user already exists")
+            }
+        }
+        "POST pair" => {
+            let .Some(asked) = read<Invite>(body) else { return Reply.status(400) }
+            if !client.valid_name(asked.user) { return Reply.error(400, "not a valid user name") }
+            if asked.addrs.len() > MAX_EXTRA_ADDRS || (asked.addrs.any { a => !client.valid_addr(a) }) { return Reply.error(400, "addresses must be host:port, at most 16") }
+            let user = s.db.with { mut db => ensure_user(mut db, asked.user, asked.admin)? }
+            let Result.Ok(w) = try Window.new(user) else { return Reply.status(500) }
+            // What was given is tried first.
+            let addrs = asked.addrs.clone()
+            addrs.append_move(addresses(s.port))
+            let link = pair_link(s.public.bytes(), w.code, addrs)
+            s.pairing.with { mut slot => slot = .Some(w) }
+            Reply.json(Invitation { link, expires_in: WINDOW_NS / SECOND })
+        }
+        "GET devices" => Reply.json(s.db.with { mut db => devices(mut db)? })
+        _ => {
+            if h.method != "DELETE" { return Reply.status(404) }
+            let at = path.find("/") ?? path.len()
+            let table = path[0..at]
+            let .Some(id) = whole(path[std.num.min(at + 1, path.len())..]) else { return Reply.status(404) }
+            if table != "devices" && table != "folders" { return Reply.status(404) }
+            if (s.db.with { mut db => remove(mut db, table, id)? }) {
+                s.changed()
+                Reply.status(204)
+            } else { Reply.error(404, "no such id") }
+        }
+    }
+}

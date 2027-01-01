@@ -1,0 +1,258 @@
+/// The server: what it keeps, and who answers what. Two routes answer without a signature, both behind one limit:
+/// `GET /info?probe=` and, only while someone is invited, `POST /pair/redeem`. So do the files of the web app. All others
+/// are signed: those of an admin under `/admin/`, then the library.
+namespace server
+
+pub const PORT: u16 = 7686
+pub const KEY_FILE: str = "server.key"
+pub const DB_FILE: str = "flicks.db"
+const VERSION: str = "0.0.0"
+/// The largest body, but for the pieces of an upload.
+priv const MOST_BODY: u64 = 64 * 1024
+/// How many requests without a signature can come at once, and then in a second.
+priv const BURST: u64 = 20
+priv const PER_SECOND: u64 = 10
+
+/// What is left for requests without a signature, in billionths.
+struct Limiter { left: u64, at: u64 }
+
+fn Limiter.new() -> Limiter { Limiter { left: BURST * SECOND, at: std.sync.wait_clock_ns() } }
+
+fn Limiter.allow(mut l: Limiter, now: u64) -> bool {
+    l.left = std.num.min<u64>(l.left + now.saturating_sub(l.at) * PER_SECOND, BURST * SECOND)
+    l.at = now
+    if l.left < SECOND { return false }
+    l.left -= SECOND
+    true
+}
+
+pub struct State {
+    key: client.SecretKey
+    public: client.PublicKey
+    places: Places
+    /// What apps call this server.
+    name: str
+    port: u16
+    /// The folder of the web app.
+    web: Option<str>
+    db: std.sync.Mutex<bsqlite.Database>
+    nonces: std.sync.Mutex<Nonces>
+    pairing: std.sync.Mutex<Option<Window>>
+    limiter: std.sync.Mutex<Limiter>
+    /// How many pieces of uploads are being read.
+    pieces: std.sync.Atomic<u32>
+    /// The folders, or what is known of a film, changed.
+    changes: std.sync.Atomic<bool>
+    /// Everything has to end.
+    stopped: std.sync.Atomic<bool>
+    tmdb: Option<metadata.Tmdb>
+    uploads: Uploads
+    hls: hls.Slots
+    /// This program, which takes the pictures too.
+    program: str
+}
+
+/// Loads the data folder, its key and its database, or makes them.
+pub fn State.open(data_dir: str, port: u16, move name: Option<str>, move web: Option<str>) -> State needs { World, std.sys.Env } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+        // It may be there with other rights.
+        let failed = client.Native.make_private(std.bytes.of_str(data_dir))
+        if failed != 0 { fail std.sys.io_of(failed, data_dir) }
+    } catch { why => fail .Io { why } }
+    let key = try { client.load_or_create_key("$data_dir/$KEY_FILE")? } catch { why => fail .Client { why } }
+    let db = open_db("$data_dir/$DB_FILE")?
+    State {
+        key
+        public: key.public()
+        places: places(data_dir)
+        name: name ?? machine_name()
+        port
+        web
+        db: std.sync.Mutex.new(move db)
+        nonces: std.sync.Mutex.new(Nonces.new())
+        pairing: std.sync.Mutex.new(.None)
+        limiter: std.sync.Mutex.new(Limiter.new())
+        pieces: std.sync.Atomic.new(0u32)
+        changes: std.sync.Atomic.new(true)
+        stopped: std.sync.Atomic.new(false)
+        tmdb: metadata.Tmdb.from_env()
+        uploads: Uploads.new()
+        hls: hls.Slots.new()
+        program: try { std.sys.Process.self_path()? } catch { _ => "" }
+    }
+}
+
+pub fn State.close(move s: State) needs { System, std.sys.Fs, std.sys.Stdio } {
+    let State { db, nonces, pairing, limiter, uploads, hls: slots, .. } = move s
+    hls.Slots.close(move slots)
+    Uploads.close(move uploads)
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
+    let _ = std.sync.Mutex.into_inner(move nonces)
+    let _ = std.sync.Mutex.into_inner(move pairing)
+    let _ = std.sync.Mutex.into_inner(move limiter)
+}
+
+fn State.db_path(s: State) -> str { "${s.places.data_dir}/$DB_FILE" }
+
+/// Ends `run`, within a moment.
+pub fn State.stop(s: State) { s.stopped.store(true, .Release) }
+
+fn State.stops(s: State) -> bool { s.stopped.load(.Acquire) }
+
+fn State.allows(s: State) -> bool { s.limiter.with { mut l => l.allow(std.sync.wait_clock_ns()) } }
+
+fn now_ns() -> u64 { std.sync.wait_clock_ns() }
+
+/// Answers the requests of one connection.
+fn State.serve(s: State, chain: [u8], move fd: std.os.Fd) needs { World } {
+    let wire: Option<client.Wire> = try client.Wire.accept(move fd, s.key, chain, now_ns() + HEAD_NS)
+    let .Some(wire) = move wire else { return }
+    let c = Conn { wire, rest: [] }
+    defer Conn.close(move c)
+    while c.next() is .Some(h) {
+        let r = s.answer(h, mut c)
+        if !c.send(h, move r) { return }
+    }
+}
+
+fn State.answer(s: State, h: Head, mut c: Conn) -> Reply needs { World } {
+    let r = if h.method == "OPTIONS" {
+        let r = Reply.status(204)
+        r.header("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        r.header("access-control-allow-headers", "Authorization, Content-Type, Range")
+        r.header("access-control-max-age", "86400")
+        move r
+    } else { s.dispatch(h, mut c) }
+    r.header("access-control-allow-origin", "*")
+    r.header("access-control-expose-headers", "Content-Range, Content-Length, Accept-Ranges")
+    move r
+}
+
+fn State.dispatch(s: State, h: Head, mut c: Conn) -> Reply needs { World } {
+    if move hls.answer_token(s, h) is .Some(r) { return move r }
+    if h.method == "GET" && h.path == "/info" { return if s.allows() { s.info(h.query ?? "") } else { Reply.status(429) } }
+    if h.method == "GET" && h.get("authorization") is .None && s.web is .Some(dir) && find_web(dir, h.path) is .Some(file) { return if s.allows() { serve_web(file) } else { Reply.status(429) } }
+    // While nobody is invited, this route is like any other: it wants a signature.
+    if h.method == "POST" && h.path == "/pair/redeem" && s.pairing.with({ mut w => w is .Some(w) && w.is_open() }) {
+        if !s.allows() { return Reply.status(429) }
+        return match try c.read_body(MOST_BODY, now_ns() + HEAD_NS) {
+            .Ok(body) => s.redeem(body)
+            .Err(why) => Reply.status(body_status(why))
+        }
+    }
+    let piece = is_piece(h)
+    if piece && s.pieces.fetch_add(1, .AcqRel) >= MOST_PIECES {
+        let _ = s.pieces.fetch_sub(1, .AcqRel)
+        return Reply.status(429)
+    }
+    defer { if piece { let _ = s.pieces.fetch_sub(1, .AcqRel) } }
+    match try s.authenticate(h, mut c) {
+        .Ok((caller, body)) => s.route(caller, h, body)
+        .Err(Refused { status }) => Reply.status(status)
+    }
+}
+
+priv fn body_status(why: BadBody) -> u16 { match why { .TooLarge => 413, .TooSlow => 408 } }
+
+/// How many pieces of uploads are in memory at once, and the largest.
+priv const MOST_PIECES: u32 = 8
+const MOST_PIECE: u64 = 4 * 1024 * 1024
+
+priv fn is_piece(h: Head) -> bool { h.method == "PUT" && h.path.starts_with("/admin/uploads/") && h.path.len() > 15 && !h.path[15..].contains("/") }
+
+// ---------------------------------------------------------------- without a signature
+
+@derive(std.Json)
+struct Info { key: str, name: str, signature: str, version: str }
+
+/// Proves who this server is: it signs a number that the app made.
+fn State.info(s: State, query: str) -> Reply needs { client.Native } {
+    let probe: Option<Vec<u8>> = .None
+    for part in query.split("&") {
+        if part.starts_with("probe=") {
+            probe = client.decode(part[6..], 64)
+            break
+        }
+    }
+    let .Some(probe) = probe else { return Reply.status(400) }
+    if probe.len() < 16 { return Reply.status(400) }
+    let m = client.Message.new("flicks-info-v1")
+    m.field(probe)
+    m.field(s.name)
+    let Result.Ok(signature) = try s.key.sign(m.bytes()) else { return Reply.status(500) }
+    Reply.json(Info { key: s.public.text(), name: s.name.clone(), signature: client.encode(signature), version: VERSION })
+}
+
+/// Takes in the device that shows it knows the code.
+fn State.redeem(s: State, body: [u8]) -> Reply needs { World } {
+    s.pairing.with { mut w => s.redeem_at(mut w, body) }
+}
+
+priv fn State.redeem_at(s: State, mut slot: Option<Window>, body: [u8]) -> Reply needs { World } {
+    let .Some(w) = slot else { return Reply.status(401) }
+    if !w.is_open() { return Reply.status(401) }
+    let p = match try check_pairing(s.public.bytes(), w.code, body) {
+        .Ok(p) => p
+        .Err(.Malformed) => return Reply.status(400)
+        .Err(.Forbidden) => return Reply.status(403)
+    }
+    if w.taken is .Some(t) { return if t.0 == p.key.bytes().to_vec() { Reply.json_text(200, t.1) } else { Reply.error(409, "this pairing code was already used") } }
+    let added: Option<()> = try { .Some(s.db.with { mut db => add_device(mut db, w.user.id, p.key.bytes(), p.name)? }) } catch { _ => .None }
+    if added is .None { return Reply.status(500) }
+    let Result.Ok(signature) = try s.key.sign(client.PairReply.message(p.transcript, w.user.name, w.user.admin).bytes()) else { return Reply.status(500) }
+    let said = std.json.encode(client.PairReply { user: w.user.name.clone(), admin: w.user.admin, signature: client.encode(signature) })
+    let taken = w.clone()
+    taken.taken = .Some((p.key.bytes().to_vec(), said.clone()))
+    slot = .Some(taken)
+    Reply.json_text(200, said)
+}
+
+// ---------------------------------------------------------------- with one
+
+/// Who signed. Without a device and a user it is the server's own key: the command line here.
+@derive(Copy, Eq, Show)
+pub struct Caller { user: Option<i64>, admin: bool, device: Option<i64> = .None }
+
+priv struct Refused { status: u16 }
+
+/// Checks a signed request, what is cheap first. The body is read only for a device that is known.
+priv fn State.authenticate(s: State, h: Head, mut c: Conn) -> (Caller, Vec<u8>) needs { World } fails { Refused } {
+    let no = Refused { status: 401 }
+    if h.count("authorization") > 1 || h.count("range") > 1 { fail Refused { status: 400 } }
+    let .Some(signed) = parse_signed(h.get("authorization") ?? "") else { fail no }
+    if !is_fresh(signed.timestamp, unix_now().to_u64()) { fail no }
+    if s.nonces.with({ mut n => n.refuses(signed.nonce, now_ns()) }) is .Some(why) { fail Refused { status: nonce_status(why) } }
+    let .Some(device) = client.PublicKey.from_bytes(signed.key) else { fail no }
+    let caller = Caller { user: .None, admin: true }
+    if signed.key != s.public.bytes().to_vec() {
+        let found = try { s.db.with { mut db => device_owner(mut db, signed.key)? } } catch { _ => fail Refused { status: 500 } }
+        let .Some(owner) = found else { fail no }
+        caller = Caller { user: .Some(owner.user), admin: owner.admin, device: .Some(owner.device) }
+    }
+    let (most, within) = if is_piece(h) { (MOST_PIECE, 60 * SECOND) } else { (MOST_BODY, HEAD_NS) }
+    let body = try { c.read_body(most, now_ns() + within)? } catch { why => fail Refused { status: body_status(why) } }
+    let message = client.request_message(s.public.bytes(), h.method, h.target, h.get("range") ?? "", body, signed.timestamp, signed.nonce)
+    if !device.verify(message.bytes(), signed.signature) { fail no }
+    if s.nonces.with({ mut n => n.take(signed.nonce, now_ns()) }) is .Some(why) { fail Refused { status: nonce_status(why) } }
+    (caller, body)
+}
+
+priv fn nonce_status(why: NonceRefusal) -> u16 { match why { .Replayed => 401, .Full => 503 } }
+
+fn State.route(s: State, caller: Caller, h: Head, body: [u8]) -> Reply needs { World } {
+    if h.path.starts_with("/admin/") {
+        if !caller.admin { return Reply.status(403) }
+        return match move try s.admin(h, h.path[7..], body) {
+            .Ok(r) => move r
+            .Err(_) => Reply.status(500)
+        }
+    }
+    match move try s.catalog(caller, h, body) {
+        .Ok(r) => move r
+        .Err(why) => {
+            std.sys.Stdio.eprintln("catalog: ${why.message()}")
+            Reply.status(500)
+        }
+    }
+}

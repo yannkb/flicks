@@ -1,0 +1,212 @@
+/// A film in MP4 with its table at once, not in fragments. Samples keep their times, which the file has for each.
+namespace server.hls
+
+struct Mp4 { film: container.mp4.Film, video: u64 }
+
+priv const MOST_HEADER: u64 = 32 << 20
+/// A day with 48 pictures a second, and sound.
+priv const MOST_IN_FILM: u64 = 8 << 20
+/// How much sound is read on each side of what is encoded, in microseconds.
+priv const PAD_US: i64 = 200_000
+
+fn Mp4.open() -> Mp4 needs { container.Source } fails { No } {
+    let film = container.mp4.open_limited(container.mp4.Limits { header: MOST_HEADER, samples: MOST_IN_FILM }) ?? fail BAD
+    if film.tracks.len() > 32 { fail BAD }
+    // The first one is in the tables.
+    let .Some(video) = film.tracks.find_index({ t => t.kind == .Video }) else { fail BAD }
+    let t = film.tracks[video]
+    if !t.enabled || t.entries.is_empty() || !(t.entries[0].codec is .Avc(_) || t.entries[0].codec is .Hevc(_)) || t.turns() != .Some(0) { fail BAD }
+    Mp4 { film, video }
+}
+
+/// The pictures, then the sound that can be streamed. Other languages are mostly off in the file, and come last.
+fn Mp4.tracks(m: Mp4) -> Vec<Track> needs { container.Source } fails { No } {
+    let .Some(video) = m.track(m.video)? else { fail BAD }
+    let out = [video]
+    for on in [true, false] {
+        for i in 0..m.film.tracks.len() {
+            let t = m.film.tracks[i]
+            if t.kind == .Audio && t.enabled == on && (try m.track(i)) is .Ok(.Some(x)) { out.push(x) }
+        }
+    }
+    out
+}
+
+priv fn Mp4.track(m: Mp4, index: u64) -> Option<Track> needs { container.Source } fails { No } {
+    let t = m.film.tracks[index]
+    let .Some(first) = t.samples.get(0) else { fail BAD }
+    if t.entries.is_empty() || t.timescale == 0 || first.duration == 0 { fail BAD }
+    let _ = m.edit_end(t)?
+    let given = t.entries[0]
+    let video = t.kind == .Video
+    let entry: container.mp4.Entry = match given.codec {
+        .Avc(_) | .Hevc(_) if video => given.clone()
+        .Aac(c) if !video => {
+            let (kind, rate, _) = container.mp4.read_asc(c.config) ?? fail BAD
+            if kind != 2 || rate == 0 || c.config.len() < 2 || c.config[1] & 4 != 0 { return .None }
+            let .Some(a) = given.audio else { fail BAD }
+            container.mp4.Entry.aac(c.config.clone(), a.channels, rate)
+        }
+        .Ac3 { .. } | .Eac3 { .. } if !video => {
+            let enhanced = given.codec is .Eac3 { .. }
+            // A frame has 4 KiB at most.
+            if first.size > 65_536 { fail BAD }
+            let data = m.film.read_sample(index, 0) ?? fail BAD
+            let Result.Ok((codec, rate, _)) = try container.mp4.cmaf.dolby(data, enhanced) else { return .None }
+            let .Some(a) = given.audio else { fail BAD }
+            container.mp4.Entry.of_audio(container.mp4.FourCc.of(if enhanced { "ec-3" } else { "ac-3" }), codec, a.channels, rate.to_f64(), 16)
+        }
+        _ => return .None
+    }
+    let out = Track.of(index, container.mp4.TrackPlan { entry, timescale: t.timescale, language: t.language.clone() }, first.duration)?
+    if video {
+        // One that starts later than its first picture would hide what the tables say is at zero.
+        let starts = t.samples.starts()
+        if starts.is_empty() || shown_at(t, starts[0].to_u64())? < 0 { fail BAD }
+        if m.decode_delay(index)? > 16 * first.duration.to_u64() { fail BAD }
+    }
+    .Some(out)
+}
+
+/// When a sample shows, after the edit list.
+priv fn shown_at(t: container.mp4.Track, index: u64) -> i64 fails { No } {
+    let .Some(s) = t.samples.get(index) else { fail BAD }
+    s.pts.saturating_add(t.edit_offset)
+}
+
+/// How much later all has to be so that the first sample isn't decoded before zero.
+fn Mp4.decode_delay(m: Mp4, index: u64) -> u64 fails { No } {
+    let t = m.film.tracks[index]
+    let .Some(s) = t.samples.get(0) else { fail BAD }
+    let dts = s.dts.checked_add(t.edit_offset) ?? fail BAD
+    if dts < 0 { dts.unsigned_abs() } else { 0 }
+}
+
+/// The samples of a track from `start` to `end`, as `Mkv.packets` has them.
+fn Mp4.packets(m: Mp4, track: Track, start: u64, end: u64, padded: bool, until: u64) -> Vec<Packet> needs { container.Source } fails { No } {
+    let t = m.film.tracks[track.index]
+    if end <= start { fail BAD }
+    let count = t.samples.len()
+    let (from, to) = if track.video { pictures_between(t, start, end, if padded { .Some(track.depth) } else { .None })? } else {
+        let (low, high) = (start.to_i64() * 1000 - if padded { PAD_US } else { 0 }, end.to_i64() * 1000 + if padded { PAD_US } else { 0 })
+        if m.edit_end(t)? is .Some(e) { high = std.num.min<i64>(high, micros(e, t.timescale)?) }
+        let a = first_from(count) { i => micros(shown_at(t, i)?, t.timescale)? < low }?
+        let b = first_from(count) { i => micros(shown_at(t, i)?, t.timescale)? < high }?
+        (a, std.num.max<u64>(a, b))
+    }
+    if to - from > container.mp4.cmaf.MOST_SAMPLES { fail BAD }
+    let held: u64 = 0
+    let out: Vec<Packet> = Vec.with_capacity(to - from)
+    for i in from..to {
+        on_time(until)?
+        let .Some(s) = t.samples.get(i) else { fail BAD }
+        held += s.size.to_u64()
+        if s.size > 16 << 20 || held > container.mp4.cmaf.MOST_SEGMENT { fail BAD }
+        // Another one would need another start.
+        if s.entry == 0 || s.entry.to_u64() > t.entries.len() || s.entry != 1 && t.entries[s.entry.to_u64() - 1] != t.entries[0] { fail BAD }
+        let (dts, pts) = (s.dts.checked_add(t.edit_offset) ?? fail BAD, s.pts.checked_add(t.edit_offset) ?? fail BAD)
+        if !track.video && pts != dts { fail BAD }
+        let data = m.film.read_sample(track.index, i) ?? fail BAD
+        match track.plan.entry.codec {
+            .Avc(c) => check_avc(c, data)?
+            .Hevc(c) => data = container.mp4.cmaf.strip_sets(c, data) ?? fail BAD
+            .Ac3 { .. } | .Eac3 { .. } => if (container.mp4.cmaf.dolby(data, track.plan.entry.codec is .Eac3 { .. }) ?? fail BAD).0 != track.plan.entry.codec { fail BAD }
+            _ => {}
+        }
+        out.push(Packet { data, pts_us: micros(pts, t.timescale)?, is_sync: s.is_sync, duration: if s.duration == 0 { track.duration } else { s.duration }, times: .Some((dts, pts)) })
+    }
+    out
+}
+
+/// Which samples: from the place to start from at `start` to the next one at `end` or later. With `depth`, also those
+/// after that one that show before it.
+priv fn pictures_between(t: container.mp4.Track, start: u64, end: u64, depth: Option<u32>) -> (u64, u64) fails { No } {
+    let count = t.samples.len()
+    let starts = t.samples.starts()
+    let a = first_from(starts.len()) { k => start_ms(t, starts[k])? < start }?
+    if a == starts.len() { fail MISSING }
+    if start > 0 && start_ms(t, starts[a])? != start { fail BAD }
+    let b = first_from(starts.len()) { k => start_ms(t, starts[k])? < end }?
+    let stop = if b < starts.len() { starts[b].to_u64() } else { count }
+    let from = starts[a].to_u64()
+    let to = std.num.max<u64>(stop, from)
+    if depth is .Some(most) && stop < count {
+        let key = shown_at(t, stop)?
+        let late: u32 = 0
+        for i in stop..count {
+            if i - stop >= container.mp4.cmaf.MOST_SAMPLES { fail BAD }
+            if shown_at(t, i)? < key { to = i + 1 } else {
+                late += 1
+                if late > most { break }
+            }
+        }
+    }
+    (from, to)
+}
+
+/// When a place to start from shows, as the tables have it.
+priv fn start_ms(t: container.mp4.Track, sample: u32) -> u64 fails { No } {
+    let pts = shown_at(t, sample.to_u64())?
+    (if pts < 0 { 0u64 } else { pts.to_u64() }).saturating_mul(1000) / t.timescale.to_u64()
+}
+
+/// Where the edit list ends the track, if it does. It may start later and then play one piece at its speed, nothing else.
+priv fn Mp4.edit_end(m: Mp4, t: container.mp4.Track) -> Option<i64> fails { No } {
+    if t.edits.is_empty() { return .None }
+    let empty: u64 = 0
+    let end: Option<u64> = .None
+    let media = false
+    for e in t.edits {
+        if media { fail BAD }
+        if e.start == -1 {
+            empty = empty.checked_add(e.duration) ?? fail BAD
+            continue
+        }
+        if e.rate != 0x1_0000 || e.start < 0 { fail BAD }
+        media = true
+        if e.duration > 0 { end = .Some(empty.checked_add(e.duration) ?? fail BAD) }
+    }
+    if !media || m.film.timescale == 0 { fail BAD }
+    let .Some(e) = end else { return .None }
+    let ticks = scale(e, t.timescale, m.film.timescale)?
+    if ticks >= 1 << 63 { fail BAD }
+    .Some(ticks.to_i64())
+}
+
+/// Ticks in microseconds, rounded down.
+priv fn micros(ticks: i64, timescale: u32) -> i64 fails { No } {
+    let w = ticks.unsigned_abs().mul_wide(1_000_000)
+    let (n, rest) = std.u64.div_rem_wide(w, timescale.to_u64()) ?? fail BAD
+    if n >= 1 << 63 { fail BAD }
+    if ticks >= 0 { n.to_i64() } else { 0 - n.to_i64() - if rest > 0 { 1 } else { 0 } }
+}
+
+/// The first of `n` for which `below` says no. It says yes for all before that one.
+priv fn first_from(n: u64, below: |u64| -> bool from { below } fails E) -> u64 fails E {
+    let (low, high): (u64, u64) = (0, n)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if below(middle)? { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Settings between the pictures have to be those at the start, which is all a player gets.
+priv fn check_avc(c: container.mp4.Avc, data: [u8]) fails { No } {
+    let width = c.length_size.to_u64()
+    if !(width is 1 | 2 | 4) { fail BAD }
+    let at: u64 = 0
+    for _ in 0..4096 {
+        if at == data.len() { return }
+        if data.len() - at < width { fail BAD }
+        let size: u64 = 0
+        for i in 0..width { size = size << 8 | data[at + i].to_u64() }
+        at += width
+        if size == 0 || size > data.len() - at { fail BAD }
+        let unit = data[at..at + size]
+        let kind = unit[0] & 31
+        if kind == 7 && !c.sps.any({ s => s[..] == unit }) || kind == 8 && !c.pps.any({ s => s[..] == unit }) { fail BAD }
+        at += size
+    }
+    fail BAD
+}

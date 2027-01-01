@@ -1,0 +1,330 @@
+/// The `flicks` command. `serve` runs the server. What an admin does goes through the server that runs here, signed with
+/// its own key, so that only one process writes the database. The rest makes this machine a device of other servers.
+namespace server
+
+priv bundle All = { World, std.sys.Env }
+
+/// What this machine calls itself when it pairs.
+priv const DEVICE_NAME: str = "Flicks CLI"
+
+priv fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) }
+
+pub fn run_command(words: [str]) needs { All } fails { Error } {
+    let a = read_words(words)?
+    if a.is("help") { return say(HELP[..HELP.len() - 1]) }
+    if a.is("version") { return say("flicks $VERSION") }
+    let data = got(try client.data_dir())?
+    match a.names[0] {
+        "serve" => serve(data, move a.option("name"), a.option("web"))?
+        "service" => service(a, data)?
+        "connect" | "ls" | "get" | "download" | "downloads" => as_device(a, data)?
+        _ => as_admin(a, local(data)?)?
+    }
+}
+
+/// What another server or this machine as a device answered.
+priv fn got<T>(move r: Result<T, client.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(why) => fail .Client { why }
+    }
+}
+
+priv fn serve(data: str, move name: Option<str>, web: Option<str>) needs { All } fails { Error } {
+    if name is .Some(n) && !client.valid_name(n) { fail other("--name is 1 to 64 bytes, without control characters or surrounding spaces") }
+    let page: Option<str> = if web is .Some(dir) { .Some(check_web(dir, places(data))?) } else { .None }
+    let listener = try { listen(PORT)? } catch { why => fail .Io { why } }
+    defer std.sys.Net.close_quiet(move listener)
+    let s = State.open(data, PORT, move name, move page)?
+    defer State.close(move s)
+    say("Flicks \"${s.name}\" is serving on port $PORT (server key ${s.public.text()}).")
+    s.run(listener)?
+}
+
+// ---------------------------------------------------------------- an admin here
+
+/// To the server that runs on this machine, as itself.
+priv fn local(data: str) -> client.Connection needs { World } fails { Error } {
+    let key = try { client.load_key("$data/$KEY_FILE")? } catch { why => fail if why is .Io { why: io } && io.kind == .NotFound { Error.NotRunning } else { Error.Client { why } } }
+    client.Connection.pinned(key, key.public(), "127.0.0.1:$PORT")
+}
+
+/// What the server here answered.
+priv fn said<T>(move r: Result<T, client.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(why) => fail if why is .Io { why: io } && io.kind == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) { Error.NotRunning } else { Error.Client { why } }
+    }
+}
+
+priv fn role(admin: bool) -> str { if admin { "admin" } else { "viewer" } }
+
+/// At least four wide.
+priv fn padded(n: i64, width: u64) -> str {
+    let text = "$n"
+    let out = ""
+    for _ in 0..width.saturating_sub(text.len()) { out.push(" ") }
+    "$out$text"
+}
+
+fn as_admin(a: Asked, c: client.Connection) needs { World } fails { Error } {
+    match std.text.join(a.names, " ") {
+        "folder add" => {
+            let path = a.values[0].clone()
+            if path.is_empty() { fail other("cannot make an empty path absolute") }
+            if !path.starts_with("/") {
+                let here = try { std.sys.Fs.resolve(".")? } catch { why => fail .Io { why } }
+                path = "$here/$path"
+            }
+            let f = said(try c.call<Folder>("POST", "/admin/folders", std.json.encode(AddFolder { path })))?
+            say("Added ${f.path} (id ${f.id}).")
+        }
+        "folder rm" => {
+            let id = a.id()
+            let _ = said(try c.call<Option<i64>>("DELETE", "/admin/folders/$id", ""))?
+            say("Removed folder $id.")
+        }
+        "folder ls" => {
+            let all = said(try c.call<Vec<Folder>>("GET", "/admin/folders", ""))?
+            if all.is_empty() { say("No folders yet. Add one with `flicks folder add <path>`.") }
+            for f in all { say("${padded(f.id, 4)}  ${f.path}") }
+        }
+        "user add" => {
+            let u = said(try c.call<User>("POST", "/admin/users", std.json.encode(AddUser { name: a.values[0].clone(), admin: a.option("admin").is_some() })))?
+            say("Added ${u.name} (${role(u.admin)}).")
+        }
+        "user ls" => {
+            let all = said(try c.call<Vec<User>>("GET", "/admin/users", ""))?
+            if all.is_empty() { say("No users yet. Pair a device with `flicks pair --user <name>`.") }
+            for u in all { say("${u.name}  ${role(u.admin)}") }
+        }
+        "pair" => {
+            let admin = a.option("admin").is_some()
+            let .Some(user) = (if a.option("user") is .Some(u) { Option.Some(u) } else if admin { Option.Some("admin") } else { Option<str>.None }) else { fail other("say who the device is for: --user <name>") }
+            let addrs: Vec<str> = []
+            for o in a.options { if o.0 == "addr" { addrs.push(o.1.clone()) } }
+            let i = said(try c.call<Invitation>("POST", "/admin/pair", std.json.encode(Invite { user, admin, addrs })))?
+            if qr(i.link) is .Some(code) { say(code) }
+            // Without the quotes, zsh would read the `?`, `&` and `[...]` of the link.
+            say("Scan this in Flicks on the new device, or run this there:\n\n  flicks connect '${i.link}'\n\nIt works once, for ${i.expires_in / 60} minutes.")
+        }
+        "device ls" => {
+            let all = said(try c.call<Vec<Device>>("GET", "/admin/devices", ""))?
+            if all.is_empty() { say("No devices yet. Pair one with `flicks pair --user <name>`.") }
+            for d in all {
+                let (year, month, day) = date_of(d.created_at.div_floor(86_400))
+                say("${padded(d.id, 4)}  ${d.user}  ${d.name}  paired $year-${two(month)}-${two(day)}")
+            }
+        }
+        "device rm" => {
+            let id = a.id()
+            let _ = said(try c.call<Option<i64>>("DELETE", "/admin/devices/$id", ""))?
+            say("Removed device $id. Its next request will be refused.")
+        }
+        _ => {
+            let s = said(try c.call<Status>("GET", "/admin/status", ""))?
+            say("Flicks ${s.version} is running on port ${s.port}.\n${s.users} users, ${s.devices} devices, ${s.folders} folders.")
+            if s.pairing is .Some(left) { say("A pairing window is open for ${left / 60}m ${left % 60}s more.") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- a device of other servers
+
+@derive(std.Json)
+priv struct Detail { item: client.Item }
+
+priv fn downloads(data: str) -> client.Downloads needs { World } fails { Error } { try { client.Downloads.open(data)? } catch { why => fail .Client { why } } }
+
+/// The server that was named, or the only one.
+fn pick(servers: [client.Server], name: Option<str>) -> client.Server fails { Error } {
+    if name is .Some(n) {
+        for s in servers { if s.name == n || s.key == n { return s.clone() } }
+        fail other("no paired server has that name or key (see `flicks ls`)")
+    }
+    match servers.len() {
+        0 => fail other("no servers yet; pair with one with `flicks connect <link>`")
+        1 => servers[0].clone()
+        _ => fail other("several servers are paired; say which with --server <name>")
+    }
+}
+
+priv fn number(text: str) -> Option<u64> { client.digits(if text.starts_with("+") { text[1..] } else { text }) }
+
+/// `START-END`, both included.
+fn read_range(text: str) -> Option<(u64, u64)> {
+    let Result.Ok(at) = try text.find("-") else { return .None }
+    let (start, end) = (number(text[..at])?, number(text[at + 1..])?)
+    if start <= end { .Some((start, end)) } else { .None }
+}
+
+fn as_device(a: Asked, data: str) needs { World } fails { Error } {
+    let me = got(try client.Client.open(data))?
+    match std.text.join(a.names, " ") {
+        "connect" => {
+            let s = got(try me.pair(a.values[0], DEVICE_NAME))?
+            say("Paired with ${s.name} as ${s.user} (${role(s.admin)}).")
+        }
+        "ls" => {
+            if me.servers.is_empty() { say("No servers yet. Pair with one with `flicks connect <link>`.") } else if a.option("per-server").is_some() { for s in me.servers.clone() { list_server(mut me, s) } } else { list_all(move me, data)? }
+        }
+        "get" => {
+            let id = a.id()
+            let .Some(range) = a.option("range") else { fail other("'get' needs --range") }
+            let .Some((start, end)) = read_range(range) else { fail other("--range is START-END, inclusive byte offsets") }
+            let c = got(try me.connect(pick(me.servers, a.option("server"))?.key))?
+            if a.option("out") is .Some(path) {
+                let fd = try { std.sys.Fs.open(path, .Truncate)? } catch { why => fail .Io { why } }
+                defer std.sys.Fs.close_quiet(move fd)
+                get(c, id, start, end, |part| try std.sys.Fs.write_all(fd, part))?
+            } else { get(c, id, start, end, |part| try std.sys.Stdio.write_out(part))? }
+        }
+        "download" => download(mut me, data, a.id(), a.option("server"))?
+        "downloads" => {
+            let d = downloads(data)?
+            defer client.Downloads.close(move d)
+            let all = d.list()
+            if all.is_empty() { say("No downloads. Start one with `flicks download <id>` (ids from `flicks ls`).") }
+            for x in all {
+                let state = match x.state {
+                    .Downloading => "downloading ${done_of(x)}"
+                    .Paused => "paused ${done_of(x)}"
+                    .Complete => "complete"
+                    .Failed { why } => "failed ($why) ${done_of(x)}"
+                }
+                say("${padded(x.item.id, 6)}  ${x.server_name}  ${title_of(x.item)}  $state")
+            }
+        }
+        _ => {
+            let id = a.id()
+            let d = downloads(data)?
+            defer client.Downloads.close(move d)
+            let found: Vec<client.Download> = []
+            for x in d.list() { if x.item.id == id && (if a.option("server") is .Some(s) { x.server_name == s || x.server == s } else { true }) { found.push(x.clone()) } }
+            if found.len() != 1 { fail other("no download has that id, or several do (say which with --server)") }
+            got(try d.remove(found[0].server, id))?
+            say("Deleted ${title_of(found[0].item)}.")
+        }
+    }
+}
+
+/// Gives the bytes from `start` to `end` of a file, or to its end, a piece at a time.
+fn get(c: client.Connection, id: i64, start: u64, end: u64, out: |[u8]| -> Result<(), std.sys.IoError>) needs { World } fails { Error } {
+    let size = got(try c.call<Detail>("GET", "/items/$id", ""))?.item.size
+    if size == 0 || start > std.num.min<u64>(end, size - 1) { fail other("--range starts past the end of the file") }
+    let last = std.num.min<u64>(end, size - 1)
+    let at = start
+    while at <= last {
+        let to = std.num.min<u64>(last, at.saturating_add(client.MAX_READ - 1))
+        let part = got(try c.read(id, at, to))?
+        if out(part) is .Err(why) { fail .Io { why } }
+        // The file got shorter since it was scanned.
+        if part.len() < to - at + 1 { return }
+        at = to + 1
+    }
+}
+
+/// `1.2`, of a million or what `unit` says.
+priv fn tenths(n: u64, unit: f64) -> str { std.text.fmt_f64_fixed_ties_even(n.to_f64() / unit, 1) }
+
+/// `12.3 / 456.7 MB (3%)`.
+fn done_of(d: client.Download) -> str { "${tenths(d.done, 1e6)} / ${tenths(d.item.size, 1e6)} MB (${if d.item.size == 0 { 100u64 } else { d.done * 100 / d.item.size }}%)" }
+
+/// `Title (2020) S01E02`.
+fn title_of(i: client.Item) -> str {
+    let out = i.title.clone()
+    if i.year is .Some(y) { out.push(" ($y)") }
+    if i.season is .Some(s) && i.episode is .Some(e) { out.push(" S${two(s.to_u64())}E${two(e.to_u64())}") }
+    out
+}
+
+/// Downloads a file and says how far it is. Stopped halfway, it goes on the next time.
+priv fn download(mut me: client.Client, data: str, id: i64, name: Option<str>) needs { World } fails { Error } {
+    let s = pick(me.servers, name)?
+    let c = got(try me.connect(s.key))?
+    let item = got(try c.call<Detail>("GET", "/items/$id", ""))?.item
+    let d = downloads(data)?
+    defer client.Downloads.close(move d)
+    let started = now_ns()
+    got(try d.start(c, client.Source { server: s.key.clone(), server_name: s.name.clone(), item, progress: .None, available: true, latency_ns: .None }))?
+    let wrong: Option<str> = scope {
+        let working = fork { d.run() }
+        let wrong = watch(d, s.key, id, started)
+        d.stop()
+        std.tasks.Task.join_ok(move working)
+        wrong
+    }
+    if wrong is .Some(why) { fail other(why) }
+}
+
+/// Until it is there. Gives what went wrong.
+priv fn watch(d: client.Downloads, server: str, id: i64, started: u64) -> Option<str> needs { World } {
+    while true {
+        let .Some(now) = d.get(server, id) else { return .Some("the download disappeared") }
+        match now.state {
+            .Complete => {
+                let ms = (now_ns() - started) / 1_000_000
+                let took = if ms >= 1000 { "${tenths(ms, 1000.0)}s" } else { "${ms}ms" }
+                say("\r${title_of(now.item)} downloaded in $took: ${d.local_file(server, id) ?? ""}")
+                return .None
+            }
+            .Failed { why } => return .Some(why.clone())
+            .Paused => return .Some("the download stopped")
+            .Downloading => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("\r${title_of(now.item)}  ${done_of(now)}   ")) }
+        }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    .None
+}
+
+priv fn list_server(mut me: client.Client, s: client.Server) needs { World } {
+    let got: Result<(str, Vec<client.Entry>), client.Error> = try {
+        let c = me.connect(s.key)?
+        (c.addr.clone(), c.items()?)
+    }
+    // It may have another name now.
+    let named = s.clone()
+    for x in me.servers { if x.key == s.key { named = x.clone() } }
+    let head = "${named.name} (${named.user}, ${role(named.admin)})"
+    match got {
+        .Err(why) => say("$head: ${why.message()}")
+        .Ok((addr, all)) => {
+            say("$head at $addr: ${all.len()} items")
+            for e in all {
+                let minutes = if e.item.duration_ms is .Some(ms) { "${ms / 60_000}m" } else { "" }
+                say("${padded(e.item.id, 6)}  ${title_of(e.item)}  ${e.item.container}  $minutes  ${e.item.size} bytes")
+            }
+        }
+    }
+}
+
+priv fn list_all(move me: client.Client, data: str) needs { World } fails { Error } {
+    let l = client.Library.open(move me)
+    got(try l.refresh())?
+    // What was seen without a server goes to those that answered.
+    let d = downloads(data)?
+    defer client.Downloads.close(move d)
+    let _ = got(try d.sync(mut l))?
+    for s in l.client.servers {
+        let head = "${s.name} (${s.user}, ${role(s.admin)})"
+        say(if l.connection(s.key) is .Some(c) { "$head at ${c.addr}" } else { "$head: offline, its titles are from the last catalog" })
+    }
+    say("${l.titles.len()} titles")
+    for t in l.titles {
+        let best = t.best()
+        let parts: Vec<str> = [source_line(t.sources[i], best == .Some(i)) for i in 0..t.sources.len()]
+        let minutes = if t.item.duration_ms is .Some(ms) { "  ${ms / 60_000}m" } else { "" }
+        say("${title_of(t.item)}$minutes  ${std.text.join(parts, "  |  ")}")
+    }
+}
+
+/// `* Ryan's Mac #12 mp4 h264 1920x1080 1.2 GB`, with `(offline)` if its server didn't answer. The star is the one to play.
+fn source_line(s: client.Source, best: bool) -> str {
+    let i = s.item
+    let out = "${if best { "* " } else { "" }}${s.server_name} #${i.id} ${i.container}"
+    if i.video_codec is .Some(c) { out.push(" $c") }
+    if i.width is .Some(w) && i.height is .Some(h) { out.push(" ${w}x$h") }
+    out.push(if i.size >= 1_000_000_000 { " ${tenths(i.size, 1e9)} GB" } else { " ${tenths(i.size, 1e6)} MB" })
+    if !s.available { out.push(" (offline)") }
+    out
+}

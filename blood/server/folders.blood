@@ -1,0 +1,49 @@
+/// Which folders can be added: none that is, is in or holds a place of the system or of secrets, nor the home folder or
+/// one that holds it, all without links. What is in the folder for temporary files is fine, though macOS has it in `/var`.
+namespace server
+
+priv const SYSTEM: [str; 12] = ["/etc", "/var", "/usr", "/bin", "/sbin", "/System", "/Library", "/dev", "/proc", "/sys", "/boot", "/root"]
+/// In the home folder.
+priv const SECRET: [str; 7] = [".ssh", ".gnupg", ".aws", ".config", ".kube", ".docker", "Library"]
+
+priv fn real(path: str) -> str needs { std.sys.Fs } {
+    let found: Option<str> = try library.real_path(path)
+    found ?? path
+}
+
+/// The folders that decide, by their real paths.
+struct Places { home: Option<str>, temp: Option<str>, data_dir: str }
+
+fn places(data_dir: str) -> Places needs { std.sys.Fs, std.sys.Env } {
+    let home: Option<str> = if std.sys.Env.var_non_empty("HOME") is .Some(h) { .Some(real(h)) } else { .None }
+    let temp: Option<str> = try library.real_path(std.sys.temp_dir())
+    Places { home, temp, data_dir: data_dir.clone() }
+}
+
+/// The real path of a folder that can be added, or why it can't.
+fn Places.check(p: Places, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let found = try { library.real_path(path)? } catch {
+        library.Error.Io { why } => fail other("can't open $path: ${system_text(why)}")
+        why => fail .Library { why }
+    }
+    if !((try std.sys.Fs.stat(found)) is .Ok(s) && s.kind == .Dir) { fail other("$found is not a folder") }
+    if p.home is .Some(h) && library.is_within(h, found) { fail other("$found is or holds your home folder") }
+    let denied: Vec<str> = []
+    if !(p.temp is .Some(t) && library.is_within(found, t)) { for s in SYSTEM { denied.push(s.clone()) } }
+    if p.home is .Some(h) { for s in SECRET { denied.push("$h/$s") } }
+    denied.push(p.data_dir.clone())
+    for d in denied {
+        let place = real(d)
+        if library.is_within(found, place) || library.is_within(place, found) { fail other("$found is or holds a protected location ($place)") }
+    }
+    found
+}
+
+/// As the system says it, for the errors people see most.
+fn system_text(why: std.sys.IoError) -> str {
+    match why.kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        _ => "${why.kind}"
+    }
+}

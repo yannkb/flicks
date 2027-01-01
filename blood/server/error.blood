@@ -1,0 +1,31 @@
+namespace server
+
+pub enum Error {
+    Io { why: std.sys.IoError }
+    Client { why: client.Error }
+    /// The database, or what the library keeps in it.
+    Library { why: library.Error }
+    /// A database that a newer Flicks wrote.
+    NewerDb { version: i64 }
+    NoHome
+    NotRunning
+    BadResponse
+    Other { message: str }
+    /// A command that isn't one.
+    Usage { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Io { why } => "$why"
+        .Client { why } => why.message()
+        .Library { why } => why.message()
+        .NewerDb { version } => "the database was written by a newer Flicks (schema $version)"
+        .NoHome => "can't find the home directory"
+        .NotRunning => "no Flicks server is running on this machine (start one with `flicks serve`)"
+        .BadResponse => "the server answered with a malformed response"
+        .Other { message } | .Usage { message } => message.clone()
+    }
+}
+
+fn other(message: str) -> Error { Error.Other { message: message.clone() } }

@@ -1,0 +1,159 @@
+/// `flicks service install|uninstall`: runs `flicks serve` at login and keeps it running, as an agent of launchd on macOS
+/// and a user service of systemd on Linux.
+namespace server
+
+/// What launchd calls it, and the name of its file.
+const LABEL: str = "com.flicks.server"
+priv const UNIT: str = "flicks.service"
+
+priv fn is_mac() -> bool { std.os.target() is .MacOs }
+
+/// What a command said, and how it ended.
+priv struct Ended { code: Option<i32>, out: str, err: str }
+
+priv fn run_program(program: str, args: [str]) -> Ended needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.to_vec(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }
+    let o = try { std.sys.Process.run_status(cmd)? } catch { why => fail .Io { why } }
+    Ended { code: if o.status is .Code { code } { .Some(code.to_i32()) } else { .None }, out: client.trim(o.stdout), err: client.trim(o.stderr) }
+}
+
+/// Runs `program` and wants it to end well.
+priv fn must(program: str, args: [str], verb: str) needs { std.sys.Process } fails { Error } {
+    let e = run_program(program, args)?
+    if e.code != .Some(0) { fail other("$program $verb failed (${if e.code is .Some(n) { "exit status: $n" } else { "signal" }}): ${e.err}") }
+}
+
+priv fn asked_id(flag: str, what: str) -> str needs { std.sys.Process } fails { Error } {
+    let e = run_program("id", [flag.clone()])?
+    if e.code != .Some(0) || e.out.is_empty() { fail other("couldn't read the user $what") }
+    e.out
+}
+
+/// The words after the program: `serve` and what it was given.
+fn serve_words(name: Option<str>, web: Option<str>) -> Vec<str> {
+    let out: Vec<str> = ["serve"]
+    if name is .Some(n) { out.append_move(["--name", n.clone()]) }
+    if web is .Some(w) { out.append_move(["--web", w.clone()]) }
+    out
+}
+
+priv fn service(a: Asked, data: str) needs { World, std.sys.Env } fails { Error } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .NoHome }
+    // systemd ignores a folder that isn't a whole path.
+    let given = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    let unit = "${if given.starts_with("/") { given } else { "$home/.config" }}/systemd/user/$UNIT"
+    if a.is("service uninstall") { return if is_mac() { uninstall(home, LABEL)? } else { uninstall_unit(unit)? } }
+    let web: Option<str> = if a.option("web") is .Some(dir) { .Some(check_web(dir, places(data))?) } else { .None }
+    let program = try { std.sys.Process.self_path()? } catch { why => fail .Io { why } }
+    let words = serve_words(a.option("name"), web)
+    if is_mac() { install(home, LABEL, program, words)? } else { install_unit(unit, program, words)? }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path[..std.text.rfind(path, "/") ?? 0])?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch { why => fail .Io { why } }
+}
+
+// ---------------------------------------------------------------- macOS
+
+priv fn plist_path(home: str, label: str) -> str { "$home/Library/LaunchAgents/$label.plist" }
+
+priv fn log_path(home: str) -> str { "$home/Library/Logs/flicks.log" }
+
+priv fn domain() -> str needs { std.sys.Process } fails { Error } { "gui/${asked_id("-u", "id")?}" }
+
+/// Stops the agent, if there is one.
+priv fn boot_out(label: str) needs { std.sys.Process } fails { Error } {
+    let e = run_program("launchctl", ["bootout", "${domain()?}/$label"])?
+    // 3 and 113 say that there is none.
+    if !(e.code is .Some(0 | 3 | 113)) { fail other("launchctl bootout failed (${if e.code is .Some(n) { "exit status: $n" } else { "signal" }}): ${e.err}") }
+}
+
+fn install(home: str, label: str, program: str, words: [str]) needs { World } fails { Error } {
+    let (plist, log) = (plist_path(home, label), log_path(home))
+    try { std.sys.Fs.make_dir_all("$home/Library/Logs")? } catch { why => fail .Io { why } }
+    // One that runs is replaced, as after an update.
+    boot_out(label)?
+    write(plist, plist_text(label, program, words, log))?
+    must("launchctl", ["bootstrap", domain()?, plist.clone()], "bootstrap")?
+    say("Installed $plist. `flicks serve` now runs at login; its log is $log.\nRestart it with: launchctl kickstart -k ${domain()?}/$label")
+}
+
+fn uninstall(home: str, label: str) needs { World } fails { Error } {
+    boot_out(label)?
+    let removed = false
+    for file in [plist_path(home, label), log_path(home)] {
+        match try std.sys.Fs.remove(file) {
+            .Ok(_) => removed = true
+            .Err(why) => if why.kind != .NotFound { fail .Io { why } }
+        }
+    }
+    say(if removed { "Uninstalled." } else { "Not installed." })
+}
+
+priv fn xml(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+fn plist_text(label: str, program: str, words: [str], log: str) -> str {
+    let all = "        <string>${xml(program)}</string>"
+    for w in words { all.push("\n        <string>${xml(w)}</string>") }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+    <key>Label</key>
+    <string>${xml(label)}</string>
+    <key>ProgramArguments</key>
+    <array>
+$all
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>${xml(log)}</string>
+    <key>StandardErrorPath</key>
+    <string>${xml(log)}</string>
+</dict>
+</plist>
+"
+}
+
+// ---------------------------------------------------------------- Linux
+
+priv fn systemctl(args: [str]) needs { std.sys.Process } fails { Error } {
+    let all: Vec<str> = ["--user"]
+    for x in args { all.push(x.clone()) }
+    must("systemctl", all, "--user ${args[0]}")?
+}
+
+priv fn install_unit(unit: str, program: str, words: [str]) needs { World } fails { Error } {
+    write(unit, unit_text(program, words))?
+    systemctl(["daemon-reload"])?
+    systemctl(["enable", UNIT])?
+    // Not `enable --now`, which leaves one that runs as it is.
+    systemctl(["restart", UNIT])?
+    say("Installed $unit. `flicks serve` is running; its log is `journalctl --user -u flicks`.")
+    let user = asked_id("-un", "name")?
+    // Without it, services of a user only start when they log in.
+    if (try run_program("loginctl", ["enable-linger", user.clone()])) is .Ok(e) && e.code == .Some(0) { say("Lingering is on, so it starts at boot. Restart it with: systemctl --user restart $UNIT") } else { say("Couldn't enable lingering; run `sudo loginctl enable-linger $user` so it starts at boot.") }
+}
+
+priv fn uninstall_unit(unit: str) needs { World } fails { Error } {
+    if (try std.sys.Fs.stat(unit)).is_err() { return say("Not installed.") }
+    // It may not be enabled. Lingering stays, as other services can need it.
+    let _ = try systemctl(["disable", "--now", UNIT])
+    try { std.sys.Fs.remove(unit)? } catch { why => fail .Io { why } }
+    systemctl(["daemon-reload"])?
+    say("Uninstalled.")
+}
+
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$", "$$")}\"" }
+
+fn unit_text(program: str, words: [str]) -> str {
+    let cmd = quoted(program)
+    for w in words { cmd.push(if w == "serve" || w.starts_with("--") { " $w" } else { " ${quoted(w)}" }) }
+    "[Unit]\nDescription=Flicks media server\n\n[Service]\nExecStart=$cmd\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n"
+}

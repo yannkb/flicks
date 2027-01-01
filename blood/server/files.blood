@@ -1,0 +1,139 @@
+/// The films themselves and their pictures, whole or in parts.
+namespace server
+
+/// What `Range: bytes=..` asks for, of a file of this size. None if there is no such part.
+fn parse_range(header: str, size: u64) -> Option<container.Span> {
+    if !header.starts_with("bytes=") || size == 0 { return .None }
+    let Result.Ok(at) = try header.find("-") else { return .None }
+    let (start, end) = (header[6..at].clone(), header[at + 1..].clone())
+    if start.is_empty() {
+        let last = client.digits(end)?
+        return if last > 0 { .Some(container.Span { from: size.saturating_sub(last), to: size }) } else { .None }
+    }
+    let from = client.digits(start)?
+    let last = if end.is_empty() { size - 1 } else { std.num.min<u64>(client.digits(end)?, size - 1) }
+    if from <= last { .Some(container.Span { from, to: last + 1 }) } else { .None }
+}
+
+/// Opens a file of a folder, looking again each time: it has to be in it, and nothing on the way may be a link.
+fn open_inside(root: str, path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let denied = std.sys.io_of(std.os.EACCES, path)
+    let real = library.resolve(root, path) ?? fail denied
+    if !path.starts_with("$root/") { fail denied }
+    let at = root.clone()
+    if std.sys.Fs.lstat(root)?.kind == .Symlink { fail denied }
+    let parts: Vec<str> = [p.clone() for p in path[root.len() + 1..].clone().split("/")]
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { fail denied }
+        at.push("/$p")
+        if std.sys.Fs.lstat(at)?.kind == .Symlink { fail denied }
+    }
+    let fd = std.sys.Fs.open(real, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { fail denied }
+    (move fd, stat)
+}
+
+priv fn io_status(why: std.sys.IoError) -> Reply { Reply.status(match why.kind { .NotFound => 404, .Denied => 403, _ => 500 }) }
+
+fn State.artwork(s: State, name: str) -> Reply needs { std.sys.Fs } {
+    let (id, kind): (Option<str>, str) = (.None, "image/jpeg")
+    for start in ["w342-", "w780-", "w1280-", "still-v2-"] { if id is .None { id = between(name, start, ".jpg") } }
+    if between(name, "logo-w500-", ".png") is .Some(x) {
+        id = .Some(x)
+        kind = "image/png"
+    }
+    if !is_image_id(id ?? "") { return Reply.status(400) }
+    let root = "${s.places.data_dir}/artwork"
+    match move try open_inside(root, "$root/$name") {
+        .Ok((fd, stat)) => {
+            let r = Reply.part(200, move fd, 0, stat.len)
+            r.header("content-type", kind)
+            move r
+        }
+        .Err(why) => io_status(why)
+    }
+}
+
+fn State.file(s: State, id: i64, h: Head) -> Reply needs { World } fails { library.Error } {
+    let .Some((item, _)) = s.db.with({ mut db => visible(mut db, id)? }) else { return Reply.status(404) }
+    match move try open_inside(item.root, item.path) {
+        .Err(why) => io_status(why)
+        .Ok((fd, stat)) => {
+            let size = stat.len
+            let (status, part) = (200u16, container.Span { from: 0, to: size })
+            if h.get("range") is .Some(asked) {
+                let .Some(p) = parse_range(asked, size) else {
+                    std.sys.Fs.close_quiet(move fd)
+                    let r = Reply.status(416)
+                    r.header("content-range", "bytes */$size")
+                    r.header("accept-ranges", "bytes")
+                    return move r
+                }
+                status = 206
+                part = p
+            }
+            let r = Reply.part(status, move fd, part.from, part.to - part.from)
+            if status == 206 { r.header("content-range", "bytes ${part.from}-${part.to - 1}/$size") }
+            r.header("accept-ranges", "bytes")
+            r.header("content-type", "application/octet-stream")
+            move r
+        }
+    }
+}
+
+/// From its first byte to its last, as `Range` wants them.
+@derive(Copy, Eq, std.Json, Show)
+struct Bytes { start: u64, end: u64 }
+
+@derive(std.Json)
+priv struct Key { time_ms: u32, offset: u64 }
+
+@derive(std.Json)
+priv struct Ranges { header: Vec<Bytes>, media: Option<Bytes> }
+
+@derive(std.Json)
+priv struct Play {
+    item: ItemShown, streams: Vec<StreamShown>, keyframes: Vec<Key>, progress: Option<Progress>, url: str
+    /// What to read first.
+    ranges: Ranges
+    resume_ms: u64
+}
+
+/// The most of the film to read first.
+priv const FIRST_BYTES: u64 = 1024 * 1024
+
+/// All that an app needs to start a film, in one answer.
+fn State.play(s: State, user: Option<i64>, id: i64) -> Reply needs { World } fails { library.Error } {
+    let found: Option<(library.Item, i64, Vec<StreamShown>, Vec<library.Keyframe>, Option<Progress>)> = s.db.with { mut db =>
+        if visible(mut db, id)? is .Some((item, folder)) { .Some((item, folder, streams(mut db, id)?, library.keyframes(mut db, id)?, progress(mut db, user, id)?)) } else { .None }
+    }
+    let .Some((item, folder, parts, keys, reached)) = found else { return Reply.status(404) }
+    let (fd, stat) = match move try open_inside(item.root, item.path) {
+        .Ok((fd, stat)) => (move fd, stat)
+        .Err(why) => return io_status(why)
+    }
+    let header: Option<Vec<Bytes>> = if stat.len == item.size { try header_bytes(fd, item.container, stat.len) } else { .None }
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(header) = header else { return Reply.status(422) }
+    let resume: u64 = if reached is .Some(p) && !p.played { p.position.cast_unsigned() } else { 0 }
+    let from: u64 = 0
+    for k in keys { if k.time_ms.to_u64() <= resume && k.offset < item.size { from = k.offset } }
+    let media: Option<Bytes> = if item.size > 0 { .Some(Bytes { start: from, end: std.num.min<u64>(from.saturating_add(FIRST_BYTES - 1), item.size - 1) }) } else { .None }
+    Reply.json(Play {
+        item: shown(item, folder), streams: parts, keyframes: [Key { time_ms: k.time_ms, offset: k.offset } for k in keys], progress: reached
+        url: "/files/$id", ranges: Ranges { header, media }, resume_ms: resume
+    })
+}
+
+/// Where the headers of a film are, sorted, with those that touch in one.
+fn header_bytes(fd: std.os.Fd, kind: str, size: u64) -> Vec<Bytes> needs { std.sys.Fs } fails { container.Error } {
+    let found = provide { container.Source.File(fd, size) } { if kind == "mp4" { container.mp4.header_spans()? } else { container.mkv.header_spans()? } }
+    found.sort_by { a, b => a.from.cmp(b.from) }
+    let out: Vec<Bytes> = []
+    for p in found {
+        if !out.is_empty() && p.from <= out[out.len() - 1].end + 1 { out[out.len() - 1].end = std.num.max<u64>(out[out.len() - 1].end, p.to - 1) } else { out.push(Bytes { start: p.from, end: p.to - 1 }) }
+    }
+    out
+}

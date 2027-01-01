@@ -1,0 +1,297 @@
+/// What an admin changes of a film. TMDB is asked before anything is written.
+namespace server
+
+priv const NO_KEY: str = "FLICKS_TMDB_KEY is not set on this server"
+
+@derive(Copy, Eq, Show)
+enum Kind { Movie, Tv, Other }
+
+fn Kind.name(k: Kind) -> str { match k { .Movie => "movie", .Tv => "tv", .Other => "other" } }
+
+fn Kind.of(name: str) -> Option<Kind> { match name { "movie" => .Some(.Movie), "tv" => .Some(.Tv), "other" => .Some(.Other), _ => .None } }
+
+priv fn Kind.media(k: Kind) -> Option<metadata.Media> { match k { .Movie => .Some(.Movie), .Tv => .Some(.Tv), .Other => .None } }
+
+fn kind_by_name(p: metadata.Parsed) -> Kind { if p.season.is_some() || p.episode.is_some() { .Tv } else { .Movie } }
+
+/// A new value, which can be nothing.
+@derive(Eq, Show)
+struct Change<T> { value: Option<T> }
+
+/// What was asked to be changed. `.None` stays as it is.
+@derive(Eq, Show)
+struct Fields {
+    title: Option<str> = .None
+    year: Option<Change<u16>> = .None
+    media_type: Option<Kind> = .None
+    season: Option<Change<u16>> = .None
+    episode: Option<Change<u16>> = .None
+    category: Option<Change<str>> = .None
+    tags: Option<Vec<str>> = .None
+}
+
+const FIELDS: [str; 7] = ["title", "year", "media_type", "season", "episode", "category", "tags"]
+
+struct Malformed {}
+
+priv fn short_in(o: Object, key: str) -> Option<Change<u16>> fails { Malformed } {
+    let .Some(v) = o.get(key) else { return .None }
+    if v is .Null { return .Some(Change { value: .None }) }
+    let n = int_in(v) ?? fail Malformed {}
+    if n < 0 || n > 65_535 { fail Malformed {} }
+    .Some(Change { value: .Some(n.to_u16()) })
+}
+
+fn read_fields(o: Object) -> Fields fails { Malformed } {
+    let bad = Malformed {}
+    let out = Fields { year: short_in(o, "year")?, season: short_in(o, "season")?, episode: short_in(o, "episode")? }
+    match o.get("title") ?? .Null {
+        .Null => {}
+        .Str { value } => out.title = .Some(value)
+        _ => fail bad
+    }
+    match o.get("media_type") ?? .Null {
+        .Null => {}
+        .Str { value } => out.media_type = .Some(Kind.of(value) ?? fail bad)
+        _ => fail bad
+    }
+    if o.get("category") is .Some(v) {
+        out.category = .Some(Change { value: match v {
+            .Null => .None
+            .Str { value } => .Some(value)
+            _ => fail bad
+        } })
+    }
+    match o.get("tags") ?? .Null {
+        .Null => {}
+        .List { items } => {
+            let all: Vec<str> = []
+            for i in 0..items.len() { if items[i] is .Str { value } { all.push(value.clone()) } else { fail bad } }
+            out.tags = .Some(all)
+        }
+        _ => fail bad
+    }
+    out
+}
+
+fn Fields.is_valid(f: Fields) -> bool { if f.title is .Some(t) { !client.trim(t).is_empty() } else { true } }
+
+fn Fields.any(f: Fields) -> bool { f != Fields {} }
+
+fn Fields.apply(f: Fields, mut p: metadata.Parsed) {
+    if f.title is .Some(t) { p.title = t.clone() }
+    if f.year is .Some(c) { p.year = c.value }
+    if f.season is .Some(c) { p.season = c.value }
+    if f.episode is .Some(c) {
+        p.episode = c.value
+        p.episode_end = .None
+    }
+}
+
+priv fn short_or_null(c: Option<Change<u16>>) -> bsqlite.OwnedVal {
+    let n: Option<u16> = if c is .Some(x) { x.value } else { .None }
+    short(n)
+}
+
+priv fn short(n: Option<u16>) -> bsqlite.OwnedVal { if n is .Some(n) { .Int(n.to_i64()) } else { .Null } }
+
+fn Fields.store(f: Fields, mut db: bsqlite.Database, id: i64, manual: bool) needs { std.sys.Fs } fails { library.Error } {
+    let category: Option<str> = if f.category is .Some(c) { c.value.clone() } else { .None }
+    let _ = library.run(mut db, "UPDATE library_files SET
+            title=COALESCE(?2,title), tmdb_title=CASE WHEN ?2 IS NULL THEN tmdb_title END,
+            year=CASE WHEN ?3 THEN ?4 ELSE year END,
+            tmdb_year=CASE WHEN NOT ?3 THEN tmdb_year END,
+            season=CASE WHEN ?5 THEN ?6 ELSE season END,
+            episode=CASE WHEN ?7 THEN ?8 ELSE episode END,
+            episode_end=CASE WHEN NOT ?7 THEN episode_end END,
+            media_type=COALESCE(?9,media_type),
+            category=CASE WHEN ?10 THEN ?11 ELSE category END,
+            tags=COALESCE(?12,tags), manual_override=?13 WHERE id=?1", [
+        .Int(id), library.text_or_null(f.title), flag(f.year.is_some()), short_or_null(f.year), flag(f.season.is_some()), short_or_null(f.season)
+        flag(f.episode.is_some()), short_or_null(f.episode), if f.media_type is .Some(k) { library.text(k.name()) } else { .Null }
+        flag(f.category.is_some()), library.text_or_null(category), if f.tags is .Some(t) { library.text(std.json.encode(t)) } else { .Null }, flag(manual)
+    ])?
+}
+
+/// An answer that can be kept, unlike a `Reply`.
+struct Said { status: u16, text: str = "" }
+
+fn Said.reply(s: Said) -> Reply { if s.text.is_empty() { Reply.status(s.status) } else { Reply.json_text(s.status, s.text) } }
+
+fn said_error(status: u16, why: str) -> Said { Said { status, text: std.json.encode(Why { error: why.clone() }) } }
+
+@derive(std.Json)
+priv struct Changed { item: ItemShown }
+
+fn said_item(mut db: bsqlite.Database, id: i64) -> Said needs { std.sys.Fs } fails { library.Error } {
+    let .Some((item, folder)) = visible(mut db, id)? else { return Said { status: 404 } }
+    Said { status: 200, text: std.json.encode(Changed { item: shown(item, folder) }) }
+}
+
+priv fn tmdb_reply(why: metadata.Error) -> Reply {
+    if why is .NotFound { Reply.error(404, "TMDB entry not found") } else { Reply.error(502, "TMDB request or artwork download failed") }
+}
+
+fn State.manage(s: State, h: Head, path: str, body: [u8]) -> Reply needs { World } fails { library.Error } {
+    if path == "tmdb/search" { return if h.method == "GET" { s.search(h.query ?? "") } else { Reply.status(404) } }
+    let .Some(id) = id_after(path, "items/") else { return Reply.status(404) }
+    if h.method == "PATCH" { return s.patch(id, body)? }
+    if h.method != "DELETE" { return Reply.status(404) }
+    match h.query ?? "delete_file=false" {
+        "delete_file=false" => s.delete(id, false)?
+        "delete_file=true" => s.delete(id, true)?
+        _ => Reply.status(400)
+    }
+}
+
+@derive(std.Json)
+priv struct Found { tmdb_id: i64, media: str, title: str, year: Option<u16>, overview: Option<str>, poster_url: Option<str>, backdrop_url: Option<str> }
+
+@derive(std.Json)
+priv struct AllFound { results: Vec<Found> }
+
+priv fn State.search(s: State, query: str) -> Reply needs { World } {
+    let .Some(tmdb) = s.tmdb else { return Reply.error(503, NO_KEY) }
+    let (q, media, year): (Option<str>, Option<metadata.Media>, Option<u16>) = (.None, .None, .None)
+    for pair in query.split("&") {
+        let at = pair.find("=") ?? return Reply.status(400)
+        let (key, value) = (pair[0..at].clone(), pair[at + 1..].clone())
+        if key == "q" { q = unescape(value) } else if pair == "media=movie" { media = .Some(.Movie) } else if pair == "media=tv" { media = .Some(.Tv) } else if pair == "media=all" { media = .None } else {
+            let n = small(value) ?? 65_536
+            if key != "year" || n > 65_535 { return Reply.status(400) }
+            year = .Some(n.to_u16())
+        }
+    }
+    if client.trim(q ?? "").is_empty() { return Reply.status(400) }
+    match try tmdb.search_candidates(q ?? "", media, year) {
+        .Ok(rows) => Reply.json(AllFound { results: [Found {
+            tmdb_id: c.tmdb_id, media: c.media.name(), title: c.title.clone(), year: c.year, overview: c.overview.clone()
+            poster_url: if c.poster_path is .Some(p) { .Some("https://image.tmdb.org/t/p/w342$p") } else { .None }
+            backdrop_url: if c.backdrop_path is .Some(p) { .Some("https://image.tmdb.org/t/p/w780$p") } else { .None }
+        } for c in rows] })
+        .Err(why) => tmdb_reply(why)
+    }
+}
+
+/// Gets the pictures of a match, so that no app waits for one.
+priv fn keep_pictures(dir: str, m: metadata.Match) needs { World } fails { metadata.Error } {
+    let all: [(metadata.ArtworkKind, Option<str>); 5] = [(.Poster, m.poster.clone()), (.Backdrop, m.backdrop.clone()), (.LargeBackdrop, m.backdrop.clone()), (.Logo, m.details.logo.clone()), (.Backdrop, m.episode.still.clone())]
+    for p in all { if p.1 is .Some(path) { let _ = metadata.cache_artwork(dir, p.0, path)? } }
+}
+
+/// What TMDB has by this name, with its pictures.
+fn look_up(tmdb: metadata.Tmdb, dir: str, p: metadata.Parsed, kind: Kind) -> Option<metadata.Match> needs { World } fails { metadata.Error } {
+    let .Some(media) = kind.media() else { return .None }
+    let .Some(m) = tmdb.find_as(p, media)? else { return .None }
+    m.details = tmdb.details(m)?
+    if media == .Tv && p.season is .Some(season) && p.episode is .Some(episode) { m.episode = tmdb.episode(m.id, season, episode)? }
+    keep_pictures(dir, m)?
+    .Some(m)
+}
+
+/// Writes down another match, or none. `tried` is false if TMDB wasn't asked: the next scan does.
+fn replace_match(mut db: bsqlite.Database, id: i64, m: Option<metadata.Match>, tried: bool) needs { std.sys.Fs } fails { library.Error } {
+    let _ = library.run(mut db, "UPDATE library_files SET manual_override=0, still=CASE WHEN still LIKE 'still-%' THEN still END WHERE id=?1", [.Int(id)])?
+    if m is .Some(x) { library.set_match(mut db, id, m, x.details, x.episode, if x.media == .Movie { x.backdrop } else { x.episode.still })? } else { library.set_match(mut db, id, .None, metadata.Details {}, metadata.Episode {}, .None)? }
+    if !tried { let _ = library.run(mut db, "UPDATE library_files SET matched=0 WHERE id=?1", [.Int(id)])? }
+}
+
+priv fn State.patch(s: State, id: i64, body: [u8]) -> Reply needs { World } fails { library.Error } {
+    let known = [f.clone() for f in FIELDS]
+    for k in ["tmdb_id", "tmdb_media", "reset_override"] { known.push(k.clone()) }
+    let .Some(o) = object(body, known) else { return Reply.status(400) }
+    let f = match try read_fields(o) {
+        .Ok(f) => f
+        .Err(_) => return Reply.status(400)
+    }
+    let reset = match (o.get("reset_override") ?? std.json.Value.Bool { value: false }) {
+        .Bool { value } => value
+        _ => return Reply.status(400)
+    }
+    let (key, kind) = (o.get("tmdb_id"), o.get("tmdb_media"))
+    if key is .Some(v) && !(v is .Null) && int_in(v) is .None { return Reply.status(400) }
+    if kind is .Some(v) && !(v is .Null) && !(v is .Str { value } && Kind.of(value) is .Some(_)) { return Reply.status(400) }
+    if !f.is_valid() { return Reply.status(400) }
+    let .Some((before, _)) = s.db.with({ mut db => visible(mut db, id)? }) else { return Reply.status(404) }
+    let parsed = metadata.parse(name_of(before.path))
+    let art = "${s.places.data_dir}/artwork"
+    let (replace, tried): (bool, bool) = (true, false)
+    let matched: Option<metadata.Match> = .None
+    if reset {
+        if s.tmdb is .Some(tmdb) {
+            match try look_up(tmdb, art, parsed, kind_by_name(parsed)) {
+                .Ok(m) => matched = m
+                .Err(why) => return tmdb_reply(why)
+            }
+            tried = true
+        }
+    } else if key is .None && kind is .None {
+        if !f.any() { return Reply.status(400) }
+        replace = f.media_type is .Some(k) && before.tmdb_media is .Some(had) && had != k.name()
+    } else if (key ?? .Null) is .Null && (kind ?? .Null) is .Null {
+        // No match at all is what was asked for.
+    } else {
+        let number = int_in(key ?? .Null) ?? 0
+        let named: Option<Kind> = if (kind ?? .Null) is .Str { value } { Kind.of(value) } else { .None }
+        let .Some(media) = (named ?? Kind.Other).media() else { return Reply.status(400) }
+        if number <= 0 { return Reply.status(400) }
+        let .Some(tmdb) = s.tmdb else { return Reply.error(503, NO_KEY) }
+        let season = if f.season is .Some(c) { c.value } else { before.season }
+        let episode = if f.episode is .Some(c) { c.value } else { before.episode }
+        try {
+            let m = tmdb.fetch_by_id(number, media, season, episode)?
+            keep_pictures(art, m)?
+            matched = .Some(m)
+        } catch { why => return tmdb_reply(why) }
+        tried = true
+    }
+    let said = s.db.with { mut db =>
+        library.at_once(mut db, |d| {
+            match visible(mut d, id)? {
+                .None => return Said { status: 404 }
+                .Some((now, _)) => if now != before { return said_error(409, "item changed during edit") }
+            }
+            if replace { replace_match(mut d, id, matched, tried)? }
+            if reset {
+                let _ = library.run(mut d, "UPDATE library_files SET title=?2, year=?3, season=?4, episode=?5,
+                    episode_end=?6, edition=?7, media_type=NULL WHERE id=?1",
+                    [.Int(id), library.text(parsed.title), short(parsed.year), short(parsed.season), short(parsed.episode), short(parsed.episode_end), library.text_or_null(parsed.edition)])?
+            } else if matched is .Some(m) {
+                let _ = library.run(mut d, "UPDATE library_files SET media_type=?2 WHERE id=?1", [.Int(id), library.text(m.media.name())])?
+            } else if !replace && (f.episode is .Some(c) && c.value != before.episode || f.season is .Some(c) && c.value != before.season) {
+                let _ = library.run(mut d, "UPDATE library_files SET still=NULL, episode_title=NULL, episode_overview=NULL WHERE id=?1", [.Int(id)])?
+            }
+            f.store(mut d, id, !reset)?
+            said_item(mut d, id)?
+        })?
+    }
+    if said.status == 200 { s.changed() }
+    said.reply()
+}
+
+priv fn State.delete(s: State, id: i64, with_file: bool) -> Reply needs { World } fails { library.Error } {
+    let said = s.db.with { mut db =>
+        library.at_once(mut db, |d| {
+            let .Some((item, _)) = visible(mut d, id)? else { return Said { status: 404 } }
+            if with_file {
+                if (library.resolve(item.root, item.path) ?? "") != item.path { return Said { status: 403 } }
+                try { delete_file(item.path)? } catch { why => fail .Io { why } }
+            }
+            let _ = library.run(mut d, "DELETE FROM library_streams WHERE file_id=?1", [.Int(id)])?
+            let _ = library.run(mut d, "DELETE FROM library_files WHERE id=?1", [.Int(id)])?
+            Said { status: 204 }
+        })?
+    }
+    said.reply()
+}
+
+priv fn delete_file(path: str) needs { World } fails { std.sys.IoError } {
+    let at = std.text.rfind(path, "/") ?? 0
+    let dir = OpenFolder.at(path[0..at].clone())?
+    defer OpenFolder.close(move dir)
+    let fd = dir.file(name_of(path), false)?
+    let stat = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    if stat?.kind != .File { fail std.sys.io_of(std.os.EACCES, path) }
+    dir.remove(name_of(path))?
+}

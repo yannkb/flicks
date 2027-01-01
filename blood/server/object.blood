@@ -1,0 +1,36 @@
+/// An object in JSON, where it matters whether something is missing, `null`, or not known here.
+namespace server
+
+struct Object { priv keys: Vec<str>, priv values: Vec<std.json.Value> }
+
+/// None if it is no object, or has something twice or that isn't `known`.
+fn object(body: [u8], known: [str]) -> Option<Object> {
+    let v: Option<std.json.Value> = try std.json.decode_value_bytes(body, 127)
+    let .Some(.Object { keys, values }) = v else { return .None }
+    let out = Object { keys: [], values: [] }
+    for i in 0..keys.len() {
+        if !(known.any { k => k == keys[i] }) || out.keys.contains(keys[i]) { return .None }
+        out.keys.push(keys[i].clone())
+        out.values.push(values[i].clone())
+    }
+    .Some(out)
+}
+
+/// What is there, which can be `null`.
+fn Object.get(o: Object, key: str) -> Option<std.json.Value> {
+    for i in 0..o.keys.len() { if o.keys[i] == key { return .Some(o.values[i].clone()) } }
+    .None
+}
+
+fn Object.int(o: Object, key: str) -> Option<i64> { int_in(o.get(key)?) }
+
+fn int_in(v: std.json.Value) -> Option<i64> {
+    let .Number { value } = v else { return .None }
+    let text = value.text
+    // As in Rust, `-0` is no whole number.
+    if text == "-0" { .None } else { whole(text) }
+}
+
+fn Object.bool(o: Object, key: str) -> Option<bool> { if o.get(key)? is .Bool { value } { .Some(value) } else { .None } }
+
+fn Object.text(o: Object, key: str) -> Option<str> { if o.get(key)? is .Str { value } { .Some(value) } else { .None } }

@@ -1,0 +1,86 @@
+/// Pictures made smaller and encoded as H.264, in the colours of any screen.
+namespace server.hls
+
+priv fn config_of(t: Track) -> Option<(platform.Codec, Vec<u8>)> {
+    match t.plan.entry.codec { .Avc(c) => .Some((.H264, c.bytes())), .Hevc(c) => .Some((.Hevc, c.bytes())), _ => .None }
+}
+
+/// Whether the pictures of a track can be decoded here, and are as large as the file says.
+fn can_encode(t: Track) -> bool {
+    let .Some((codec, config)) = config_of(t) else { return false }
+    let .Some(v) = t.plan.entry.video else { return false }
+    (try platform.transcode_format(codec, config)) is .Ok(f) && f.crop.2 == v.width.to_u32() && f.crop.3 == v.height.to_u32()
+}
+
+/// Which pictures are encoded, and when each of them shows in the film.
+priv struct Shown { from: i64, to: i64, times: Vec<i64> = [], last: Option<i64> = .None, until: u64 }
+
+priv fn Shown.encode(mut s: Shown, mut e: platform.H264Encoder, f: platform.Frame) needs { platform.Mac } fails { No } {
+    on_time(s.until)?
+    if f.pts < s.from || f.pts >= s.to { return }
+    // Two pictures can have the same time in MP4, which the encoder doesn't take. So the second is a microsecond late
+    // there, and gets its time back after.
+    let time = if s.last is .Some(x) { std.num.max<i64>(f.pts, x + 1) } else { f.pts }
+    e.encode(f, time, false) ?? fail BAD
+    s.times.push(f.pts)
+    s.last = .Some(time)
+}
+
+priv fn Shown.encode_all(mut s: Shown, mut e: platform.H264Encoder, move frames: Vec<platform.Frame>) needs { platform.Mac } fails { No } {
+    let wrong: Option<No> = .None
+    Vec.drain_with(move frames) { move f =>
+        if wrong is .None && (try s.encode(mut e, f)) is .Err(why) { wrong = .Some(why) }
+        (move f).release()
+    }
+    if wrong is .Some(why) { fail why }
+}
+
+priv fn Shown.run(mut s: Shown, mut e: platform.H264Encoder, mut d: platform.Decoder, packets: [Packet]) needs { platform.Mac } fails { No } {
+    for p in packets {
+        on_time(s.until)?
+        s.encode_all(mut e, d.decode(p.data, p.pts_us) ?? fail BAD)?
+    }
+    on_time(s.until)?
+    s.encode_all(mut e, d.flush() ?? fail BAD)?
+    on_time(s.until)?
+}
+
+/// The start of the track and the part, which shows what is between the two cuts.
+fn encode_pictures(track: Track, tier: Tier, packets: [Packet], n: u32, cut: (u64, u64), delay_us: u64, until: u64) -> (Vec<u8>, Vec<u8>) needs { platform.Mac } fails { No } {
+    if packets.len() > 2065 { fail BAD }
+    let .Some((codec, config)) = config_of(track) else { fail BAD }
+    let each = scale(track.duration.to_u64(), US, track.plan.timescale)?
+    let d = platform.Decoder.for_transcode(codec, config, track.color()) ?? fail BAD
+    defer (move d).close()
+    let e = platform.H264Encoder.new(tier.width, tier.height, tier.bitrate, each.to_u32()) ?? fail BAD
+    let s = Shown { from: cut.0.to_i64() * 1000, to: cut.1.to_i64() * 1000, until }
+    if (try s.run(mut e, mut d, packets)) is .Err(why) {
+        (move e).close()
+        fail why
+    }
+    let out = (move e).finish() ?? fail BAD
+    let entry = container.mp4.Entry.avc(container.mp4.Avc.parse(out.avcc) ?? fail BAD, tier.width, tier.height)
+    let .Some(v) = entry.video else { fail BAD }
+    v.color = .Some(.Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false })
+    entry.video = .Some(v)
+    let start = container.mp4.cmaf.write_start([container.mp4.TrackPlan { entry, timescale: US }]) ?? fail BAD
+    if out.samples.is_empty() || out.samples.len() > s.times.len() || out.samples[0].pts < 0 { fail BAD }
+    let time = out.samples[0].pts.to_u64().checked_add(delay_us) ?? fail BAD
+    let data = std.bytes.Bytes.new()
+    let pieces: Vec<container.mp4.Piece> = []
+    for i in 0..out.samples.len() {
+        let x = out.samples[i]
+        // When it shows in the film. These have no pictures out of order, so this is all there is to say.
+        let shift = s.times[i] - x.pts
+        let duration: i64 = if i + 1 < out.samples.len() { out.samples[i + 1].pts - x.pts } else {
+            let found: Option<u32> = .None
+            for p in packets { if p.pts_us == s.times[i] { found = .Some(p.duration) } }
+            let .Some(ticks) = found else { fail BAD }
+            std.num.max<i64>(scale(ticks.to_u64(), US, track.plan.timescale)?.to_i64() + shift, 1)
+        }
+        if duration < 0 || duration > std.u32.MAX_U64.to_i64() || shift < std.i32.MIN.to_i64() || shift > std.i32.MAX.to_i64() { fail BAD }
+        pieces.push(container.mp4.Piece { size: x.data.len(), duration: duration.to_u32(), shift: shift.to_i32(), is_sync: x.key })
+        data.push_bytes(x.data)
+    }
+    (start, container.mp4.cmaf.write_segment(n, time, data.view_of(), pieces) ?? fail BAD)
+}

@@ -1,0 +1,158 @@
+/// The tables of the server itself: who may use it, with which devices, and its folders. The library keeps its own in the
+/// same file, and never touches `user_version`, which counts the changes of these.
+namespace server
+
+/// Each takes the tables one version up. Never edit one that is out there: add another.
+priv const MIGRATIONS: [str; 1] = ["
+    CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        admin INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE devices (
+        id INTEGER PRIMARY KEY,
+        key BLOB NOT NULL UNIQUE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE folders (
+        id INTEGER PRIMARY KEY,
+        path TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+    );
+"]
+
+/// A connection for work that takes long, beside the one that requests share.
+fn open_side(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { library.Error } {
+    let db = library.open_tables(path)?
+    let r = try library.run_plain(mut db, "PRAGMA foreign_keys=on")
+    if r is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    move db
+}
+
+/// Opens the database, which is made if there is none, and brings its tables up to date.
+fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let db = try { open_side(path)? } catch { why => fail .Library { why } }
+    let r = try prepare(mut db)
+    if r is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    move db
+}
+
+fn prepare(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let version = try {
+        library.run_plain(mut db, "PRAGMA journal_mode=wal")?
+        library.int_at(library.ask(mut db, "PRAGMA user_version", [])?, 0, 0)?
+    } catch { why => fail .Library { why } }
+    if version > MIGRATIONS.len().to_i64() { fail .NewerDb { version } }
+    try {
+        for i in std.num.max<i64>(version, 0).to_u64()..MIGRATIONS.len() {
+            library.at_once(mut db, |d| {
+                for part in MIGRATIONS[i].split(";") { if !std.text.trim(part).is_empty() { library.run_plain(mut d, part)? } }
+                library.run_plain(mut d, "PRAGMA user_version=${i + 1}")?
+            })?
+        }
+        library.migrate(mut db)?
+        library.run_plain(mut db, PROGRESS)?
+        library.run_plain(mut db, "CREATE INDEX IF NOT EXISTS progress_item ON progress(item_id)")?
+    } catch { why => fail .Library { why } }
+}
+
+/// How far each user is, which comes after the tables of the library.
+priv const PROGRESS: str = "CREATE TABLE IF NOT EXISTS progress (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_id INTEGER NOT NULL REFERENCES library_files(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK(position >= 0),
+    played INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+    PRIMARY KEY (user_id, item_id)
+)"
+
+fn unix_now() -> i64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns, 0) / 1_000_000_000 }
+
+@derive(std.Json, Show)
+struct User { id: i64, name: str, admin: bool }
+
+@derive(std.Json, Show)
+struct Device { id: i64, user: str, name: str, key: str, created_at: i64 }
+
+@derive(std.Json, Show)
+struct Folder { id: i64, path: str }
+
+/// Whose the device is that signed.
+struct Owner { device: i64, user: i64, admin: bool }
+
+fn flag(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1 } else { 0 }) }
+
+priv fn last_id(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { library.Error } { library.int_at(library.ask(mut db, "SELECT last_insert_rowid()", [])?, 0, 0)? }
+
+/// None if the name is taken.
+fn add_user(mut db: bsqlite.Database, name: str, admin: bool) -> Option<User> needs { std.sys.Fs, std.sys.Clock } fails { library.Error } {
+    if library.run(mut db, "INSERT INTO users (name, admin, created_at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", [library.text(name), flag(admin), .Int(unix_now())])? == 0 { return .None }
+    .Some(User { id: last_id(mut db)?, name: name.clone(), admin })
+}
+
+/// The user of this name, new if there is none. `admin` makes one of them, and never takes that away.
+fn ensure_user(mut db: bsqlite.Database, name: str, admin: bool) -> User needs { std.sys.Fs, std.sys.Clock } fails { library.Error } {
+    let _ = library.run(mut db, "INSERT INTO users (name, admin, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (name) DO UPDATE SET admin = admin OR excluded.admin", [library.text(name), flag(admin), .Int(unix_now())])?
+    user_at(library.ask(mut db, "SELECT id, name, admin FROM users WHERE name = ?1", [library.text(name)])?, 0)?
+}
+
+priv fn user_at(rows: bsqlite.RowSet, i: u64) -> User fails { library.Error } { User { id: library.int_at(rows, i, 0)?, name: library.text_at(rows, i, 1)?, admin: library.int_at(rows, i, 2)? != 0 } }
+
+fn users(mut db: bsqlite.Database) -> Vec<User> needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT id, name, admin FROM users ORDER BY name", [])?
+    let out: Vec<User> = []
+    for i in 0..rows.len() { out.push(user_at(rows, i)?) }
+    out
+}
+
+/// A key that is paired already moves to this user.
+fn add_device(mut db: bsqlite.Database, user: i64, key: [u8], name: str) needs { std.sys.Fs, std.sys.Clock } fails { library.Error } {
+    let _ = library.run(mut db, "INSERT INTO devices (key, user_id, name, created_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (key) DO UPDATE SET user_id = excluded.user_id, name = excluded.name", [.Blob(key.to_vec()), .Int(user), library.text(name), .Int(unix_now())])?
+}
+
+fn device_owner(mut db: bsqlite.Database, key: [u8]) -> Option<Owner> needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT devices.id, users.id, users.admin FROM devices
+             JOIN users ON users.id = devices.user_id WHERE devices.key = ?1", [.Blob(key.to_vec())])?
+    if rows.is_empty() { .None } else { .Some(Owner { device: library.int_at(rows, 0, 0)?, user: library.int_at(rows, 0, 1)?, admin: library.int_at(rows, 0, 2)? != 0 }) }
+}
+
+fn devices(mut db: bsqlite.Database) -> Vec<Device> needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT devices.id, users.name, devices.name, devices.key, devices.created_at
+         FROM devices JOIN users ON users.id = devices.user_id ORDER BY devices.id", [])?
+    let out: Vec<Device> = []
+    for i in 0..rows.len() {
+        let Option.Some(.Blob(key)) = rows.cell(i, 3) else { fail .Row { column: 3 } }
+        out.push(Device { id: library.int_at(rows, i, 0)?, user: library.text_at(rows, i, 1)?, name: library.text_at(rows, i, 2)?, key: client.encode(key), created_at: library.int_at(rows, i, 4)? })
+    }
+    out
+}
+
+/// None if it is there already.
+fn add_folder(mut db: bsqlite.Database, path: str) -> Option<Folder> needs { std.sys.Fs, std.sys.Clock } fails { library.Error } {
+    if library.run(mut db, "INSERT INTO folders (path, created_at) VALUES (?1, ?2) ON CONFLICT DO NOTHING", [library.text(path), .Int(unix_now())])? == 0 { return .None }
+    .Some(Folder { id: last_id(mut db)?, path: path.clone() })
+}
+
+fn folders(mut db: bsqlite.Database) -> Vec<Folder> needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT id, path FROM folders ORDER BY path", [])?
+    let out: Vec<Folder> = []
+    for i in 0..rows.len() { out.push(Folder { id: library.int_at(rows, i, 0)?, path: library.text_at(rows, i, 1)? }) }
+    out
+}
+
+/// A device or a folder. False if there is none of this number.
+fn remove(mut db: bsqlite.Database, table: str, id: i64) -> bool needs { std.sys.Fs } fails { library.Error } { library.run(mut db, "DELETE FROM $table WHERE id = ?1", [.Int(id)])? > 0 }
+
+/// How many rows a table has.
+fn count(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } fails { library.Error } { library.int_at(library.ask(mut db, "SELECT count(*) FROM $table", [])?, 0, 0)? }

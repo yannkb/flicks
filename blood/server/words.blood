@@ -1,0 +1,128 @@
+/// The words of a command line: what is asked, and the options with it.
+namespace server
+
+priv const HELP: str = "A Flicks server and its admin commands
+
+Usage: flicks <command>
+
+The server:
+  serve [--name <name>] [--web <folder>]  Run the server on port 7686
+      --name                                What devices call it (default: this machine's name)
+      --web                                 Serve the web app at `/` from this folder
+  service install [--name] [--web]        Run `flicks serve` at login (at boot on Linux) and keep it running
+  service uninstall                       Stop the service and remove it
+  status                                  Show whether the server is running, and what it holds
+
+What it holds:
+  folder add <path> | rm <id> | ls        Add, remove or list media folders
+  user add <name> [--admin] | ls          Add or list users
+  device ls | rm <id>                     List or remove paired devices
+  pair [--user <name>] [--admin] [--addr <host:port>]...
+                                          Open a 5-minute window to pair a device, and print its QR code and link
+      --user                                Whose device it is, created if needed (\"admin\" when only --admin is given)
+      --admin                               Make that user an admin
+      --addr                                Another address to put first in the link, such as a tunnel (repeatable)
+
+This machine as a device of other servers:
+  connect <link>                          Pair with a server, from the link `flicks pair` printed there
+  ls [--per-server]                       List the library merged from every server, or each on its own
+  get <id> --range <start-end> [--out <file>] [--server <name>]
+                                          Read a byte range of a file, both ends included
+  download <id> [--server <name>]         Download a file, or go on with it
+  downloads [rm <id> [--server <name>]]   List downloads, or delete one
+
+  -h, --help                              Show this
+  -V, --version                           Show the version
+"
+
+/// What was asked, as typed and checked. `names` are the words of the command.
+struct Asked { names: Vec<str>, values: Vec<str> = [], options: Vec<(str, str)> = [] }
+
+/// The words of a command, what follows them, and its options. Those with `=` take a value.
+priv struct Shape { names: str, values: u64, options: str, is_id: bool = false }
+
+priv const SHAPES: [Shape; 20] = [
+    Shape { names: "serve", values: 0, options: "name= web=" }, Shape { names: "service install", values: 0, options: "name= web=" }, Shape { names: "service uninstall", values: 0, options: "" }
+    Shape { names: "status", values: 0, options: "" }, Shape { names: "folder add", values: 1, options: "" }, Shape { names: "folder rm", values: 1, options: "", is_id: true }, Shape { names: "folder ls", values: 0, options: "" }
+    Shape { names: "user add", values: 1, options: "admin" }, Shape { names: "user ls", values: 0, options: "" }, Shape { names: "device ls", values: 0, options: "" }, Shape { names: "device rm", values: 1, options: "", is_id: true }
+    Shape { names: "pair", values: 0, options: "user= admin addr=" }, Shape { names: "connect", values: 1, options: "" }, Shape { names: "ls", values: 0, options: "per-server" }
+    Shape { names: "get", values: 1, options: "range= out= server=", is_id: true }, Shape { names: "download", values: 1, options: "server=", is_id: true }, Shape { names: "downloads rm", values: 1, options: "server=", is_id: true }
+    Shape { names: "downloads", values: 0, options: "" }, Shape { names: "help", values: 0, options: "" }, Shape { names: "version", values: 0, options: "" }
+]
+
+fn Asked.is(a: Asked, names: str) -> bool { std.text.join(a.names, " ") == names }
+
+fn Asked.option(a: Asked, name: str) -> Option<str> {
+    for o in a.options { if o.0 == name { return .Some(o.1.clone()) } }
+    .None
+}
+
+fn Asked.id(a: Asked) -> i64 { whole(a.values[0]) ?? 0 }
+
+priv fn usage(move message: str) -> Error { .Usage { message } }
+
+/// Reads the words, or says what is wrong with them.
+fn read_words(words: [str]) -> Asked fails { Error } {
+    let help = "For more, try `flicks --help`."
+    let a = Asked { names: [] }
+    let plain = false
+    let shape: Option<Shape> = .None
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if !plain && word == "--" {
+            plain = true
+            continue
+        }
+        if !plain && (word == "-h" || word == "--help") { return Asked { names: ["help"] } }
+        if !plain && a.names.is_empty() && (word == "-V" || word == "--version") { return Asked { names: ["version"] } }
+        if !plain && word.len() > 1 && word.starts_with("-") {
+            let (name, value): (str, Option<str>) = (word.clone(), .None)
+            if word.starts_with("--") {
+                if (try word.find("=")) is .Ok(at) {
+                    name = word[..at].clone()
+                    value = .Some(word[at + 1..].clone())
+                }
+            } else if word.starts_with("-o") {
+                // `-o FILE`, `-oFILE` and `-o=FILE`.
+                name = "--out"
+                if word.len() > 2 { value = .Some(word[(if word.starts_with("-o=") { 3u64 } else { 2 })..].clone()) }
+            }
+            let known: [str] = if shape is .Some(s) { s.options.split(" ") } else { [] }
+            let bare = name[std.num.min<u64>(2, name.len())..].clone()
+            if name.starts_with("--") && known.any({ k => k == "$bare=" }) {
+                if value is .None && i < words.len() {
+                    value = .Some(words[i].clone())
+                    i += 1
+                }
+                let .Some(v) = value else { fail usage("$name needs a value. $help") }
+                if bare != "addr" && a.option(bare) is .Some(_) { fail usage("$name can't be given twice. $help") }
+                a.options.push((bare, v))
+            } else if name.starts_with("--") && value is .None && known.any({ k => k == bare }) { a.options.push((bare, "")) } else { fail usage("unexpected option '$word'. $help") }
+            continue
+        }
+        // Commands of two words first.
+        if shape is .None || a.values.is_empty() && a.names.len() == 1 {
+            let longer = if a.names.is_empty() { word.clone() } else { "${std.text.join(a.names, " ")} $word" }
+            let found: Option<Shape> = .None
+            let begins = false
+            for s in SHAPES {
+                if s.names == longer { found = .Some(s.clone()) }
+                if s.names.starts_with("$longer ") { begins = true }
+            }
+            if found.is_some() || begins {
+                shape = found
+                a.names.push(word)
+                continue
+            }
+            if shape is .None { fail usage("unknown command '$longer'. $help") }
+        }
+        a.values.push(word)
+    }
+    let .Some(s) = shape else { fail usage(if a.names.is_empty() { HELP.clone() } else { "'${a.names[0]}' needs another word. $help" }) }
+    if a.values.len() != s.values { fail usage(if a.values.len() > s.values { "unexpected '${a.values[s.values]}'. $help" } else { "'${s.names}' needs a value. $help" }) }
+    if s.is_id && whole(a.values[0]) is .None { fail usage("'${a.values[0]}' is not an id. $help") }
+    if a.is("get") && a.option("range") is .None { fail usage("'get' needs --range. $help") }
+    a
+}

@@ -1,0 +1,158 @@
+/// What a film can be played as, and what each of those is called.
+namespace server.hls
+
+@derive(Copy, Eq, Show)
+enum Rendition {
+    /// A track as it is in the file.
+    Direct { track: u64 }
+    /// The pictures, made smaller to this height.
+    Video { height: u64 }
+    /// A sound track in stereo.
+    Stereo { track: u64 }
+}
+
+fn Rendition.text(r: Rendition) -> str { match r { .Direct { track } => "$track", .Video { height } => "v$height", .Stereo { track } => "a$track" } }
+
+fn Rendition.read(text: str) -> Option<Rendition> {
+    if text.starts_with("v") { return match text { "v1080" => .Some(.Video { height: 1080 }), "v720" => .Some(.Video { height: 720 }), "v480" => .Some(.Video { height: 480 }), _ => .None } }
+    if text.starts_with("a") { return .Some(.Stereo { track: number(text[1..])? }) }
+    .Some(.Direct { track: number(text)? })
+}
+
+/// The track of the file it is made of.
+fn Rendition.source(r: Rendition, video: u64) -> u64 { match r { .Direct { track } | .Stereo { track } => track, .Video { .. } => video } }
+
+/// What can be asked for.
+@derive(Copy, Eq, Show)
+enum Part {
+    Master
+    List { of: Rendition }
+    Start { of: Rendition }
+    Segment { of: Rendition, at: u64 }
+}
+
+fn Part.read(text: str) -> Option<Part> {
+    if text == "master.m3u8" { return .Some(.Master) }
+    if text.ends_with(".m3u8") { return .Some(.List { of: Rendition.read(text[..text.len() - 5])? }) }
+    let Result.Ok(at) = try text.find("/") else { return .None }
+    let of = Rendition.read(text[..at])?
+    let name = text[at + 1..].clone()
+    if name == "init.mp4" { return .Some(.Start { of }) }
+    if name.ends_with(".m4s") { .Some(.Segment { of, at: number(name[..name.len() - 4])? }) } else { .None }
+}
+
+fn Part.text(p: Part) -> str {
+    match p {
+        .Master => "master.m3u8"
+        .List { of } => "${of.text()}.m3u8"
+        .Start { of } => "${of.text()}/init.mp4"
+        .Segment { of, at } => "${of.text()}/$at.m4s"
+    }
+}
+
+fn Part.track(p: Part) -> Option<Rendition> { match p { .Master => .None, .List { of } | .Start { of } | .Segment { of, .. } => .Some(of) } }
+
+/// Whether an encoder has to make it.
+fn Part.is_encoded(p: Part) -> bool {
+    match p {
+        .Start { of } => of is .Video { .. }
+        .Segment { of, .. } => !(of is .Direct { .. })
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------- sizes
+
+/// Pictures made smaller.
+@derive(Copy, Eq, Show)
+struct Tier { name: Rendition, width: u16, height: u16, bitrate: u32 }
+
+priv const SIZES: [(u64, u64, u32); 3] = [(1920, 1080, 8_000_000), (1280, 720, 3_000_000), (854, 480, 1_200_000)]
+
+/// The sizes below that of the film, if its pictures can be encoded again. `rate` is how many bits a second it has.
+fn tiers_of(video: Track, cuts: [u64], rate: u64) -> Vec<Tier> {
+    let .Some(v) = video.plan.entry.video else { return [] }
+    let (w, h) = (v.width.to_u64(), v.height.to_u64())
+    let picture_us = video.duration.to_u64() * 1_000_000 / video.plan.timescale.to_u64()
+    for i in 1..cuts.len() { if cuts[i] - cuts[i - 1] > 32_000 { return [] } }
+    if !platform.has_h264_encoder() || picture_us < 16_666 || picture_us > 1_000_000 || w * h > 4096 * 2304 { return [] }
+    let (across, down) = v.pixel_aspect ?? (1, 1)
+    if across == 0 || down == 0 { return [] }
+    // At most 48 bits each, and 11 more below.
+    let (wide, high) = (w * across.to_u64(), h * down.to_u64())
+    let out: Vec<Tier> = []
+    for (most_w, most_h, bitrate) in SIZES {
+        // Nothing gets larger, and nothing takes more than the film itself.
+        if w <= most_w && h <= most_h || bitrate.to_u64() + 192_000 >= rate { continue }
+        let (width, height) = if wide * most_h >= high * most_w { (most_w, even(most_w * high, wide)) } else { (even(most_h * wide, high), most_h) }
+        if width >= 2 && height >= 2 && width <= w && height <= h { out.push(Tier { name: .Video { height: most_h }, width: width.to_u16(), height: height.to_u16(), bitrate }) }
+    }
+    out
+}
+
+/// The nearest even number.
+priv fn even(n: u64, d: u64) -> u64 { (n + d) / (d * 2) * 2 }
+
+// ---------------------------------------------------------------- the first list
+
+fn is_language(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) }
+
+/// What there is to choose from. `delay` is how much later than in the film all of it is.
+fn master_of(tracks: [Track], video: Track, tiers: [Tier], rate: u64, hdr: Option<str>, suffix: str, delay: u64) -> str {
+    // Some films only say in the pictures what light they are for.
+    let transfer = match video.color() {
+        .Some(.Nclx { transfer, .. }) if transfer != 2 => transfer
+        .Some(.Nclc { transfer, .. }) if transfer != 2 => transfer
+        _ => video.transfer.to_u16()
+    }
+    let light = if transfer == 16 || transfer == 2 && hdr == .Some("hdr10") { ",VIDEO-RANGE=PQ" } else if transfer == 18 || transfer == 2 && hdr == .Some("hlg") { ",VIDEO-RANGE=HLG" } else { "" }
+    let out = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-SESSION-DATA:DATA-ID=\"org.flicks.presentation-delay-us\",VALUE=\"$delay\"\n"
+    // Nothing says that each part can be decoded alone: in films with open groups of pictures it can't.
+    let codecs: Vec<str> = [video.codec.clone()]
+    let n: u64 = 0
+    for t in tracks {
+        if t.video { continue }
+        n += 1
+        if !codecs.contains(t.codec) { codecs.push(t.codec.clone()) }
+        let language = if is_language(t.plan.language) { t.plan.language.clone() } else { "und" }
+        let first = if n == 1 { "YES" } else { "NO" }
+        let channels: u32 = if t.plan.entry.audio is .Some(a) { a.channels } else { 0 }
+        let sounds: Vec<(str, u32, Rendition)> = [("audio", channels, .Direct { track: t.index })]
+        if !tiers.is_empty() { sounds.push(("stereo", 2, .Stereo { track: t.index })) }
+        for (group, count, r) in sounds {
+            out.push("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"$group\",NAME=\"Audio $n\",DEFAULT=$first,AUTOSELECT=YES,CHANNELS=\"$count\",LANGUAGE=\"$language\",URI=\"${r.text()}.m3u8$suffix\"\n")
+        }
+    }
+    codecs.sort_by { a, b => a.cmp(b) }
+    let size = if video.plan.entry.video is .Some(v) { ",RESOLUTION=${v.width}x${v.height}" } else { "" }
+    let pace = std.text.fmt_f64_fixed_ties_even(video.plan.timescale.to_f64() / video.duration.to_f64(), 3)
+    out.push("#EXT-X-STREAM-INF:BANDWIDTH=${rate.saturating_mul(2)},AVERAGE-BANDWIDTH=$rate,CODECS=\"${std.text.join(codecs, ",")}\"$size,FRAME-RATE=$pace$light${if n > 0 { ",AUDIO=\"audio\"" } else { "" }}\n${video.index}.m3u8$suffix\n")
+    for t in tiers {
+        let all = t.bitrate + if n > 0 { 192_000 } else { 0 }
+        out.push("#EXT-X-STREAM-INF:BANDWIDTH=${all * 5 / 4 + 32_000},AVERAGE-BANDWIDTH=$all,CODECS=\"avc1.64002a${if n > 0 { ",mp4a.40.2" } else { "" }}\",RESOLUTION=${t.width}x${t.height},FRAME-RATE=$pace,VIDEO-RANGE=SDR${if n > 0 { ",AUDIO=\"stereo\"" } else { "" }}\n${t.name.text()}.m3u8$suffix\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------- what was encoded
+
+priv const MOST_KEPT: u64 = 32 << 20
+
+/// The parts that were encoded last, by file and name, the newest last. Who may see them is checked each time before.
+pub struct Cache { priv kept: Vec<(str, Vec<u8>)> = [] }
+
+fn Cache.get(mut c: Cache, name: str) -> Option<Vec<u8>> {
+    let i = c.kept.find_index { x => x.0 == name }?
+    let hit = c.kept.remove(i) ?? return .None
+    c.kept.push(hit.clone())
+    .Some(hit.1)
+}
+
+fn Cache.put(mut c: Cache, name: str, data: [u8]) {
+    if data.len() > MOST_KEPT { return }
+    c.kept.retain { x => x.0 != name }
+    let size = data.len()
+    for x in c.kept { size += x.1.len() }
+    while c.kept.len() >= 16 || size > MOST_KEPT { size -= (c.kept.remove(0) ?? break).1.len() }
+    c.kept.push((name.clone(), data.to_vec()))
+}

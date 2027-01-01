@@ -1,0 +1,293 @@
+/// Films that an admin sends, in pieces that follow each other. The library sees one once it is whole and known to be a
+/// film. An upload doesn't outlive the server.
+namespace server
+
+priv const MOST_SIZE: u64 = 200 * 1024 * 1024 * 1024
+/// How long one is kept when no piece comes.
+priv const IDLE_NS: u64 = 30 * 60 * SECOND
+const MOST_UPLOADS: u64 = 8
+
+linear struct Upload {
+    id: str
+    folder: i64
+    root: str
+    filename: str
+    size: u64
+    fields: Fields
+    dir: OpenFolder
+    /// Its name while it isn't whole, in `root`.
+    part: str
+    file: std.os.Fd
+    parsed: metadata.Parsed
+    kind: Kind
+    /// Where it goes, in `root`.
+    target: str
+    received: u64
+    touched: u64
+}
+
+/// Lets go of one. What is left of it is removed.
+fn Upload.drop(move u: Upload) needs { System, std.sys.Fs, std.sys.Stdio } {
+    let Upload { dir, file, part, .. } = move u
+    std.sys.Fs.close_quiet(move file)
+    if (try dir.remove(part)) is .Err(why) && why.kind != .NotFound { std.sys.Stdio.eprintln("upload cleanup: $why") }
+    OpenFolder.close(move dir)
+}
+
+/// A place for one, with its lock: a slow end of one doesn't hold the others. `ids` says which are taken.
+struct Uploads { ids: std.sync.Mutex<Vec<str>>, slots: Vec<std.sync.Mutex<Vec<Upload>>> }
+
+fn Uploads.new() -> Uploads {
+    let slots: Vec<std.sync.Mutex<Vec<Upload>>> = []
+    let ids: Vec<str> = []
+    for _ in 0..MOST_UPLOADS {
+        slots.push(std.sync.Mutex.new(Vec.new_linear<Upload>()))
+        ids.push("")
+    }
+    Uploads { ids: std.sync.Mutex.new(ids), slots }
+}
+
+fn Uploads.close(move all: Uploads) needs { System, std.sys.Fs, std.sys.Stdio } {
+    let Uploads { ids, slots } = move all
+    let _ = std.sync.Mutex.into_inner(move ids)
+    Vec.drain_with(move slots) { move slot => Vec.drain_with(std.sync.Mutex.into_inner(move slot)) { move u => Upload.drop(move u) } }
+}
+
+/// Removes those that nobody goes on with.
+fn Uploads.expire(all: Uploads, now: u64) needs { System, std.sys.Fs, std.sys.Stdio } {
+    for i in 0..MOST_UPLOADS {
+        let _ = all.slots[i].try_with { mut slot => if !slot.is_empty() && now.saturating_sub(slot[0].touched) >= IDLE_NS { all.free(mut slot, i) } }
+    }
+}
+
+priv fn Uploads.free(all: Uploads, mut slot: Vec<Upload>, i: u64) needs { System, std.sys.Fs, std.sys.Stdio } {
+    while move (try slot.pop()) is .Ok(u) { Upload.drop(move u) }
+    all.ids.with { mut ids => ids[i] = "" }
+}
+
+/// Removes what a server with this key left behind when it stopped. Others can use the same folders.
+fn State.clean_uploads(s: State) needs { World } fails { library.Error } {
+    let start = ".flicks-upload-${s.public.text()}."
+    for f in s.db.with({ mut db => folders(mut db)? }) {
+        let Result.Ok(list) = try std.sys.Fs.list(f.path) else { continue }
+        for e in list {
+            let .Some(token) = between(e.name, start, ".part") else { continue }
+            if (client.decode(token, 16) ?? []).len() != 16 || !((try std.sys.Fs.lstat("${f.path}/${e.name}")) is .Ok(x) && x.kind == .File) { continue }
+            let Result.Ok(dir) = move try OpenFolder.at(f.path) else { continue }
+            if (try dir.remove(e.name)) is .Err(why) { std.sys.Stdio.eprintln("abandoned upload cleanup: $why") }
+            OpenFolder.close(move dir)
+        }
+    }
+}
+
+/// Names that Windows keeps for itself, which a shared disk can meet.
+priv fn is_reserved(name: str) -> bool {
+    let stem = name[0..(name.find(".") ?? name.len())].clone()
+    while stem.ends_with(" ") { stem = stem[0..stem.len() - 1].clone() }
+    stem = std.text.ascii_upper_str(stem)
+    if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$$" || stem == "CONOUT$$" { return true }
+    if !(stem.starts_with("COM") || stem.starts_with("LPT")) { return false }
+    match stem[3..] { "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true, _ => false }
+}
+
+priv fn is_illegal(c: u32) -> bool { c < 32 || c >= 127 && c < 160 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' }
+
+fn is_film_name(name: str) -> bool {
+    if name.len() > 255 || name.starts_with(".") || name.ends_with(" ") || name.ends_with(".") || name.contains("..") || is_reserved(name) { return false }
+    for c in name.chars() { if is_illegal(c) { return false } }
+    let dot = std.text.rfind(name, ".") ?? return false
+    match std.text.ascii_lower_str(name[dot + 1..].clone()) { "mkv" | "mp4" | "m4v" | "mov" | "webm" | "ts" | "avi" => true, _ => false }
+}
+
+/// `Movies/Dune (2021)/<file>` or `TV/Show/Season 01/<file>`.
+fn destination(filename: str, p: metadata.Parsed, kind: Kind) -> str {
+    let title = ""
+    for c in p.title.chars() { if is_illegal(c) { title.push("_") } else { title.push_char(std.text.Char(c)) } }
+    while title.starts_with(" ") || title.starts_with(".") { title = title[1..].clone() }
+    while title.ends_with(" ") || title.ends_with(".") { title = title[0..title.len() - 1].clone() }
+    if title.len() > 220 {
+        let end: u64 = 220
+        while end > 0 && title.byte(end) & 0xC0 == 0x80 { end -= 1 }
+        title = title[0..end].clone()
+    }
+    if title.is_empty() { title = "Untitled" }
+    if is_reserved(title) { title = "_$title" }
+    match kind {
+        .Tv => if p.season is .Some(n) { "TV/$title/Season ${if n < 10 { "0" } else { "" }}$n/$filename" } else { "TV/$title/$filename" }
+        .Movie => if p.year is .Some(y) { "Movies/$title ($y)/$filename" } else { "Movies/$title/$filename" }
+        .Other => "Uploads/$filename"
+    }
+}
+
+@derive(std.Json)
+priv struct Guess { title: str, year: Option<u16>, season: Option<u16>, episode: Option<u16>, media_type: str }
+
+@derive(std.Json)
+priv struct Started { upload_id: str, chunk_size: u64, target_relpath: str, parsed: Guess }
+
+@derive(std.Json)
+priv struct Expected { expected_offset: u64 }
+
+@derive(std.Json)
+priv struct Received { upload_id: str, received: u64, size: u64 }
+
+fn State.upload(s: State, h: Head, path: str, body: [u8]) -> Reply needs { World } fails { library.Error } {
+    if path == "uploads" { return if h.method == "POST" { s.start_upload(body)? } else { Reply.status(404) } }
+    let rest = path[8..].clone()
+    let cut = rest.find("/") ?? rest.len()
+    let (id, action) = (rest[0..cut].clone(), rest[cut..].clone())
+    let place = s.uploads.ids.with { mut ids =>
+        let at: Option<u64> = .None
+        for i in 0..ids.len() { if !id.is_empty() && ids[i] == id { at = .Some(i) } }
+        at
+    }
+    let .Some(place) = place else { return Reply.status(404) }
+    let offset: u64 = 0
+    match "${h.method} $action" {
+        "PUT " => {
+            let q = h.query ?? ""
+            let given: Option<u64> = if q.starts_with("offset=") { client.digits(if q.starts_with("offset=+") { q[8..] } else { q[7..] }) } else { .None }
+            offset = given ?? return Reply.error(400, "missing or invalid offset")
+        }
+        "DELETE " | "POST /finish" => {}
+        _ => return Reply.status(404)
+    }
+    let said = s.uploads.slots[place].with { mut slot =>
+        // It can have ended while this waited.
+        if slot.is_empty() || slot[0].id != id { return Said { status: 404 } }
+        let now = now_ns()
+        if now.saturating_sub(slot[0].touched) >= IDLE_NS {
+            s.uploads.free(mut slot, place)
+            return Said { status: 404 }
+        }
+        slot[0].touched = now
+        if h.method == "PUT" { return slot[0].append(offset, body)? }
+        let said = if h.method == "DELETE" {
+            try { slot[0].dir.remove(slot[0].part)? } catch { why => fail .Io { why } }
+            Said { status: 204 }
+        } else { s.finish_upload(slot[0])? }
+        if said.status < 300 { s.uploads.free(mut slot, place) }
+        said
+    }
+    if h.method == "POST" && said.status == 200 { s.changed() }
+    said.reply()
+}
+
+priv fn State.start_upload(s: State, body: [u8]) -> Reply needs { World } fails { library.Error } {
+    let known = [f.clone() for f in FIELDS]
+    for k in ["folder_id", "filename", "size"] { known.push(k.clone()) }
+    let .Some(o) = object(body, known) else { return Reply.status(400) }
+    let fields = match try read_fields(o) {
+        .Ok(f) => f
+        .Err(_) => return Reply.status(400)
+    }
+    let size: Option<u64> = if o.get("size") is .Some(.Number { value }) { client.digits(value.text) } else { .None }
+    let (.Some(folder), .Some(filename), .Some(size)) = (o.int("folder_id"), o.text("filename"), size) else { return Reply.status(400) }
+    if !is_film_name(filename) || !fields.is_valid() || size == 0 || size > MOST_SIZE { return Reply.error(400, "invalid filename, size, or metadata") }
+    let rows = s.db.with { mut db => library.ask(mut db, "SELECT path FROM folders WHERE id=?1", [.Int(folder)])? }
+    if rows.is_empty() { return Reply.error(404, "no such library folder") }
+    let root = library.text_at(rows, 0, 0)?
+    let Result.Ok(token) = try client.random(16) else { return Reply.status(500) }
+    let id = "${s.public.text()}.${client.encode(token)}"
+    let parsed = metadata.parse(filename)
+    fields.apply(mut parsed)
+    let kind = fields.media_type ?? kind_by_name(parsed)
+    let target = destination(filename, parsed, kind)
+    let place = s.uploads.ids.with { mut ids =>
+        let at: Option<u64> = .None
+        for i in 0..ids.len() { if at is .None && ids[i].is_empty() { at = .Some(i) } }
+        if at is .Some(i) { ids[i] = id.clone() }
+        at
+    }
+    let .Some(place) = place else { return Reply.error(429, "8 uploads already active") }
+    let part = ".flicks-upload-$id.part"
+    let Result.Ok(dir) = move try OpenFolder.at(root) else {
+        s.uploads.ids.with { mut ids => ids[place] = "" }
+        return Reply.error(403, "library root unavailable or symlinked")
+    }
+    let file = match move try dir.file(part, true) {
+        .Ok(f) => move f
+        .Err(why) => {
+            OpenFolder.close(move dir)
+            s.uploads.ids.with { mut ids => ids[place] = "" }
+            fail .Io { why }
+        }
+    }
+    let started = Started {
+        upload_id: id.clone(), chunk_size: MOST_PIECE, target_relpath: target.clone()
+        parsed: Guess { title: parsed.title.clone(), year: parsed.year, season: parsed.season, episode: parsed.episode, media_type: kind.name() }
+    }
+    let u = Upload { id, folder, root, filename, size, fields, dir, part, file, parsed, kind, target, received: 0, touched: now_ns() }
+    s.uploads.slots[place].with { mut slot => slot.push_linear(move u) }
+    Reply.json(started)
+}
+
+priv fn Upload.append(mut u: Upload, offset: u64, data: [u8]) -> Said needs { std.sys.Fs } fails { library.Error } {
+    if offset != u.received { return Said { status: 409, text: std.json.encode(Expected { expected_offset: u.received }) } }
+    if data.is_empty() || data.len() > u.size - offset { return said_error(400, "chunk is empty or exceeds the declared size") }
+    // At its place, so that a piece that was cut off can come again.
+    try {
+        let done: u64 = 0
+        while done < data.len() { done += std.sys.Fs.write_at(u.file, offset + done, data[done..])? }
+    } catch { why => fail .Io { why } }
+    u.received += data.len()
+    Said { status: 200, text: std.json.encode(Received { upload_id: u.id.clone(), received: u.received, size: u.size }) }
+}
+
+priv fn State.finish_upload(s: State, u: Upload) -> Said needs { World } fails { library.Error } {
+    if u.received != u.size { return said_error(400, "upload is incomplete") }
+    let Result.Ok(facts) = try library.probe(u.file, u.target) else { return said_error(400, "unrecognized or invalid media") }
+    let stat = try { std.sys.Fs.stat_fd(u.file)? } catch { why => fail .Io { why } }
+    if stat.len != u.received { return said_error(409, "partial file changed") }
+    let (found, tried): (Option<metadata.Match>, bool) = (.None, false)
+    if s.tmdb is .Some(tmdb) {
+        match try look_up(tmdb, "${s.places.data_dir}/artwork", u.parsed, u.kind) {
+            .Ok(m) => {
+                found = m
+                tried = true
+            }
+            .Err(why) => std.sys.Stdio.eprintln("upload TMDB lookup: $why")
+        }
+    }
+    // A connection of its own: requests go on meanwhile.
+    let db = open_side(s.db_path())?
+    defer bsqlite.Database.close(move db)
+    library.run_plain(mut db, "BEGIN IMMEDIATE")?
+    defer { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+    if library.ask(mut db, "SELECT 1 FROM folders WHERE id=?1 AND path=?2", [.Int(u.folder), library.text(u.root)])?.is_empty() { return said_error(404, "library folder was removed") }
+    let Result.Ok(root) = move try OpenFolder.at(u.root) else { return Said { status: 403 } }
+    defer OpenFolder.close(move root)
+    if !root.is_same(u.dir) { return Said { status: 403 } }
+    let Result.Ok(partial) = move try root.file(u.part, false) else { return Said { status: 409 } }
+    let same = System.same(partial.borrow().raw_fd(), u.file.borrow().raw_fd()) == 1
+    std.sys.Fs.close_quiet(move partial)
+    if !same { return Said { status: 409 } }
+    let parent = u.target[0..(std.text.rfind(u.target, "/") ?? 0)].clone()
+    let Result.Ok(dir) = move try root.make(parent) else { return said_error(403, "cannot create a plain destination directory") }
+    defer OpenFolder.close(move dir)
+    let dot = std.text.rfind(u.filename, ".") ?? u.filename.len()
+    for count in 1u64..=10_000 {
+        let name = if count == 1 { u.filename.clone() } else { "${u.filename[0..dot]} ($count)${u.filename[dot..]}" }
+        match try root.move_new(u.part, dir, name) {
+            .Ok(_) => {}
+            .Err(why) => {
+                if why.kind != .Exists { fail .Io { why } }
+                if try { dir.is_link(name)? } catch { why => fail .Io { why } } { return Said { status: 403 } }
+                continue
+            }
+        }
+        let r = try u.store(mut db, facts, "${u.root}/$parent/$name", stat.modified.ns, found, tried)
+        if r is .Err(_) { try { dir.move_new(name, root, u.part)? } catch { why => fail .Io { why } } }
+        return r?
+    }
+    said_error(409, "too many filename collisions")
+}
+
+priv fn Upload.store(u: Upload, mut db: bsqlite.Database, facts: library.Probed, path: str, modified: i64, found: Option<metadata.Match>, tried: bool) -> Said needs { std.sys.Fs, std.sys.Clock } fails { library.Error } {
+    let id = facts.insert(mut db, u.root, path, modified, u.parsed)?
+    replace_match(mut db, id, found, tried)?
+    u.fields.store(mut db, id, u.fields.any())?
+    let said = said_item(mut db, id)?
+    library.run_plain(mut db, "COMMIT")?
+    said
+}

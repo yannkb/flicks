@@ -1,0 +1,169 @@
+/// A film in Matroska whose pictures all last as long. It needs the table of places to start from, as the rest isn't read.
+namespace server.hls
+
+struct Mkv { film: container.mkv.Demuxer, video: u64 }
+
+fn Mkv.open() -> Mkv needs { container.Source } fails { No } {
+    let film = container.mkv.Demuxer.open(container.mkv.Options { most_read: 16 << 20 }) ?? fail BAD
+    if film.film().cues.is_empty() || film.film().tracks.len() > 32 { fail BAD }
+    let .Some(video) = film.film().tracks.find_index({ t => t.enabled && t.video.is_some() }) else { fail BAD }
+    Mkv { film: move film, video }
+}
+
+fn is_dolby(c: container.mkv.Codec) -> bool { c is .Ac3 || c is .Eac3 }
+
+/// What a track needs to be streamed, with its first frame if it is Dolby. None if it can't be.
+priv fn plan_of(t: container.mkv.Track, index: u64, frame: Option<Vec<u8>>) -> Option<Track> fails { No } {
+    if !t.enabled || !t.readable() { return .None }
+    let partial: Option<container.mp4.Color> = .None
+    let duration: u32 = 0
+    let entry: container.mp4.Entry = match t.codec {
+        .Avc { avcc: config } | .Hevc { hvcc: config } => {
+            let .Some(v) = t.video else { fail BAD }
+            if v.interlaced == 1 || v.width > 65535 || v.height > 65535 { fail BAD }
+            // Without the length of a picture, nothing says when to decode it.
+            let each = t.default_duration ?? 0
+            if each < 1_000_000 || each > 1_000_000_000 { fail BAD }
+            duration = (each / 1000).to_u32()
+            let (w, h) = (v.width.to_u16(), v.height.to_u16())
+            let e = if t.codec is .Avc { .. } { container.mp4.Entry.avc(container.mp4.Avc.parse(config) ?? fail BAD, w, h) } else { container.mp4.Entry.hevc(container.mp4.Hevc.parse(config) ?? fail BAD, w, h) }
+            let .Some(shown) = e.video else { fail BAD }
+            if v.pixel_aspect() != (1, 1) { shown.pixel_aspect = .Some(v.pixel_aspect()) }
+            if v.color is .Some(c) {
+                let (primaries, transfer, matrix) = (color_code(c.primaries), color_code(c.transfer), color_code(c.matrix))
+                let ranged = c.range == .Some(1) || c.range == .Some(2)
+                let color: container.mp4.Color = if ranged { .Nclx { primaries, transfer, matrix, full_range: c.range == .Some(2) } } else { .Nclc { primaries, transfer, matrix } }
+                if ranged && primaries != 2 && transfer != 2 && matrix != 2 { shown.color = .Some(color) } else { partial = .Some(color) }
+            }
+            e.video = .Some(shown)
+            e
+        }
+        .Aac { config } => {
+            let (kind, rate, _) = container.mp4.read_asc(config) ?? fail BAD
+            // Frames of 960 samples, and those with an upper half, last otherwise.
+            if kind != 2 || rate == 0 || config.len() < 2 || config[1] & 4 != 0 { return .None }
+            duration = 1024
+            container.mp4.Entry.aac(config.clone(), channels_of(t)?, rate)
+        }
+        .Ac3 | .Eac3 => {
+            let .Some(f) = frame else { fail BAD }
+            let enhanced = t.codec is .Eac3
+            let (codec, rate, samples) = container.mp4.cmaf.dolby(f, enhanced) ?? fail BAD
+            duration = samples
+            container.mp4.Entry.of_audio(container.mp4.FourCc.of(if enhanced { "ec-3" } else { "ac-3" }), codec, channels_of(t)?, rate.to_f64(), 16)
+        }
+        _ => return .None
+    }
+    let timescale = if entry.audio is .Some(a) { a.sample_rate.to_u32() } else { US }
+    let out = Track.of(index, container.mp4.TrackPlan { entry, timescale, language: t.language.clone() }, duration)?
+    out.partial = partial
+    .Some(out)
+}
+
+priv fn channels_of(t: container.mkv.Track) -> u32 fails { No } {
+    let .Some(a) = t.audio else { fail BAD }
+    if a.channels > std.u32.MAX_U64 { fail BAD }
+    a.channels.to_u32()
+}
+
+priv fn color_code(n: Option<u64>) -> u16 { if n is .Some(x) && x < 65536 { x.to_u16() } else { 2 } }
+
+/// Goes to the last place to start from by then.
+priv fn Mkv.seek(mut m: Mkv, ms: u64, sound: bool) needs { container.Source } fails { No } {
+    if ms == 0 {
+        m.film.rewind()
+        return
+    }
+    // The tables leave out what is below a millisecond. Sound that belongs to a picture can lie before it.
+    let ns = if sound { ms * 1_000_000 - 1 } else { ms * 1_000_000 + 999_999 }
+    let place = m.film.seek_cue(m.video, ns.to_i64(), container.mp4.cmaf.MOST_SAMPLES) ?? fail BAD
+    if place is .None { fail BAD }
+}
+
+/// The pictures and the sound tracks that `part` needs, or all for the first list.
+fn Mkv.tracks(mut m: Mkv, part: Part, start: u64, until: u64) -> Vec<Track> needs { container.Source } fails { No } {
+    let asked: Option<u64> = if part.track() is .Some(r) { .Some(r.source(m.video)) } else { .None }
+    let count = m.film.film().tracks.len()
+    let wanted: Vec<bool> = [i == m.video || asked == .None || asked == .Some(i) for i in 0..count]
+    // Only its frames say what Dolby sound is like.
+    let missing: u64 = 0
+    for i in 0..count {
+        let t = m.film.film().tracks[i]
+        if wanted[i] && t.enabled && is_dolby(t.codec) { missing += 1 }
+    }
+    let first: Vec<Option<Vec<u8>>> = [.None for _ in 0..count]
+    if missing > 0 {
+        m.seek(start, true)?
+        for _ in 0..4096 {
+            on_time(until)?
+            let .Some(p) = m.film.next() ?? fail BAD else { break }
+            if wanted[p.track] && first[p.track] is .None && is_dolby(m.film.film().tracks[p.track].codec) {
+                first[p.track] = .Some(p.data)
+                missing -= 1
+                if missing == 0 { break }
+            }
+        }
+    }
+    let out: Vec<Track> = []
+    for i in 0..count { if wanted[i] && plan_of(m.film.film().tracks[i], i, first[i])? is .Some(t) { out.push(t) } }
+    out
+}
+
+/// What a track has from `start` to `end`, in the order it is stored. To encode again, sound needs a little more on both
+/// sides, and pictures the ones that are stored after the next place to start from but show before it.
+fn Mkv.packets(mut m: Mkv, track: Track, start: u64, end: u64, padded: bool, until: u64) -> Vec<Packet> needs { container.Source } fails { No } {
+    let pad: u64 = if padded && !track.video { 200 } else { 0 }
+    let (from, to) = ((start.to_i64() - pad.to_i64()) * 1000, (end + pad).to_i64() * 1000)
+    m.seek(start.saturating_sub(pad), !track.video)?
+    let out: Vec<Packet> = []
+    let (held, seen, late, keep): (u64, u64, u32, u64) = (0, 0, 0, 0)
+    let (begun, past, done) = (!track.video, false, false)
+    for _ in 0..container.mp4.cmaf.MOST_SAMPLES {
+        on_time(until)?
+        let .Some(p) = m.film.next() ?? fail BAD else {
+            done = true
+            break
+        }
+        seen += p.data.len()
+        if seen > MOST_READ { fail BAD }
+        if p.track != track.index { continue }
+        let pts = p.pts_nanos.div_floor(1000)
+        if track.video {
+            if p.is_sync && pts >= to {
+                if !padded {
+                    done = true
+                    break
+                }
+                past = true
+            }
+            // Pictures after the next start can still show before it. As many as can be out of order come between them.
+            if past && pts >= to {
+                late += 1
+                if late > track.depth {
+                    done = true
+                    break
+                }
+            }
+            if !begun {
+                if !p.is_sync || pts < from { continue }
+                // The film isn't the one that was scanned.
+                if start > 0 && pts.div_floor(1000) != start.to_i64() { fail BAD }
+                begun = true
+            }
+        } else {
+            if pts >= to {
+                done = true
+                break
+            }
+            if pts < from { continue }
+        }
+        held += p.data.len()
+        if held > container.mp4.cmaf.MOST_SEGMENT { fail BAD }
+        let data = if track.plan.entry.codec is .Hevc(c) { container.mp4.cmaf.strip_sets(c, p.data) ?? fail BAD } else { p.data }
+        out.push(Packet { data, pts_us: pts, is_sync: p.is_sync, duration: track.duration })
+        if !past || pts < to { keep = out.len() }
+    }
+    if !done { fail BAD }
+    out.truncate(keep)
+    out
+}

@@ -1,0 +1,219 @@
+/// One part of a film, or a list of them. The places to cut are those in the tables; only what is between two of them is
+/// read. All tracks are late by the same time, so that no picture has to be decoded before zero.
+namespace server.hls
+
+const US: u32 = 1_000_000
+
+/// An answer. `start` goes before the data when both were made at once.
+struct Made { kind: str, data: Vec<u8>, start: Option<Vec<u8>> = .None, part: Part = .Master }
+
+struct Track {
+    index: u64
+    plan: container.mp4.TrackPlan
+    /// Of the first sample, in the units of the track.
+    duration: u32
+    video: bool
+    /// How many pictures can come before one that is shown earlier.
+    depth: u32 = 0
+    /// What the pictures themselves say about their light.
+    transfer: u8 = 2
+    codec: str
+    /// Colours that the file only says in part. They help to encode again, but written down they would hide what the
+    /// pictures say.
+    partial: Option<container.mp4.Color> = .None
+}
+
+fn Track.color(t: Track) -> Option<container.mp4.Color> {
+    if t.partial is .Some(c) { return .Some(c.clone()) }
+    if t.plan.entry.video is .Some(v) { v.color.clone() } else { .None }
+}
+
+/// The track as it can be streamed.
+fn Track.of(index: u64, move plan: container.mp4.TrackPlan, duration: u32) -> Track fails { No } {
+    container.mp4.cmaf.check(plan) ?? fail BAD
+    let codec = codec_name(plan.entry.codec)?
+    let (depth, transfer) = sequence_info(plan.entry.codec)?
+    Track { index, duration, video: plan.entry.video.is_some(), depth, transfer, codec, plan }
+}
+
+/// A picture or a piece of sound. Films in Matroska only say when it shows; MP4 also has `dts` and `pts` in its own units.
+struct Packet { data: Vec<u8>, pts_us: i64, is_sync: bool, duration: u32, times: Option<(i64, i64)> = .None }
+
+/// How many pictures can be out of order, and the one transfer all sequences name, or 2.
+priv fn sequence_info(codec: container.mp4.Codec) -> (u32, u8) fails { No } {
+    let depth: u64 = 0
+    let all: Vec<u8> = []
+    match codec {
+        .Avc(c) => for unit in c.sps {
+            if unit.is_empty() { fail BAD }
+            let s = h264.Sps.read(container.unescape_rbsp(unit[1..])) ?? fail BAD
+            if !s.whole { fail BAD }
+            all.push(if s.vui is .Some(v) { v.transfer } else { 2 })
+            depth = std.num.max<u64>(depth, std.num.min<u64>(s.reorder(), s.kept()))
+        }
+        .Hevc(c) => for a in c.arrays {
+            if a.kind != 33 { continue }
+            for unit in a.units {
+                if unit.len() < 2 { fail BAD }
+                let s = hevc.Sps.read(container.unescape_rbsp(unit[2..])) ?? fail BAD
+                if s.vui is .Some(v) && v.fields { fail BAD }
+                all.push(if s.vui is .Some(v) { v.transfer } else { 2 })
+                depth = std.num.max<u64>(depth, s.waiting.to_u64())
+            }
+        }
+        _ => {}
+    }
+    if depth > 16 { fail BAD }
+    (depth.to_u32(), if !all.is_empty() && all.all({ n => n == all[0] }) { all[0] } else { 2 })
+}
+
+priv fn hex(n: u64, width: u64, case: std.enc.Case) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(n, width, case)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// As RFC 6381 has it.
+fn codec_name(codec: container.mp4.Codec) -> str fails { No } {
+    match codec {
+        .Avc(c) => "avc1.${hex(c.profile.to_u64(), 2, .Lower)}${hex(c.compatibility.to_u64(), 2, .Lower)}${hex(c.level.to_u64(), 2, .Lower)}"
+        .Hevc(c) => {
+            let space = match c.profile_space { 1 => "A", 2 => "B", 3 => "C", _ => "" }
+            let flags = c.compatibility.reverse_bits().to_u64()
+            let width: u64 = 1
+            while width < 8 && flags >> (width * 4) != 0 { width += 1 }
+            let out = "hvc1.$space${c.profile}.${hex(flags, width, .Upper)}.${if c.tier { "H" } else { "L" }}${c.level}"
+            // Six bytes, without the zeros at the end.
+            let rest = c.constraints & 0xFFFF_FFFF_FFFF
+            while rest != 0 {
+                out.push(".${hex(rest >> 40, 2, .Upper)}")
+                rest = rest << 8 & 0xFFFF_FFFF_FFFF
+            }
+            out
+        }
+        .Aac(_) => "mp4a.40.2"
+        .Ac3 { .. } => "ac-3"
+        .Eac3 { .. } => "ec-3"
+        _ => fail BAD
+    }
+}
+
+/// `n * by / of`, rounded down.
+fn scale(n: u64, by: u32, of: u32) -> u64 fails { No } { (std.u64.div_rem_wide(n.mul_wide(by.to_u64()), of.to_u64()) ?? fail BAD).0 }
+
+/// What is left to do once the tracks are known.
+enum Step {
+    Done(Made)
+    /// Read this track between the cuts, with some more around them if `padded`.
+    Read { track: Track, tier: Option<Tier>, padded: bool, delay: u64, delay_us: u64 }
+}
+
+fn generate(item: library.Item, keys: [library.Keyframe], part: Part, suffix: str, until: u64) -> Made needs { container.Source, platform.Mac } fails { No } {
+    on_time(until)?
+    let duration = item.duration_ms ?? fail BAD
+    let cuts = cuts_of(keys, duration)?
+    let at: u64 = if part is .Segment { at, .. } { at } else { 0 }
+    if at >= cuts.len() - 1 { fail MISSING }
+    let (start, end) = (cuts[at], cuts[at + 1])
+    let rate = item.size.saturating_mul(8000) / duration
+    match item.container {
+        "mkv" => {
+            let m = Mkv.open()?
+            let tracks = m.tracks(part, start, until)?
+            match step(item, part, suffix, cuts, rate, tracks, 0)? {
+                .Done(made) => made
+                .Read { track, tier, padded, delay, delay_us } => finish(part, track, tier, m.packets(track, start, end, padded, until)?, at, (start, end), delay, delay_us, until)?
+            }
+        }
+        "mp4" => {
+            let m = Mp4.open()?
+            let tracks = m.tracks()?
+            match step(item, part, suffix, cuts, rate, tracks, m.decode_delay(tracks[0].index)?)? {
+                .Done(made) => made
+                .Read { track, tier, padded, delay, delay_us } => finish(part, track, tier, m.packets(track, start, end, padded, until)?, at, (start, end), delay, delay_us, until)?
+            }
+        }
+        _ => fail BAD
+    }
+}
+
+priv fn step(item: library.Item, part: Part, suffix: str, cuts: [u64], rate: u64, tracks: [Track], least_delay: u64) -> Step fails { No } {
+    let .Some(vi) = tracks.find_index({ t => t.video }) else { fail BAD }
+    let video = tracks[vi]
+    let asked = part.track()
+    // Who plays the tracks as they are needs none of this.
+    let tiers: Vec<Tier> = if asked is .Some(.Direct { .. }) { [] } else { tiers_of(video, cuts, rate) }
+    if !tiers.is_empty() && (!can_encode(video) || tracks.any({ t => !t.video && !can_mix(t) })) { tiers = [] }
+    let delay = std.num.max<u64>(video.duration.to_u64() * video.depth.to_u64(), least_delay)
+    let delay_us = scale(delay, US, video.plan.timescale)?
+    let .Some(r) = asked else { return .Done(Made { kind: PLAYLIST, data: std.bytes.of_str(master_of(tracks, video, tiers, rate, item.hdr, suffix, delay_us)) }) }
+    let .Some(ti) = tracks.find_index({ t => t.index == r.source(video.index) }) else { fail MISSING }
+    let track = tracks[ti].clone()
+    let tier: Option<Tier> = .None
+    match r {
+        .Direct { .. } => {}
+        .Video { .. } => {
+            for t in tiers { if t.name == r { tier = .Some(t) } }
+            if tier is .None { fail MISSING }
+        }
+        .Stereo { .. } => if tiers.is_empty() || track.video { fail MISSING }
+    }
+    match part {
+        .List { .. } => return .Done(Made { kind: PLAYLIST, data: std.bytes.of_str(list_of(cuts, r, suffix)) })
+        .Start { .. } if r is .Direct { .. } => return .Done(Made { kind: VIDEO, data: container.mp4.cmaf.write_start([track.plan.clone()]) ?? fail BAD })
+        .Start { .. } if r is .Stereo { .. } => return .Done(Made { kind: VIDEO, data: container.mp4.cmaf.write_start([stereo_plan(track)?]) ?? fail BAD })
+        _ => {}
+    }
+    .Read { delay: scale(delay, track.plan.timescale, video.plan.timescale)?, track, tier, padded: !(r is .Direct { .. }), delay_us }
+}
+
+/// Makes the part from what was read.
+priv fn finish(part: Part, track: Track, tier: Option<Tier>, packets: [Packet], at: u64, cut: (u64, u64), delay: u64, delay_us: u64, until: u64) -> Made needs { platform.Mac } fails { No } {
+    on_time(until)?
+    let r = part.track() ?? fail BAD
+    let n = (at + 1).to_u32()
+    if r is .Direct { .. } { return Made { kind: VIDEO, data: remux(track, packets, n, delay)? } }
+    if tier is .Some(t) {
+        let (start, data) = encode_pictures(track, t, packets, n, cut, delay_us, until)?
+        return Made { kind: VIDEO, data, start: .Some(start), part: .Segment { of: r, at } }
+    }
+    Made { kind: VIDEO, data: encode_sound(track, packets, n, cut, delay_us, until)? }
+}
+
+/// The samples as they are in the file.
+fn remux(track: Track, packets: [Packet], n: u32, delay: u64) -> Vec<u8> fails { No } {
+    if packets.is_empty() { fail BAD }
+    let first = packets[0]
+    // Matroska doesn't say when to decode. Pictures that show before the first one would be too early, so the clock
+    // starts as many pictures before it.
+    let start = first.pts_us
+    if track.video && first.times is .None { for p in packets { if p.pts_us < first.pts_us { start -= track.duration.to_i64() } } }
+    let time: u64 = if first.times is .Some((dts, _)) { later(dts, delay)? } else if track.video {
+        if start < 0 { fail BAD }
+        start.to_u64()
+    } else {
+        // Towards zero.
+        let n = scale(first.pts_us.unsigned_abs(), track.plan.timescale, US)?
+        later(if first.pts_us < 0 { 0 - n.to_i64() } else { n.to_i64() }, delay)?
+    }
+    let data = std.bytes.Bytes.new()
+    let pieces: Vec<container.mp4.Piece> = []
+    for i in 0..packets.len() {
+        let p = packets[i]
+        let shift: i32 = 0
+        if p.times is .Some((dts, pts)) {
+            let d = pts.checked_sub(dts) ?? fail BAD
+            if d > std.i32.MAX.to_i64() || d < std.i32.MIN.to_i64() { fail BAD }
+            shift = d.to_i32()
+        } else if track.video { shift = (container.mp4.cmaf.timestamp(start, p.pts_us, i, track.duration, track.depth) ?? fail BAD).1 }
+        pieces.push(container.mp4.Piece { size: p.data.len(), duration: p.duration, shift, is_sync: !track.video || p.is_sync })
+        data.push_bytes(p.data)
+    }
+    container.mp4.cmaf.write_segment(n, time, data.view_of(), pieces) ?? fail BAD
+}
+
+/// A time that can be below zero, and then not any more.
+priv fn later(time: i64, by: u64) -> u64 fails { No } {
+    if time >= 0 { return time.to_u64().checked_add(by) ?? fail BAD }
+    by.checked_sub(time.unsigned_abs()) ?? fail BAD
+}

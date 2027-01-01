@@ -1,0 +1,58 @@
+/// Who signed a request. What a signature covers is in `client`.
+namespace server
+
+/// Seconds a request may be older or newer than the clock here.
+priv const MAX_SKEW: u64 = 60
+
+/// What an `Authorization` header says. Nothing of it is proven yet.
+@derive(Eq, Show)
+struct Signed { key: Vec<u8>, timestamp: u64, nonce: Vec<u8>, signature: Vec<u8> }
+
+fn parse_signed(value: str) -> Option<Signed> {
+    if value.len() > 256 { return .None }
+    let parts = value.split(" ")
+    if parts.len() != 5 || parts[0] != "Flicks" { return .None }
+    let key = client.decode(parts[1], client.PUBLIC_KEY_LEN)?
+    let timestamp = client.digits(parts[2])?
+    let signature = client.decode(parts[4], 64)?
+    let nonce = client.decode(parts[3], client.NONCE_LEN)?
+    if key.len() != client.PUBLIC_KEY_LEN || parts[2].len() > 20 || signature.len() != 64 || nonce.len() != client.NONCE_LEN { return .None }
+    .Some(Signed { key, timestamp, nonce, signature })
+}
+
+fn is_fresh(timestamp: u64, now: u64) -> bool { (if timestamp > now { timestamp - now } else { now - timestamp }) <= MAX_SKEW }
+
+/// For how long a number that was used is kept. A request is good for `MAX_SKEW` on either side of the clock.
+priv const NONCE_NS: u64 = (2 * MAX_SKEW + 1) * 1_000_000_000
+
+/// The most of them. Then requests are refused: one that is forgotten could be used again.
+const MAX_NONCES: u64 = 65_536
+
+@derive(Copy, Eq, Show)
+enum NonceRefusal { Replayed, Full }
+
+/// The numbers of requests that were taken. Times are of a clock that never goes back.
+struct Nonces {
+    priv seen: std.Set<Vec<u8>>
+    /// In the order they came.
+    priv order: std.VecDeque<(u64, Vec<u8>)>
+}
+
+fn Nonces.new() -> Nonces { Nonces { seen: std.Set.new(), order: std.VecDeque.new() } }
+
+/// Whether this one could be used now.
+fn Nonces.refuses(mut n: Nonces, nonce: [u8], now: u64) -> Option<NonceRefusal> {
+    while n.order.get(0) is .Some(oldest) && now.saturating_sub(oldest.0) > NONCE_NS {
+        let _ = n.seen.remove(oldest.1)
+        let _ = n.order.pop_front()
+    }
+    if n.seen.contains(nonce.to_vec()) { .Some(.Replayed) } else if n.seen.len() >= MAX_NONCES { .Some(.Full) } else { .None }
+}
+
+/// Uses it up, if it isn't refused.
+fn Nonces.take(mut n: Nonces, nonce: [u8], now: u64) -> Option<NonceRefusal> {
+    if n.refuses(nonce, now) is .Some(why) { return .Some(why) }
+    let _ = n.seen.insert(nonce.to_vec())
+    n.order.push_back((now, nonce.to_vec()))
+    .None
+}

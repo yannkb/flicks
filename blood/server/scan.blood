@@ -1,0 +1,58 @@
+/// Keeps the tables as the folders are, beside the requests: one task scans, another takes pictures from films.
+namespace server
+
+/// How often the scanning task looks whether the folders of the library are others now.
+priv const LOOK_MS: u64 = 250
+
+/// Tells the scanning task that the folders, or what is known of a film, changed.
+fn State.changed(s: State) { s.changes.store(true, .Release) }
+
+fn State.scan_forever(s: State, pictures: std.sync.Channel<u8>) needs { World } {
+    try {
+        let db = open_side(s.db_path())?
+        let r = try s.scan_with(mut db, pictures)
+        bsqlite.Database.close(move db)
+        r?
+    } catch { why => std.sys.Stdio.eprintln("catalog worker stopped: ${why.message()}") }
+}
+
+priv fn State.scan_with(s: State, mut db: bsqlite.Database, pictures: std.sync.Channel<u8>) needs { World } fails { library.Error } {
+    let scanner = library.Scanner { tmdb: s.tmdb.clone(), artwork_dir: "${s.places.data_dir}/artwork" }
+    let roots: Vec<str> = []
+    // None or one.
+    let watching = Vec.new_linear<library.Watcher>()
+    defer Vec.drain_with(move watching) { move w => library.Watcher.close(move w) }
+    let dirs: Vec<str> = []
+    while !s.stops() {
+        let full = s.changes.swap(false, .AcqRel)
+        if full || !dirs.is_empty() {
+            let next = [f.path.clone() for f in folders(mut db)?]
+            if next != roots { full = true }
+            if full || watching.is_empty() {
+                library.retain_roots(mut db, next)?
+                while move (try watching.pop()) is .Ok(w) { library.Watcher.close(move w) }
+                // It watches before the scan, so that what changes meanwhile is looked at again.
+                match move try library.Watcher.start(next) {
+                    .Ok(w) => watching.push_linear(move w)
+                    .Err(why) => std.sys.Stdio.eprintln("catalog watch: ${why.message()}")
+                }
+                roots = next
+            }
+            if full {
+                for r in roots { if (try scanner.scan(mut db, r)) is .Err(why) { std.sys.Stdio.eprintln("catalog scan: ${why.message()}") } }
+            } else if (try scanner.scan_changed(mut db, roots, dirs)) is .Err(why) { std.sys.Stdio.eprintln("catalog scan: ${why.message()}") }
+            let _ = pictures.try_send(1)
+            dirs = []
+        }
+        if s.changes.load(.Acquire) { continue }
+        if !watching.is_empty() {
+            match try watching[0].next(LOOK_MS) {
+                .Ok(d) => dirs = d
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("catalog watch: ${why.message()}")
+                    std.sys.Clock.sleep(std.time.millis(LOOK_MS.to_i64()))
+                }
+            }
+        } else { std.sys.Clock.sleep(std.time.millis(LOOK_MS.to_i64())) }
+    }
+}

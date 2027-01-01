@@ -1,0 +1,41 @@
+/// Pairing, the side of the server. What is sent is in `client`.
+namespace server
+
+const SECOND: u64 = 1_000_000_000
+priv const WINDOW_NS: u64 = 5 * 60 * SECOND
+/// The most addresses an admin can add to a link.
+const MAX_EXTRA_ADDRS: u64 = 16
+
+/// An open invitation. One device takes it, and may take it again.
+struct Window {
+    code: Vec<u8>
+    user: User
+    until: u64
+    /// The key of the device that took it, and what it was told.
+    taken: Option<(Vec<u8>, str)> = .None
+}
+
+fn Window.new(user: User) -> Window needs { std.sys.Random } fails { client.Error } { Window { code: client.random(client.CODE_LEN)?, user: user.clone(), until: std.sync.wait_clock_ns() + WINDOW_NS } }
+
+fn Window.is_open(w: Window) -> bool { std.sync.wait_clock_ns() < w.until }
+
+@derive(Copy, Eq, Show)
+enum Refusal { Malformed, Forbidden }
+
+/// A request to pair that is good.
+struct Pairing { key: client.PublicKey, name: str, transcript: client.Message }
+
+fn check_pairing(server: [u8], code: [u8], body: [u8]) -> Pairing needs { client.Native } fails { Refusal } {
+    let r = try { std.json.decode_bytes<client.PairRequest>(body)? } catch { std.json.Bad { .. } => fail .Malformed }
+    let (.Some(key), .Some(proof), .Some(signature)) = (client.PublicKey.parse(r.key), client.decode(r.proof, 32), client.decode(r.signature, 64)) else { fail .Malformed }
+    if !client.valid_name(r.name) || proof.len() != 32 || signature.len() != 64 { fail .Malformed }
+    let transcript = client.transcript(server, key.bytes(), r.name)
+    if !std.crypto.ct_eq(client.pair_proof(server, code, transcript), proof) || !key.verify(client.PairRequest.message(transcript, proof).bytes(), signature) { fail .Forbidden }
+    Pairing { key, name: r.name.clone(), transcript }
+}
+
+fn pair_link(server: [u8], code: [u8], addrs: [str]) -> str {
+    let out = "flicks://pair?key=${client.encode(server)}&code=${client.encode(code)}"
+    for a in addrs { out.push("&addr=$a") }
+    out
+}

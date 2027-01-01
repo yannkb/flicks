@@ -1,0 +1,42 @@
+/// A folder that is open: what is made, moved and removed in it can't be led elsewhere by a link.
+namespace server
+
+linear struct OpenFolder { priv fd: std.os.Fd }
+
+priv fn checked(got: i32, what: str) -> i32 fails { std.sys.IoError } { if got < 0 { fail std.sys.io_of(0 - got, what) } else { got } }
+
+/// By its whole path, in which nothing may be a link.
+fn OpenFolder.at(path: str) -> OpenFolder needs { System } fails { std.sys.IoError } { OpenFolder { fd: std.os.from_raw(checked(System.folder(std.bytes.of_str(path)), path)?) } }
+
+fn OpenFolder.close(move f: OpenFolder) needs { std.sys.Fs } {
+    let OpenFolder { fd } = move f
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn OpenFolder.raw(f: OpenFolder) -> i32 { f.fd.borrow().raw_fd() }
+
+/// The one at the end of `relative`, made if it isn't there.
+fn OpenFolder.make(f: OpenFolder, relative: str) -> OpenFolder needs { System, std.sys.Fs } fails { std.sys.IoError } {
+    let parts = relative.split("/")
+    let at = OpenFolder { fd: std.os.from_raw(checked(System.folder_in(f.raw(), std.bytes.of_str(parts[0]), 1), parts[0])?) }
+    for i in 1..parts.len() {
+        let next = System.folder_in(at.raw(), std.bytes.of_str(parts[i]), 1)
+        OpenFolder.close(move at)
+        at = OpenFolder { fd: std.os.from_raw(checked(next, parts[i])?) }
+    }
+    move at
+}
+
+/// A file to read, or a new one to write to as well.
+fn OpenFolder.file(f: OpenFolder, name: str, create: bool) -> std.os.Fd needs { System } fails { std.sys.IoError } { std.os.from_raw(checked(System.file_in(f.raw(), std.bytes.of_str(name), if create { 1 } else { 0 }), name)?) }
+
+fn OpenFolder.remove(f: OpenFolder, name: str) needs { System } fails { std.sys.IoError } { let _ = checked(System.remove_in(f.raw(), std.bytes.of_str(name)), name)? }
+
+fn OpenFolder.is_link(f: OpenFolder, name: str) -> bool needs { System } fails { std.sys.IoError } { checked(System.is_link_in(f.raw(), std.bytes.of_str(name)), name)? == 1 }
+
+/// Fails with `.Exists` if there is something of the new name.
+fn OpenFolder.move_new(f: OpenFolder, name: str, to: OpenFolder, as_name: str) needs { System } fails { std.sys.IoError } {
+    let _ = checked(System.move_new(f.raw(), std.bytes.of_str(name), to.raw(), std.bytes.of_str(as_name)), as_name)?
+}
+
+fn OpenFolder.is_same(f: OpenFolder, other: OpenFolder) -> bool needs { System } { System.same(f.raw(), other.raw()) == 1 }

@@ -1,0 +1,29 @@
+/// What is expected comes from the server in Rust, not from this one.
+namespace server
+
+/// How many bytes a text has, and the start of the SHA-256 of its code: the last text that fits in each size, and the
+/// first that doesn't.
+const CODES: [(u64, str); 81] = [
+    (1, "3087429debc6"), (14, "a65bb4915353"), (15, "f9451005fdec"), (26, "d07bae943717"), (27, "0b55c9298869"), (42, "2f9781e56e10"), (43,
+    "e0342cf045c6"), (62, "8ce881780c01"), (63, "66caa4623836"), (84, "b7aff2900f47"), (85, "aada22f08c97"), (106, "d11a349ea023"), (107, "880932da8e2d"),
+    (122, "179a781844aa"), (123, "e11df898f419"), (152, "66509870c09d"), (153, "47056789da96"), (180, "b635cac567ea"), (181, "e9ffdda3e5a3"), (213,
+    "af0b08a80e47"), (214, "dc2ad6c310a9"), (251, "24df46351867"), (252, "34d2a3b47e7f"), (287, "cb98f30e9cb7"), (288, "b9ef0fe158ab"), (331,
+    "41a6bf7fffc6"), (332, "38a8371d944c"), (362, "0df6ca3289bb"), (363, "32f8eba3c984"), (412, "39c3a43e74d6"), (413, "b401131be14e"), (450,
+    "e17172d018bd"), (451, "9b413cfa5de8"), (504, "f90ee3d2d84a"), (505, "a1db54c2a2c0"), (560, "f4cb53f175d9"), (561, "564908a5b48c"), (624,
+    "dc3ab68e6826"), (625, "5be5e84e4715"), (666, "603913eb3694"), (667, "25cf7505864c"), (711, "38acd3e62f4e"), (712, "6d0970538dca"), (779,
+    "d7f010b21e5f"), (780, "6330ea81b2b9"), (857, "24843eca8d5e"), (858, "76bc9e84aaaa"), (911, "3ffc1e5b2a82"), (912, "7a055d69697e"), (997,
+    "25fba65bafb7"), (998, "3fe3f962bd31"), (1059, "d8d507ffe1cc"), (1060, "f6c484f2906c"), (1125, "f9760cd379bd"), (1126, "542afbc3507b"), (1190,
+    "1b02ed3045c2"), (1191, "1598df2f11a6"), (1264, "d6572faafd7d"), (1265, "1b3f6b3b9fdd"), (1370, "b9f0dd84fcbd"), (1371, "af7f6923adf9"), (1452,
+    "a53568a5e312"), (1453, "a0ba30d398fb"), (1538, "6d226e2435e8"), (1539, "fea633b8d303"), (1628, "1827799c90f9"), (1629, "e449a83bc12c"), (1722,
+    "a6d7005104c3"), (1723, "51ae711f9699"), (1809, "987238e9a89f"), (1810, "3da83a332a7c"), (1911, "7a90dea96c46"), (1912, "16a0459d8aee"), (1989,
+    "fea27c8e5930"), (1990, "dc58b9f8742f"), (2099, "be741c89bbea"), (2100, "8022880fd78d"), (2213, "602fe15a9f4c"), (2214, "f837b54e5fe9"), (2331,
+    "e3c1b3e2e3ec"), (2332, "")
+]
+
+test "codes of all sizes, as the crate makes them" {
+    for (n, hash) in CODES {
+        let text = std.text.from_utf8_lossy([(33 + (i * i * 7 + i * 13 + n) % 94).to_u8() for i in 0..n])
+        let got = qr(text)
+        if got is .Some(x) { assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(x))[0..6]) == hash } else { assert hash == "" }
+    }
+}

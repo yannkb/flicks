@@ -1,0 +1,128 @@
+/// Sound in stereo, as AAC. Each part is encoded alone, on one grid of 1024 samples for the whole film, so that one ends
+/// just where the next begins.
+namespace server.hls
+
+priv const FRAME: u64 = 1024
+/// What the encoder hears before the part, so that it starts as it would have gone on.
+priv const BEFORE: u64 = 4096
+
+/// How the stereo track of a sound track is described.
+fn stereo_plan(t: Track) -> container.mp4.TrackPlan fails { No } {
+    let rate: u32 = match t.plan.entry.codec {
+        .Aac(c) => {
+            if c.config.len() > 64 { fail BAD }
+            let config = aac.Config.read(c.config) ?? fail BAD
+            if config.sbr || config.ps { fail BAD }
+            config.rate
+        }
+        .Ac3 { .. } | .Eac3 { .. } => if t.plan.entry.audio is .Some(a) { a.sample_rate.to_u32() } else { fail BAD }
+        _ => fail BAD
+    }
+    if !platform.AacEncoder.supports_rate(rate) { fail BAD }
+    let .Some(i) = aac.RATES.find_index({ r => r == rate }) else { fail BAD }
+    container.mp4.TrackPlan { entry: container.mp4.Entry.aac(aac.config_bytes(i.to_u8(), 2).to_vec(), 2, rate), timescale: rate, language: t.plan.language.clone() }
+}
+
+fn can_mix(t: Track) -> bool { (try stereo_plan(t)).is_ok() }
+
+/// The first sample of a frame at or after this time.
+fn on_grid(ms: u64, rate: u32) -> u64 { (ms * rate.to_u64() + 1000 * FRAME - 1) / (1000 * FRAME) * FRAME }
+
+/// The part of the sound that is being put together.
+priv struct Mix { pcm: Vec<f32>, origin: i64, padding: u64, frames: u64, rate: u32, decoded: u64 = 0 }
+
+/// Mixes a decoded frame, whose first sample is number `at` of the track.
+priv fn Mix.add(mut m: Mix, channels: [Vec<f32>], speakers: [sound.Speaker], at: i64) fails { No } {
+    let count = if channels.is_empty() { 0u64 } else { channels[0].len() }
+    if count == 0 || channels.len() != speakers.len() || channels.len() > 8 || channels.any({ c => c.len() != count }) { fail BAD }
+    m.decoded += count
+    if m.decoded > m.rate.to_u64() * 33 { fail BAD }
+    let matrix = sound.matrix(speakers, 2)
+    for i in 0..count {
+        let place = at + i.to_i64() - m.origin
+        if place < 0 || place >= m.frames.to_i64() { continue }
+        for side in 0..2u64 {
+            let x = sound.mixed(matrix, side, channels, i)
+            if !x.is_finite() { fail BAD }
+            m.pcm[(m.padding + place.to_u64()) * 2 + side] = std.num.clamp<f32>(x, -1.0, 1.0)
+        }
+    }
+}
+
+fn encode_sound(track: Track, packets: [Packet], n: u32, cut: (u64, u64), delay_us: u64, until: u64) -> Vec<u8> needs { platform.Mac } fails { No } {
+    if cut.1 <= cut.0 || cut.1 - cut.0 > 32_000 || packets.len() > 8192 { fail BAD }
+    let held: u64 = 0
+    for p in packets {
+        held += p.data.len()
+        if p.data.is_empty() || p.data.len() > 1 << 20 || held > container.mp4.cmaf.MOST_SEGMENT { fail BAD }
+    }
+    let rate = stereo_plan(track)?.timescale
+    let (start, end) = (on_grid(cut.0, rate), on_grid(cut.1, rate))
+    if end == start { fail BAD }
+    let encoder = platform.AacEncoder.new(rate) ?? fail BAD
+    // The encoder is late by some samples. With a few more, what comes before the part is a whole number of packets,
+    // which can be left out.
+    let priming = encoder.priming.to_u64()
+    let m = match try mix(track, packets, rate, start, end, (FRAME - priming % FRAME) % FRAME, until) {
+        .Ok(m) => m
+        .Err(why) => {
+            platform.AacEncoder.close(move encoder)
+            fail why
+        }
+    }
+    let made = platform.AacEncoder.encode(move encoder, m.pcm) ?? fail BAD
+    on_time(until)?
+    let skip = (priming + m.padding + BEFORE) / FRAME
+    let count = (end - start) / FRAME
+    if made.len() < skip + count { fail BAD }
+    let data = std.bytes.Bytes.new()
+    let pieces: Vec<container.mp4.Piece> = []
+    for p in made[skip..skip + count] {
+        data.push_bytes(p)
+        pieces.push(container.mp4.Piece { size: p.len(), duration: FRAME.to_u32() })
+    }
+    // As late as the pictures, rounded once for the whole film.
+    let w = delay_us.mul_wide(rate.to_u64())
+    if w.hi != 0 || w.lo > std.u64.MAX - 500_000 { fail BAD }
+    let time = start.checked_add((w.lo + 500_000) / 1_000_000) ?? fail BAD
+    container.mp4.cmaf.write_segment(n, time, data.view_of(), pieces) ?? fail BAD
+}
+
+/// Decodes and mixes what is heard from a little before `start` on. Where the track has nothing, it is silent.
+priv fn mix(track: Track, packets: [Packet], rate: u32, start: u64, end: u64, padding: u64, until: u64) -> Mix fails { No } {
+    let frames = BEFORE + end - start + FRAME
+    let m = Mix { pcm: Vec.filled((padding + frames) * 2, 0.0), origin: start.to_i64() - BEFORE.to_i64(), padding, frames, rate }
+    let speech: Vec<aac.Decoder> = []
+    if track.plan.entry.codec is .Aac(c) { speech.push(aac.Decoder.new(aac.Config.read(c.config) ?? fail BAD) ?? fail BAD) }
+    let dolby = ac3.Decoder.new()
+    let next: Option<i64> = .None
+    for p in packets {
+        on_time(until)?
+        // The nearest sample.
+        let at = (p.pts_us * rate.to_i64() + 500_000).div_floor(1_000_000)
+        // Films in Matroska mostly have whole milliseconds. Up to one, sound goes on without a gap.
+        if next is .Some(x) && (x - at).unsigned_abs() <= ((rate + 999) / 1000).to_u64() { at = x }
+        if !speech.is_empty() {
+            if p.data.len() > 65_536 { fail BAD }
+            let channels = speech[0].decode(p.data) ?? fail BAD
+            let .Some(speakers) = sound.aac_speakers(speech[0].config().channels, channels.len()) else { fail BAD }
+            m.add(channels, speakers, at)?
+            at += FRAME.to_i64()
+        } else {
+            let from: u64 = 0
+            while from < p.data.len() {
+                on_time(until)?
+                let h = ac3.Head.read(p.data[from..]) ?? fail BAD
+                if !h.is_main() || h.rate != rate || h.size == 0 || h.size > p.data.len() - from { fail BAD }
+                let channels = dolby.decode(p.data[from..from + h.size]) ?? fail BAD
+                let .Some(speakers) = sound.ac3_speakers(h.mode, h.low) else { fail BAD }
+                m.add(channels, speakers, at)?
+                at += h.samples().to_i64()
+                from += h.size
+            }
+        }
+        next = .Some(at)
+    }
+    on_time(until)?
+    m
+}

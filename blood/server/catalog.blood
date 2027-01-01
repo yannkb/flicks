@@ -1,0 +1,245 @@
+/// The films, for who signed: what there is, what it is made of, and how far each user is.
+namespace server
+
+/// How far a user is, in milliseconds.
+@derive(Eq, std.Json, Show)
+struct Progress {
+    position: i64
+    played: bool
+    /// Of the app, in milliseconds since 1970: what came last counts, also from one that was offline.
+    updated_at: i64
+}
+
+@derive(std.Json)
+struct ItemShown {
+    id: i64, folder_id: i64, category: Option<str>, tags: Vec<str>, manual_override: bool, media_type: str
+    title: str, year: Option<u16>, season: Option<u16>, episode: Option<u16>, episode_end: Option<u16>, edition: Option<str>
+    tmdb_id: Option<u64>, tmdb_media: Option<str>
+    poster: Option<str>, backdrop: Option<str>, still: Option<str>, logo: Option<str>
+    overview: Option<str>, episode_title: Option<str>, episode_overview: Option<str>
+    added_at: i64, size: u64, oshash: str, container: str, duration_ms: Option<u64>
+    video_codec: Option<str>, width: Option<u32>, height: Option<u32>, hdr: Option<str>
+}
+
+@derive(std.Json)
+struct StreamShown { kind: str, codec: str, language: str, title: str, channels: u32, default: bool, forced: bool }
+
+@derive(std.Json)
+priv struct Whole { item: ItemShown, streams: Vec<StreamShown>, progress: Option<Progress> }
+
+@derive(std.Json)
+priv struct Listed { item: ItemShown, progress: Option<Progress> }
+
+@derive(std.Json)
+priv struct Reached { item: i64, progress: Option<Progress> }
+
+@derive(std.Json)
+priv struct Home { continue_watching: Vec<Listed>, recently_added: Vec<Listed> }
+
+@derive(std.Json)
+priv struct LibraryShown { id: i64, name: str }
+
+/// Without its path: none leaves the server this way.
+fn shown(i: library.Item, folder_id: i64) -> ItemShown {
+    ItemShown {
+        id: i.id, folder_id, category: i.category.clone(), tags: i.tags.clone(), manual_override: i.manual_override, media_type: i.media_type.clone()
+        title: i.title.clone(), year: i.year, season: i.season, episode: i.episode, episode_end: i.episode_end, edition: i.edition.clone()
+        tmdb_id: i.tmdb_id, tmdb_media: i.tmdb_media.clone()
+        poster: picture(i.poster, "w342"), backdrop: picture(i.backdrop, "w780"), still: picture(i.still, "w780"), logo: logo(i.logo)
+        overview: i.overview.clone(), episode_title: i.episode_title.clone(), episode_overview: i.episode_overview.clone()
+        added_at: i.added_at, size: i.size, oshash: i.oshash.clone(), container: i.container.clone(), duration_ms: i.duration_ms
+        video_codec: i.video_codec.clone(), width: i.width, height: i.height, hdr: i.hdr.clone()
+    }
+}
+
+/// The part of `text` between its start and its end, if it has both.
+fn between(text: str, start: str, end: str) -> Option<str> {
+    if text.len() < start.len() + end.len() || !text.starts_with(start) || !text.ends_with(end) { return .None }
+    .Some(text[start.len()..text.len() - end.len()].clone())
+}
+
+fn is_image_id(id: str) -> bool {
+    for b in std.bytes.of_str(id) { if !std.text.is_ascii_alnum(b) { return false } }
+    !id.is_empty() && id.len() <= 64
+}
+
+/// The name under `/artwork/` of a picture from TMDB (`/abc.jpg`) or of one made here.
+priv fn picture(path: Option<str>, size: str) -> Option<str> {
+    let .Some(p) = path else { return .None }
+    if valid_still(p) { return .Some(p.clone()) }
+    let id = between(p, "/", ".jpg")?
+    if is_image_id(id) { .Some("$size-$id.jpg") } else { .None }
+}
+
+priv fn logo(path: Option<str>) -> Option<str> {
+    let .Some(p) = path else { return .None }
+    let id = between(p, "/", ".png")?
+    if is_image_id(id) { .Some("logo-w500-$id.png") } else { .None }
+}
+
+/// A number above zero.
+fn id_of(text: str) -> Option<i64> {
+    let n = whole(text)?
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// The number that ends a path which starts like this.
+fn id_after(path: str, start: str) -> Option<i64> { if path.starts_with(start) { id_of(path[start.len()..]) } else { .None } }
+
+/// A film with the folder it is in. None if that folder was taken out, even while a scan from before still runs.
+fn visible(mut db: bsqlite.Database, id: i64) -> Option<(library.Item, i64)> needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT folders.id FROM library_files f JOIN folders ON folders.path=f.root WHERE f.id=?1", [.Int(id)])?
+    if rows.is_empty() { return .None }
+    let .Some(item) = library.item(mut db, id)? else { return .None }
+    .Some((item, library.int_at(rows, 0, 0)?))
+}
+
+fn streams(mut db: bsqlite.Database, id: i64) -> Vec<StreamShown> needs { std.sys.Fs } fails { library.Error } {
+    let all = library.streams(mut db, id)?
+    [StreamShown { kind: s.kind.name(), codec: s.codec.clone(), language: s.language.clone(), title: s.title.clone(), channels: s.channels, default: s.default, forced: s.forced } for s in all]
+}
+
+fn progress(mut db: bsqlite.Database, user: Option<i64>, id: i64) -> Option<Progress> needs { std.sys.Fs } fails { library.Error } {
+    let .Some(user) = user else { return .None }
+    let rows = library.ask(mut db, "SELECT position, played, updated_at FROM progress WHERE user_id=?1 AND item_id=?2", [.Int(user), .Int(id)])?
+    if rows.is_empty() { .None } else { .Some(progress_at(rows, 0, 0)?) }
+}
+
+priv fn progress_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Progress fails { library.Error } {
+    Progress { position: library.int_at(rows, row, column)?, played: library.int_at(rows, row, column + 1)? != 0, updated_at: library.int_at(rows, row, column + 2)? }
+}
+
+@derive(Eq, Show)
+struct Query { q: str = "", library: Option<i64> = .None, limit: u64 = 50, offset: u64 = 0 }
+
+fn parse_query(query: str) -> Option<Query> {
+    let out = Query {}
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let Result.Ok(at) = try pair.find("=") else { return .None }
+        let value = pair[at + 1..]
+        match pair[0..at] {
+            "q" => out.q = unescape(value)?
+            "library" => out.library = .Some(id_of(value)?)
+            "limit" => out.limit = std.num.clamp<u64>(small(value)?, 1, 200)
+            "offset" => out.offset = small(value)?
+            _ => return .None
+        }
+    }
+    .Some(out)
+}
+
+/// What fits in 32 bits.
+fn small(text: str) -> Option<u64> {
+    let n = client.digits(if text.starts_with("+") { text[1..] } else { text })?
+    if n < 1 << 32 { .Some(n) } else { .None }
+}
+
+/// Undoes `%20` and `+`.
+fn unescape(text: str) -> Option<str> {
+    let d = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' {
+            if i + 2 >= d.len() { return .None }
+            if !std.text.is_ascii_hexdigit(d[i + 1]) || !std.text.is_ascii_hexdigit(d[i + 2]) { return .None }
+            out.push(hex(text[i + 1..i + 3])?.to_u8())
+            i += 3
+        } else {
+            out.push(if d[i] == '+' { ' ' } else { d[i] })
+            i += 1
+        }
+    }
+    let said: Option<str> = try std.text.from_utf8(out)
+    said
+}
+
+priv const ORDER_BY_NAME: str = "COALESCE(f.tmdb_title,f.title), f.season, f.episode, f.id"
+
+priv fn select(mut db: bsqlite.Database, user: Option<i64>, q: Query, filter: str, order: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { library.Error } {
+    library.ask(mut db, "SELECT ${library.ITEM_COLUMNS}, folders.id,
+         p.position, p.played, p.updated_at FROM library_files f JOIN folders ON folders.path=f.root
+         LEFT JOIN progress p ON p.item_id=f.id AND p.user_id=?1
+         WHERE ($filter) AND (?2 IS NULL OR folders.id=?2) AND ?5=?5 ORDER BY $order LIMIT ?3 OFFSET ?4",
+        [if user is .Some(u) { .Int(u) } else { .Null }, if q.library is .Some(l) { .Int(l) } else { .Null }, library.number(q.limit), library.number(q.offset), library.text(q.q)])?
+}
+
+priv fn list(mut db: bsqlite.Database, user: Option<i64>, q: Query, filter: str, order: str) -> Vec<Listed> needs { std.sys.Fs } fails { library.Error } {
+    let rows = select(mut db, user, q, filter, order)?
+    let out: Vec<Listed> = []
+    for i in 0..rows.len() { out.push(Listed { item: shown(library.item_at(rows, i)?, library.int_at(rows, i, library.ITEM_WIDTH)?), progress: reached(rows, i)? }) }
+    out
+}
+
+priv fn reached(rows: bsqlite.RowSet, row: u64) -> Option<Progress> fails { library.Error } {
+    if rows.cell(row, library.ITEM_WIDTH + 1) is .Some(.Null) { .None } else { .Some(progress_at(rows, row, library.ITEM_WIDTH + 1)?) }
+}
+
+fn State.catalog(s: State, caller: Caller, h: Head, body: [u8]) -> Reply needs { World } fails { library.Error } {
+    let path = h.path
+    let user = caller.user
+    if path.starts_with("/hls/") { return hls.route(s, caller, h)? }
+    if h.method == "GET" {
+        if path.starts_with("/artwork/") { return s.artwork(path[9..]) }
+        if id_after(path, "/files/") is .Some(id) { return s.file(id, h)? }
+        if id_after(path, "/play/") is .Some(id) { return s.play(user, id)? }
+        if id_after(path, "/items/") is .Some(id) {
+            return s.db.with { mut db =>
+                let .Some((item, folder)) = visible(mut db, id)? else { return Reply.status(404) }
+                Reply.json(Whole { item: shown(item, folder), streams: streams(mut db, id)?, progress: progress(mut db, user, id)? })
+            }
+        }
+        if id_after(path, "/progress/") is .Some(id) {
+            if user is .None { return Reply.status(403) }
+            return s.db.with { mut db =>
+                if visible(mut db, id)? is .None { return Reply.status(404) }
+                Reply.json(progress(mut db, user, id)?)
+            }
+        }
+        if path == "/libraries" {
+            let all = s.db.with { mut db => folders(mut db)? }
+            return Reply.json([LibraryShown { id: f.id, name: name_of(f.path) } for f in all])
+        }
+        if path == "/home" || path == "/items" || path == "/search" || path == "/progress" {
+            let .Some(q) = parse_query(h.query ?? "") else { return Reply.status(400) }
+            return s.db.with { mut db =>
+                match path {
+                    "/home" => Reply.json(Home {
+                        continue_watching: list(mut db, user, q, "p.position > 0 AND p.played=0", "p.updated_at DESC, f.id DESC")?
+                        recently_added: list(mut db, user, q, "1", "f.added_at DESC, f.id DESC")?
+                    })
+                    "/progress" => {
+                        if user is .None { return Reply.status(403) }
+                        let rows = select(mut db, user, q, "p.item_id IS NOT NULL", "p.updated_at DESC, f.id DESC")?
+                        let out: Vec<Reached> = []
+                        for i in 0..rows.len() { out.push(Reached { item: library.int_at(rows, i, 0)?, progress: reached(rows, i)? }) }
+                        Reply.json(out)
+                    }
+                    "/search" => Reply.json(list(mut db, user, q, "instr(lower(COALESCE(f.tmdb_title,f.title)),lower(?5))>0 OR instr(lower(f.title),lower(?5))>0", ORDER_BY_NAME)?)
+                    _ => Reply.json(list(mut db, user, q, "1", ORDER_BY_NAME)?)
+                }
+            }
+        }
+    }
+    if h.method == "PUT" && id_after(path, "/progress/") is .Some(id) {
+        let .Some(user) = user else { return Reply.status(403) }
+        let .Some(p) = parse_progress(body) else { return Reply.status(400) }
+        // One from later than now would win forever. A clock can be wrong by a minute.
+        if p.position < 0 || p.updated_at < 0 || p.updated_at > std.sys.Clock.wall().ns / 1_000_000 + 60_000 { return Reply.status(400) }
+        return s.db.with { mut db =>
+            if visible(mut db, id)? is .None { return Reply.status(404) }
+            let _ = library.run(mut db, "INSERT INTO progress (user_id, item_id, position, played, updated_at) VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(user_id,item_id) DO UPDATE SET position=excluded.position,
+                 played=excluded.played, updated_at=excluded.updated_at WHERE excluded.updated_at > progress.updated_at",
+                [.Int(user), .Int(id), .Int(p.position), flag(p.played), .Int(p.updated_at)])?
+            Reply.json(progress(mut db, .Some(user), id)?)
+        }
+    }
+    Reply.status(404)
+}
+
+fn parse_progress(body: [u8]) -> Option<Progress> {
+    let o = object(body, ["position", "played", "updated_at"])?
+    .Some(Progress { position: o.int("position")?, played: o.bool("played")?, updated_at: o.int("updated_at")? })
+}

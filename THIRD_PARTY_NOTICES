@@ -63,3 +63,28 @@ Licensed under the Apache License, Version 2.0, the ISC License and others, by f
 Licence texts: licenses/aws-lc-LICENSE.
 
 Linked into what is built from blood/client. Not in this repository: blood/scripts/awslc.sh fetches it.
+
+------------------------------------------------------------------------------------------------
+image 0.25.10 (https://github.com/image-rs/image)
+Licensed under the MIT License or the Apache License, Version 2.0, at your option.
+Licence text: licenses/LICENSE-APACHE-2.0.
+
+Ported to Blood in: blood/server/jpeg.blood, from src/codecs/jpeg. Changes: written again in Blood,
+only for pictures of 8-bit RGB at quality 85.
+
+------------------------------------------------------------------------------------------------
+libjpeg 9a (https://ijg.org)
+Copyright (C) 1991-2014, Thomas G. Lane, Guido Vollbeding.
+This software is based in part on the work of the Independent JPEG Group.
+
+Ported to Blood in: blood/server/jpeg.blood, the forward transform (jfdctint.c), by way of image
+0.25.10. Changes: written again in Blood.
+
+------------------------------------------------------------------------------------------------
+qrcode 0.14.1 (https://github.com/kennytm/qrcode-rust)
+Copyright (c) 2016 kennytm
+Licensed under the MIT License or the Apache License, Version 2.0, at your option.
+Licence text: licenses/LICENSE-APACHE-2.0.
+
+Ported to Blood in: blood/server/qr.blood. Changes: written again in Blood, only for bytes at level
+M, and for terminals.

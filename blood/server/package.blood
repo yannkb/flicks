@@ -1,0 +1,23 @@
+/// The server: one HTTPS port, one database, one key file, and the `flicks` command. Ported from `crates/server`, whose
+/// rights stay with Anomaly.
+Package {
+    name: "server"
+    entry: "server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["sv_*"], common: Link { c_sources: ["native/system.c", "native/folder.c"], include_dirs: ["native"], c_flags: ["-O2", "-Wall", "-Wextra"] } }
+    deps: [
+        Dep { name: "container", source: .Path { path: "../container" }, caps: [] }
+        Dep { name: "h264", source: .Path { path: "../h264" }, caps: [] }
+        Dep { name: "hevc", source: .Path { path: "../hevc" }, caps: [] }
+        Dep { name: "vp9", source: .Path { path: "../vp9" }, caps: [] }
+        Dep { name: "av1", source: .Path { path: "../av1" }, caps: [] }
+        Dep { name: "aac", source: .Path { path: "../aac" }, caps: [] }
+        Dep { name: "ac3", source: .Path { path: "../ac3" }, caps: [] }
+        Dep { name: "sound", source: .Path { path: "../sound" }, caps: [] }
+        Dep { name: "platform", source: .Path { path: "../platform" }, caps: [], allow_ffi: true }
+        Dep { name: "client", source: .Path { path: "../client" }, caps: [], allow_ffi: true }
+        Dep { name: "metadata", source: .Path { path: "../metadata" }, caps: [], allow_ffi: true }
+        Dep { name: "library", source: .Path { path: "../library" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

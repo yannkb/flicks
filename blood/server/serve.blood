@@ -1,0 +1,66 @@
+/// The port, and the threads that answer at it.
+namespace server
+
+/// The most connections at once: others wait. Each has a thread, and the tasks of the library and of films need some too.
+priv const MOST_CONNECTIONS: u64 = 200
+/// Of the certificate. Apps know the key, so neither its name nor its dates count for them.
+priv const CERTIFICATE_DAYS: i64 = 365
+
+/// Listens at all addresses of this machine.
+pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let all: [u8; 16] = [0; 16]
+    let both = try std.sys.Net.listen(.V6 { ip: std.sys.Ipv6Addr.from_octets(all), port }, std.sys.ListenOptions { v6_only: .Some(false) })
+    let fd = match move both {
+        .Ok(fd) => move fd
+        .Err(_) => std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), port }, std.sys.ListenOptions {})?
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// Answers until `stop`.
+pub fn State.run(s: State, listener: std.os.Fd) needs { World } fails { Error } {
+    let now = unix_now()
+    let chain = try { client.own_certificate(s.key, "flicks", now - 86_400, now + CERTIFICATE_DAYS * 86_400)? } catch { why => fail .Client { why } }
+    try { s.clean_uploads()? } catch { why => fail .Library { why } }
+    let swept = now_ns()
+    let waiting = std.sync.Channel.new<std.os.Fd>(1)
+    let pictures = std.sync.Channel.new<u8>(1)
+    scope {
+        let scanning = fork { s.scan_forever(pictures) }
+        let taking = fork { s.take_pictures(pictures) }
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..MOST_CONNECTIONS { workers.push_linear(fork { State.take_connections(s, chain, waiting) }) }
+        while !s.stops() {
+            if now_ns() - swept > 30 * SECOND {
+                swept = now_ns()
+                s.uploads.expire(swept)
+            }
+            match move try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => match move waiting.send(move fd) {
+                    .Ok(_) => {}
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    }
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                }
+                .Err(why) => if why.kind == .WouldBlock { client.wait_readable(listener, now_ns() + SECOND / 4) } else { std.sys.Clock.sleep(std.time.millis(100)) }
+            }
+        }
+        pictures.close()
+        waiting.close()
+        std.tasks.Task.join_ok(move scanning)
+        std.tasks.Task.join_ok(move taking)
+        // Whoever is still connected.
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+fn State.take_connections(s: State, chain: [u8], waiting: std.sync.Channel<std.os.Fd>) needs { World } {
+    while move (try waiting.recv()) is .Ok(fd) { s.serve(chain, move fd) }
+}

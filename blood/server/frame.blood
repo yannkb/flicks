@@ -1,0 +1,238 @@
+/// A frame of a film that says something, for the films that have no picture on TMDB: not black, not flat, not a few words
+/// on black. Without the bars around it, and 16:9.
+namespace server
+
+/// 3 bytes for each point, row after row.
+pub struct Rgb { width: u64, height: u64, data: Vec<u8> }
+
+priv const MOST_READ: u64 = 96 * 1024 * 1024
+priv const MOST_SAMPLE: u64 = 16 * 1024 * 1024
+/// For all of one film.
+const STILL_NS: u64 = 5_000_000_000
+
+/// A film that may be read for so long and so much only. The process around it is stopped too, if it hangs elsewhere.
+priv layer Rationed(fd: std.os.Fd, length: u64, left: std.sync.Atomic<u64>, until: u64): container.Source needs { std.sys.Fs } {
+    fn size() -> u64 { length }
+    fn read_at(at: u64, count: u64) -> Vec<u8> fails { container.Error } {
+        let n = left.load(.Relaxed)
+        if count > n || count > MOST_SAMPLE || std.sync.wait_clock_ns() >= until { fail container.Error.Io { message: "read budget" } }
+        left.store(n - count, .Relaxed)
+        provide { container.Source.File(fd, length) } { container.Source.read_at(at, count)? }
+    }
+}
+
+priv fn bad(what: str) -> container.Error { container.Error.Unsupported { what: what.clone() } }
+
+/// The first frame that says something, of those to start from before each of `times`, in milliseconds.
+fn take_frame(fd: std.os.Fd, length: u64, times: [u32]) -> Rgb needs { std.sys.Fs, std.tasks.Tasks } fails { container.Error } {
+    take_rationed(fd, length, times, std.sync.Atomic.new<u64>(MOST_READ))?
+}
+
+priv fn take_rationed(fd: std.os.Fd, length: u64, times: [u32], left: std.sync.Atomic<u64>) -> Rgb needs { std.sys.Fs, std.tasks.Tasks } fails { container.Error } {
+    provide { Rationed(fd, length, left, std.sync.wait_clock_ns() + STILL_NS) } {
+        if container.Source.read_at(0, 4)? == [0x1a, 0x45, 0xdf, 0xa3] { of_mkv(times)? } else { of_mp4(times)? }
+    }
+}
+
+priv fn of_mkv(times: [u32]) -> Rgb needs { container.Source, std.tasks.Tasks } fails { container.Error } {
+    let demuxer = container.mkv.Demuxer.open(container.mkv.Options {})?
+    let .Some(track) = demuxer.film().tracks.find_index { t => t.kind == .Video && t.readable() } else { fail bad("no video") }
+    let codec = demuxer.film().tracks[track].codec.clone()
+    // Without cues, the whole file would be read.
+    if demuxer.film().cue_keyframes(track).is_empty() { fail bad("no keyframes") }
+    for i in 0..times.len() {
+        if times[0..i].find_index({ t => t == times[i] }) is .Some(_) { continue }
+        let _ = demuxer.seek(track, times[i].to_i64() * 1_000_000)?
+        for _ in 0..256 {
+            let .Some(p) = demuxer.next()? else { break }
+            if p.track != track { continue }
+            if p.is_sync && p.data.len() <= MOST_SAMPLE {
+                if useful_picture(codec, p.data) is .Some(found) { return found }
+            }
+            break
+        }
+    }
+    fail bad("no representative frame")
+}
+
+priv fn of_mp4(times: [u32]) -> Rgb needs { container.Source, std.tasks.Tasks } fails { container.Error } {
+    let film = container.mp4.open()?
+    let .Some(track) = film.tracks.find_index { t => t.kind == .Video } else { fail bad("no video") }
+    let t = film.tracks.view_of()[track]
+    if t.entries.is_empty() { fail bad("unsupported video") }
+    let codec: container.mkv.Codec = match t.entries[0].codec {
+        .Avc(c) => .Avc { avcc: c.bytes() }
+        .Hevc(c) => .Hevc { hvcc: c.bytes() }
+        .Av1(c) => .Av1 { av1c: c.bytes() }
+        .Vp9(_) => .Vp9 { private: [] }
+        _ => fail bad("unsupported video")
+    }
+    let tried: Vec<u64> = []
+    for time in times {
+        let .Some(shown) = t.sample_at(time.to_i64() * t.timescale.to_i64() / 1000) else { continue }
+        let key = t.samples.sync_before(shown)
+        if tried.contains(key) { continue }
+        tried.push(key)
+        if !(t.samples.get(key) is .Some(s) && s.size.to_u64() <= MOST_SAMPLE) { continue }
+        if useful_picture(codec, film.read_sample(track, key)?) is .Some(found) { return found }
+    }
+    fail bad("no representative frame")
+}
+
+priv fn useful_picture(codec: container.mkv.Codec, data: [u8]) -> Option<Rgb> needs { std.tasks.Tasks } {
+    let found: Option<Rgb> = try decode(codec, data)
+    let .Some(found) = found else { return .None }
+    if is_useful(found) { .Some(found) } else { .None }
+}
+
+/// Lines without gaps, and the colours have half as many samples each way, rounded up.
+struct Decoded { width: u64, height: u64, bits: u32, planes: [Plane; 3], full_range: bool, matrix: u8 }
+
+enum Plane { Small(Vec<u8>), Large(Vec<u16>) }
+
+@inline
+priv fn Plane.at(p: Plane, i: u64) -> f32 { match p { .Small(s) => s[i].to_f32(), .Large(s) => s[i].to_f32() } }
+priv fn Plane.len(p: Plane) -> u64 { match p { .Small(s) => s.len(), .Large(s) => s.len() } }
+
+priv fn plane_of_hevc(move p: hevc.Plane) -> Plane { match move p { .Small { samples } => .Small(samples), .Large { samples } => .Large(samples) } }
+priv fn plane_of_vp9(move p: vp9.Plane) -> Plane { match move p { .Small { samples } => .Small(samples), .Large { samples } => .Large(samples) } }
+priv fn plane_of_av1(move p: av1.Plane) -> Plane { match move p { .Small { samples } => .Small(samples), .Large { samples } => .Large(samples) } }
+
+/// The first of them.
+priv fn first<T>(move pictures: Vec<T>) -> T fails { container.Error } {
+    for p in move pictures { return p }
+    fail bad("no picture")
+}
+
+/// One sample, decoded by itself.
+priv fn decode(codec: container.mkv.Codec, data: [u8]) -> Rgb needs { std.tasks.Tasks } fails { container.Error, h264.Error, hevc.Error, vp9.Error, av1.Error } {
+    let d = match codec {
+        .Avc { avcc } => {
+            let d = h264.Decoder.new(1)
+            d.configure(avcc)?
+            let found = d.decode(data, 0)?
+            found.append_move(d.flush())
+            if d.take_error() is .Some(why) { fail why }
+            let h264.Picture { width, height, y, u, v, vui, .. } = first(move found)?
+            Decoded { width, height, bits: 8, planes: [.Small(y), .Small(u), .Small(v)], full_range: vui.full_range, matrix: vui.matrix }
+        }
+        .Hevc { hvcc } => {
+            let d = hevc.Decoder.new(1)
+            d.configure(hvcc)?
+            let found = d.decode(data, 0)?
+            found.append_move(d.flush())
+            if d.take_error() is .Some(why) { fail why }
+            let hevc.Picture { width, height, bits, y, u, v, vui, .. } = first(move found)?
+            Decoded { width, height, bits, planes: [plane_of_hevc(y), plane_of_hevc(u), plane_of_hevc(v)], full_range: vui.full_range, matrix: vui.matrix }
+        }
+        .Av1 { av1c } => {
+            let d = av1.Decoder.new(1)
+            if av1c.len() > 4 { let _ = d.decode(av1c[4..], 0)? }
+            let found = d.decode(data, 0)?
+            found.append_move(d.flush()?)
+            let av1.Picture { width, height, bits, y, u, v, full_range, matrix, .. } = first(move found)?
+            Decoded { width, height, bits, planes: [plane_of_av1(y), plane_of_av1(u), plane_of_av1(v)], full_range, matrix }
+        }
+        .Vp9 { .. } => {
+            let d = vp9.Decoder.new(1)
+            let found = d.decode(data, 0)?
+            found.append_move(d.flush())
+            let vp9.Picture { width, height, bits, y, u, v, full_range, space, .. } = first(move found)?
+            Decoded { width, height, bits, planes: [plane_of_vp9(y), plane_of_vp9(u), plane_of_vp9(v)], full_range, matrix: match space { 1 | 3 => 6, 5 => 9, _ => 1 } }
+        }
+        _ => fail bad("unsupported video")
+    }
+    to_rgb(d)?
+}
+
+/// A black line at 64 places. At least 3 of them are a bar.
+priv fn is_black_row(d: Decoded, y: u64) -> bool {
+    for i in 0..64u64 { if !d.is_black(d.width / 8 + i * (d.width * 3 / 4 - 1) / 63, y) { return false } }
+    true
+}
+
+priv fn is_black_column(d: Decoded, x: u64, top: u64, high: u64) -> bool {
+    for i in 0..64u64 { if !d.is_black(x, top + high / 8 + i * (high * 3 / 4 - 1) / 63) { return false } }
+    true
+}
+
+priv fn Decoded.is_black(d: Decoded, x: u64, y: u64) -> bool {
+    let n: f32 = d.planes[0].at(y * d.width + x) / (1u32 << d.bits - 8).to_f32()
+    (if d.full_range { n } else { (n - 16.0) * (255.0 / 219.0) }) <= 12.0
+}
+
+/// How many lines there are before one that isn't black. At most a quarter of the picture: dark scenes are no bars.
+priv fn bar(most: u64, is_black: |u64| -> bool) -> u64 {
+    let n: u64 = 0
+    while n < most && is_black(n) { n += 1 }
+    if n >= 3 { n } else { 0 }
+}
+
+/// The middle of the picture, at most 1280 wide, by its nearest samples.
+fn to_rgb(d: Decoded) -> Rgb fails { container.Error } {
+    let (w, h) = (d.width, d.height)
+    if w < 16 || h < 9 || w > 4096 || h > 2160 || d.bits < 8 || d.bits > 12 { fail bad("picture dimensions") }
+    let half = (w + 1) / 2
+    if d.planes[0].len() < w * h || d.planes[1].len() < half * ((h + 1) / 2) || d.planes[2].len() < half * ((h + 1) / 2) { fail bad("short plane") }
+    let top = bar(h / 4) { i => is_black_row(d, i) }
+    let bottom = bar(h / 4) { i => is_black_row(d, h - 1 - i) }
+    let high = h - top - bottom
+    let left = bar(w / 4) { i => is_black_column(d, i, top, high) }
+    let right = bar(w / 4) { i => is_black_column(d, w - 1 - i, top, high) }
+    let wide = w - left - right
+    let crop_w = std.num.min(wide, high * 16 / 9)
+    let crop_h = std.num.min(high, wide * 9 / 16)
+    let out_w = std.num.min<u64>(crop_w, 1280) / 16 * 16
+    let out_h = out_w / 16 * 9
+    if out_h == 0 { fail bad("tiny picture") }
+    let (kr, kb): (f32, f32) = match d.matrix {
+        5 | 6 => (0.299, 0.114)
+        9 | 10 => (0.2627, 0.0593)
+        _ => (0.2126, 0.0722)
+    }
+    let kg: f32 = 1.0 - kr - kb
+    let scale = (1u32 << d.bits - 8).to_f32()
+    let data: Vec<u8> = Vec.with_capacity(out_w * out_h * 3)
+    for y in 0..out_h {
+        let sy = top + (high - crop_h) / 2 + y * crop_h / out_h
+        for x in 0..out_w {
+            let sx = left + (wide - crop_w) / 2 + x * crop_w / out_w
+            let at = sy / 2 * half + sx / 2
+            let light: f32 = d.planes[0].at(sy * w + sx) / scale
+            let cb: f32 = d.planes[1].at(at) / scale - 128.0
+            let cr: f32 = d.planes[2].at(at) / scale - 128.0
+            if !d.full_range {
+                light = (light - 16.0) * (255.0 / 219.0)
+                cb *= 255.0 / 224.0
+                cr *= 255.0 / 224.0
+            }
+            let r = light + 2.0 * (1.0 - kr) * cr
+            let b = light + 2.0 * (1.0 - kb) * cb
+            let g = (light - kr * r - kb * b) / kg
+            for c in [r, g, b] { data.push(std.num.clamp<f32>(c, 0.0, 255.0).to_u8()) }
+        }
+    }
+    Rgb { width: out_w, height: out_h, data }
+}
+
+/// Not black or flat, nor a few white letters on black. What is at the edges doesn't count.
+fn is_useful(p: Rgb) -> bool {
+    let (sum, squares, lit, count) = (0.0f64, 0.0f64, 0u64, 0u64)
+    let y = p.height / 8
+    while y < p.height * 7 / 8 {
+        let x = p.width / 8
+        while x < p.width * 7 / 8 {
+            let at = (y * p.width + x) * 3
+            let light = 0.2126 * p.data[at].to_f64() + 0.7152 * p.data[at + 1].to_f64() + 0.0722 * p.data[at + 2].to_f64()
+            sum += light
+            squares += light * light
+            if light > 24.0 { lit += 1 }
+            count += 1
+            x += 8
+        }
+        y += 8
+    }
+    let n = std.num.max<u64>(count, 1).to_f64()
+    let mean = sum / n
+    mean > 18.0 && squares / n - mean * mean > 100.0 && lit.to_f64() / n > 0.3
+}

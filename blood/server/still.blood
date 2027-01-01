@@ -1,0 +1,139 @@
+/// Pictures taken from the films themselves, for those without one. Each is made by a process of its own, of low priority,
+/// so that a film that hangs or breaks a decoder doesn't stop the server.
+namespace server
+
+/// Can't be the name of a picture from TMDB.
+fn valid_still(name: str) -> bool {
+    if !(name.starts_with("still-v2-") && name.ends_with(".jpg") && name.len() == 29) { return false }
+    for b in std.bytes.of_str(name)[9..25] { if !std.text.is_ascii_hexdigit(b) { return false } }
+    true
+}
+
+/// What the process is told, on its stdin.
+@derive(std.Json)
+struct Job { root: str, path: str, size: u64, times: Vec<u32>, output: str }
+
+/// The argument that makes of `flicks` the process that takes one.
+pub const STILL_WORKER: str = "--still-worker"
+
+priv const MOST_BYTES: u64 = 128 * 1024 * 1024 * 1024
+
+/// Takes the picture that stdin asks for.
+pub fn take_still() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let asked = try { std.sys.Stdio.read_all_bytes(64 * 1024)? } catch { why => fail .Io { why } }
+    let job = try { std.json.decode_bytes<Job>(asked)? } catch { why => fail other(why.format()) }
+    if job.times.len() > 4 { fail other("too many candidates") }
+    let .Some(path) = library.resolve(job.root, job.path) else { fail other("media outside library") }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { why => fail .Io { why } }
+    let found = try job.frame(fd)
+    let _ = try std.sys.Fs.close(move fd)
+    let found = (move found)?
+    let part = "${job.output[0..job.output.len() - 4]}.part"
+    try {
+        std.sys.Fs.write(part, jpeg(found.data, found.width.to_u16(), found.height.to_u16()))?
+        std.sys.Fs.rename(part, job.output)?
+    } catch { why => fail .Io { why } }
+}
+
+fn Job.frame(job: Job, fd: std.os.Fd) -> Rgb needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch { why => fail .Io { why } }
+    if stat.kind != .File || stat.len != job.size || stat.len > MOST_BYTES { fail other("media changed or exceeds size budget") }
+    try { take_frame(fd, stat.len, job.times)? } catch { why => fail other(why.message()) }
+}
+
+// ---------------------------------------------------------------- the task of the server
+
+/// How long one may take.
+priv const MOST_NS: u64 = 5_000_000_000
+
+/// Takes the pictures that are missing each time something comes into `pictures`.
+fn State.take_pictures(s: State, pictures: std.sync.Channel<u8>) needs { World } {
+    try {
+        let db = open_side(s.db_path())?
+        let r = try s.pictures_with(mut db, pictures)
+        bsqlite.Database.close(move db)
+        r?
+    } catch { why => std.sys.Stdio.eprintln("stills worker: ${why.message()}") }
+}
+
+priv fn State.pictures_with(s: State, mut db: bsqlite.Database, pictures: std.sync.Channel<u8>) needs { World } fails { library.Error } {
+    let dir = "${s.places.data_dir}/artwork"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { why => fail .Io { why } }
+    while (try pictures.recv()) is .Ok(_) {
+        let rows = library.ask(mut db, "SELECT f.id FROM library_files f JOIN folders ON folders.path=f.root
+            WHERE f.video_codec IS NOT NULL AND (f.still IS NULL OR f.still LIKE 'still-v2-%') ORDER BY f.id", [])?
+        for i in 0..rows.len() {
+            if s.stops() { return }
+            s.picture_of(mut db, dir, library.int_at(rows, i, 0)?)?
+        }
+        clean_pictures(mut db, dir)?
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(x) && x.kind == .File }
+
+priv fn State.picture_of(s: State, mut db: bsqlite.Database, dir: str, id: i64) needs { World } fails { library.Error } {
+    let .Some(item) = library.item(mut db, id)? else { return }
+    let name = "still-v2-${item.oshash}.jpg"
+    if !valid_still(name) || item.still is .Some(had) && !valid_still(had) { return }
+    let output = "$dir/$name"
+    let skipped = "$dir/still-v2-${item.oshash}.skip"
+    if !is_file(output) && !is_file(skipped) {
+        let keys = library.keyframes(mut db, id)?
+        let times: Vec<u32> = []
+        for percent in [20u64, 25, 15, 30] {
+            let target = (item.duration_ms ?? 0).saturating_mul(percent) / 100
+            let found: Option<u32> = .None
+            for k in keys { if k.time_ms.to_u64() <= target { found = .Some(k.time_ms) } }
+            if found is .Some(t) { times.push(t) }
+        }
+        let start = now_ns()
+        let saved = s.take(Job { root: item.root.clone(), path: item.path.clone(), size: item.size, times, output: output.clone() })
+        // One that stops with the server isn't the fault of the film.
+        if !saved && s.stops() { return }
+        std.sys.Stdio.eprintln("still $id: ${(now_ns() - start) / 1_000_000} ms (${if saved { "saved" } else { "skipped" }})")
+        // The same file would fail again.
+        if !saved { try { std.sys.Fs.write(skipped, [])? } catch { why => fail .Io { why } } }
+    }
+    if is_file(output) {
+        let _ = library.run(mut db, "UPDATE library_files SET still=?1,
+            backdrop=CASE WHEN backdrop IS NULL OR backdrop LIKE 'still-v2-%' THEN ?1 ELSE backdrop END
+            WHERE id=?2 AND oshash=?3 AND (still IS NULL OR still LIKE 'still-v2-%')
+            AND EXISTS(SELECT 1 FROM folders WHERE folders.path=library_files.root)", [library.text(name), .Int(id), library.text(item.oshash)])?
+    }
+}
+
+/// Runs the process for one. Its key for TMDB stays here.
+priv fn State.take(s: State, job: Job) -> bool needs { World } {
+    let input = std.json.encode(job)
+    if job.times.is_empty() || input.len() > 4096 { return false }
+    let words: Vec<str> = ["-u", "FLICKS_TMDB_KEY", "/usr/bin/nice", "-n", "19", "--", s.program.clone(), STILL_WORKER.clone()]
+    let cmd = std.sys.Command { program: "/usr/bin/env", args: words, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: MOST_NS }
+    let child = match move try std.sys.spawn_stdin(cmd) {
+        .Ok(c) => move c
+        .Err(_) => return false
+    }
+    let _ = try child.write_all(std.bytes.of_str(input))
+    let done = try std.sys.PipeChild.close(move child)
+    let part = "${job.output[0..job.output.len() - 4]}.part"
+    if is_file(part) { let _ = try std.sys.Fs.remove(part) }
+    done is .Ok(o) && o.status == .Code { code: 0 }
+}
+
+/// Removes the pictures of films that are gone, or that have one from TMDB now.
+fn clean_pictures(mut db: bsqlite.Database, dir: str) needs { std.sys.Fs } fails { library.Error } {
+    let rows = library.ask(mut db, "SELECT oshash, still, backdrop FROM library_files f JOIN folders ON folders.path=f.root", [])?
+    let (films, used): (std.Set<str>, std.Set<str>) = (std.Set.new(), std.Set.new())
+    for i in 0..rows.len() {
+        let _ = films.insert(library.text_at(rows, i, 0)?)
+        for c in [1u64, 2] { if library.text_if_any(rows, i, c)? is .Some(x) { let _ = used.insert(x) } }
+    }
+    try {
+        for e in std.sys.Fs.list(dir)? {
+            let dot = std.text.rfind(e.name, ".") ?? continue
+            let (stem, ending) = (e.name[0..dot].clone(), e.name[dot + 1..].clone())
+            if !(ending == "jpg" || ending == "skip" || ending == "part") || !valid_still("$stem.jpg") { continue }
+            if !films.contains(stem[9..].clone()) || ending == "jpg" && !used.contains(e.name.clone()) { std.sys.Fs.remove("$dir/${e.name}")? }
+        }
+    } catch { why => fail .Io { why } }
+}
