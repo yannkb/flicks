@@ -47,7 +47,7 @@ fn all(asked: std.sync.Mutex<str>, body: str, name: str, year: Option<u16>) {
     provide { Logged(std.bytes.of_str(body), asked) } {
         let t = Tmdb { key: "k" }
         for media in [Media.Movie, .Tv] {
-            say(asked, match try t.find_as(Parsed { title: name.clone(), year }, media) { .Ok(.Some(m)) => shown(m), .Ok(.None) => "none", .Err(_) => "bad" })
+            say(asked, match try t.find_by_title(Parsed { title: name.clone(), year }, media) { .Ok((.Some(m), _)) => shown(m), .Ok((.None, _)) => "none", .Err(_) => "bad" })
             say(asked, match try t.fetch_by_id(42, media, .Some(1), year) { .Ok(m) => shown(m), .Err(.NotFound) => "none", .Err(_) => "bad" })
         }
         for media in [Option<Media>.None, .Some(.Movie), .Some(.Tv)] {
@@ -247,4 +247,63 @@ test "pictures are had once and kept as sent" {
             assert (try picture(asked, dir, .Poster, "/a1.jpg", j, jpeg)) is .Err(.Io { .. })
         }?
     }
+}
+
+/// Answers each address by what it has in it.
+layer Known(move pages: Vec<(str, str)>, asked: std.sync.Mutex<str>): Web {
+    fn get(url: str) -> Vec<u8> fails { Error } {
+        asked.with { mut a => a.push("$url\n") }
+        for p in pages { if url.contains(p.0) { return std.bytes.of_str(p.1) } }
+        fail .NotFound
+    }
+}
+
+/// The number of what is found for `file`, its title, and what was asked.
+fn known(asked: std.sync.Mutex<str>, pages: [(str, str)], file: str) -> (u64, str) fails { Error } {
+    let m = provide { Known(pages.to_vec(), asked) } { Tmdb { key: "k" }.find(parse(file))? }
+    if m is .Some(m) { (m.id, m.title.clone()) } else { (0, "") }
+}
+
+test "a name in another language" {
+    let rows = "{\"results\":[{\"id\":1,\"title\":\"Gone\",\"release_date\":\"2001-01-01\"},{\"id\":2,\"title\":\"Spirited Away\",\"release_date\":\"2001-07-20\"},{\"id\":3,\"title\":\"The Lord of the Rings: The Two Towers\",\"release_date\":\"2002-12-18\"},{\"id\":4,\"title\":\"Crows Zero\",\"release_date\":\"2007-01-01\"}]}"
+    let shows = "{\"results\":[{\"id\":5,\"name\":\"The Office\",\"first_air_date\":\"2005-03-24\"}]}"
+    let pages: Vec<(str, str)> = [
+        ("/search/movie", rows), ("/search/tv", shows)
+        ("/movie/2?", "{\"original_title\":\"Sen\",\"translations\":{\"translations\":[{\"data\":{\"title\":\"\"}},{},{\"data\":{\"title\":\"Le Voyage de Chihiro\"}}]}}")
+        ("/movie/3?", "{\"alternative_titles\":{\"titles\":[{},{\"title\":\"Le Seigneur des anneaux : Les Deux Tours\"}]}}")
+        ("/movie/4?", "{\"original_title\":\"Other\"}"), ("/tv/5?", "{\"alternative_titles\":{\"results\":[{\"title\":\"The Office (US)\"}]},\"translations\":{\"translations\":[{\"data\":{\"name\":\"Le Bureau\"}}]}}")
+    ]
+    let asked = std.sync.Mutex.new("")
+    defer { let _ = asked.into_inner() }
+    let wrong: Vec<str> = []
+    for (file, id) in [
+        ("Le voyage de Chihiro (2001).mkv", 2u64), ("Le voyage de Chihiro.mkv", 2), ("Le voyage de Chihiro (2002).mkv", 2), ("Le voyage de Chihiro (2003).mkv", 0), ("Sen.mkv", 2)
+        // A part of a name counts only with its year.
+        ("Les Deux Tours (2002).mkv", 3), ("Les Deux Tours.mkv", 0), ("Les Deux Tours (2001).mkv", 0), ("Les.Deux.Tours.Version.Longue.2002.MULTI.mkv", 3)
+        ("Crows Zero-Kurozu Zero (2007).mkv", 4), ("Kurozu Zero-Crows Zero (2007).mkv", 4), ("Nothing (2001).mkv", 0)
+        ("The.Office.US.S01E01.mkv", 5), ("Le Bureau S01E01.mkv", 5), ("The Bureau S01E01.mkv", 0)
+    ] {
+        let got = known(asked, pages, file)?.0
+        if got != id { wrong.push("$file: $got") }
+    }
+    assert wrong == []
+    assert known(asked, pages, "Le voyage de Chihiro.mkv")?.1 == "Spirited Away"
+    // What the search finds by itself costs no more than before.
+    asked.with { mut a => a = "" }
+    assert known(asked, pages, "The Office S01E01.mkv")?.0 == 5
+    assert asked.with { mut a => a.clone() } == "$API/search/tv?api_key=k&query=The%20Office\n"
+    // Only five are asked.
+    asked.with { mut a => a = "" }
+    let many = "{\"results\":[${std.text.join(Vec.filled(9, "{\"id\":7,\"title\":\"x\"}"), ",")}]}"
+    assert known(asked, [("/search/", many), ("/movie/", "{}")], "Heat.mkv")?.0 == 0
+    assert asked.with { mut a => a.clone() }.split("\n").count({ x => x.contains("/movie/7?api_key=k&append_to_response=alternative_titles,translations") }) == 5
+}
+
+test "ways to write a title" {
+    for (title, all) in [
+        ("Heat", "Heat"), ("Spider-Man", "Spider-Man"), ("-", "-"), ("", ""), ("a b-", "a b-")
+        ("Les Deux Tours Version Longue", "Les Deux Tours Version Longue|Les Deux Tours"), (" version longue", " version longue|")
+        ("Dragon Ball Z - Movie 01 - Dead Zone", "Dragon Ball Z - Movie 01 - Dead Zone|Dragon Ball Z - Dead Zone"), ("A - Movie x - B", "A - Movie x - B"), ("A - Movie  - B", "A - Movie  - B")
+        ("Ma Famille D'Abord-My Wife and Kids", "Ma Famille D'Abord-My Wife and Kids|Ma Famille D'Abord|My Wife and Kids"), ("é ö-ü ä", "é ö-ü ä|é ö|ü ä")
+    ] { assert std.text.join(spellings(title), "|") == all }
 }

@@ -5,6 +5,8 @@ priv const API: str = "https://api.themoviedb.org/3"
 /// Of the results, how many are looked at for a match, and how many a person gets to see.
 priv const LOOKED_AT: u64 = 20
 priv const SHOWN: u64 = 12
+/// Of how many results all other names are asked for, a request each, when none has the title.
+priv const ASKED: u64 = 5
 priv const LOGOS: u64 = 100
 /// How deep the values of an answer may go, as with Rust's `serde_json`.
 priv const DEPTH: u64 = 127
@@ -62,12 +64,87 @@ pub fn Tmdb.from_env() -> Option<Tmdb> needs { std.sys.Env } {
 pub fn Tmdb.find(t: Tmdb, p: Parsed) -> Option<Match> needs { Web } fails { Error } { t.find_as(p, if p.is_episode() { .Tv } else { .Movie })? }
 
 pub fn Tmdb.find_as(t: Tmdb, p: Parsed, media: Media) -> Option<Match> needs { Web } fails { Error } {
-    if normalize(p.title).is_empty() { return .None }
+    let (found, rows) = t.find_by_title(p, media)?
+    if found.is_some() { return found }
+    t.find_by_names(p, media, rows)?
+}
+
+/// By the English title and the original one, which is all that a search gives. Also what it gave without the year.
+pub fn Tmdb.find_by_title(t: Tmdb, p: Parsed, media: Media) -> (Option<Match>, Vec<std.json.Value>) needs { Web } fails { Error } {
+    if normalize(p.title).is_empty() { return (.None, []) }
     if p.year.is_some() {
-        let found = t.search(p, media, p.year)?
-        if found.is_some() { return found }
+        let found = named(t.rows(p.title, .Some(media), p.year)?, p, media)
+        if found.is_some() { return (found, []) }
     }
-    t.search(p, media, .None)?
+    let rows = t.rows(p.title, .Some(media), .None)?
+    (named(rows, p, media), rows)
+}
+
+/// By the names in other languages and countries. TMDB looks through them as well, but doesn't say which one it found.
+fn Tmdb.find_by_names(t: Tmdb, p: Parsed, media: Media, first: [std.json.Value]) -> Option<Match> needs { Web } fails { Error } {
+    for title in spellings(p.title) {
+        let want = normalize(title)
+        if want.is_empty() { continue }
+        let asked: u64 = 0
+        let rows = if title == p.title { first.to_vec() } else { t.rows(title, .Some(media), .None)? }
+        for row in rows[0..std.num.min<u64>(rows.len(), LOOKED_AT)] {
+            if asked == ASKED { break }
+            let Option.Some(m) = entry(row, media) else { continue }
+            if p.year is .Some(a) && !(m.year is .Some(b) && std.num.max<u16>(a, b) - std.num.min<u16>(a, b) <= 1) { continue }
+            asked += 1
+            let names = try { t.names(m)? } catch {
+                Error.NotFound => continue
+                e => fail e
+            }
+            // "The Two Towers" is enough of "The Lord of the Rings: The Two Towers" when the year is right as well.
+            let sure = p.year.is_some() && p.year == m.year
+            if names.any({ x => normalize(x) == want || sure && normalize(after_colon(x)) == want }) { return .Some(m) }
+        }
+    }
+    .None
+}
+
+/// All names of an entry, in one request.
+fn Tmdb.names(t: Tmdb, m: Match) -> Vec<str> needs { Web } fails { Error } {
+    let json = decode(Web.get("$API/${m.media.name()}/${m.id}?api_key=${t.key}&append_to_response=alternative_titles,translations")?)?
+    let key = if m.media == .Movie { "title" } else { "name" }
+    let out: Vec<str> = [m.title.clone()]
+    if text_at(json, original_key(m.media)) is .Some(x) { out.push(x) }
+    if (try json.get("alternative_titles")) is .Ok(all) {
+        for x in list_at(all, if m.media == .Movie { "titles" } else { "results" }) { if text_at(x, "title") is .Some(name) { out.push(name) } }
+    }
+    if (try json.get("translations")) is .Ok(all) {
+        for x in list_at(all, "translations") { if (try x.get("data")) is .Ok(data) && text_at(data, key) is .Some(name) { out.push(name) } }
+    }
+    out
+}
+
+fn list_at(json: std.json.Value, key: str) -> Vec<std.json.Value> { if (try json.get(key)) is .Ok(.List { items }) { [items.get(i).clone() for i in 0..items.len()] } else { [] } }
+
+fn after_colon(name: str) -> str { if (try name.rfind(":")) is .Ok(at) { name[at + 1..].clone() } else { "" } }
+
+priv const LONG: str = " version longue"
+
+/// What to search a title as: as it is, without what isn't of the title ("Dragon Ball Z - Movie 01 - Dead Zone"), and
+/// each of two names that a hyphen joins ("Crows Zero-Kurôzu Zero").
+fn spellings(title: str) -> Vec<str> {
+    let out: Vec<str> = [title.clone()]
+    let plain = title.clone()
+    if std.text.ascii_lower_str(plain).ends_with(LONG) { plain = plain[0..plain.len() - LONG.len()].clone() }
+    if (try std.text.ascii_lower_str(plain).find(" - movie ")) is .Ok(at) {
+        let rest = plain[at + 9..].clone()
+        if (try rest.find(" - ")) is .Ok(end) && end > 0 && all_digits(rest[0..end]) { plain = "${plain[0..at]}${rest[end..]}" }
+    }
+    if plain != title { out.push(plain.clone()) }
+    let (bytes, from) = (std.bytes.of_str(plain), 0u64)
+    for i in 1..bytes.len() {
+        if bytes[i] != '-' || bytes[i - 1] == ' ' || i + 1 == bytes.len() || bytes[i + 1] == ' ' { continue }
+        out.push(plain[from..i].clone())
+        from = i + 1
+    }
+    if from > 0 { out.push(plain[from..].clone()) }
+    // One word alone ("Spider" of "Spider-Man") is the name of something else.
+    [x.clone() for x in out if x == title || x == plain || x.contains(" ")]
 }
 
 /// The picture, name and story of the episode itself. One that TMDB doesn't have is empty.
@@ -120,8 +197,7 @@ fn Tmdb.rows(t: Tmdb, query: str, media: Option<Media>, year: Option<u16>) -> Ve
     if results is .List { items } { [items.get(i).clone() for i in 0..items.len()] } else { fail .Json { why: "no results" } }
 }
 
-fn Tmdb.search(t: Tmdb, p: Parsed, media: Media, year: Option<u16>) -> Option<Match> needs { Web } fails { Error } {
-    let rows = t.rows(p.title, .Some(media), year)?
+fn named(rows: [std.json.Value], p: Parsed, media: Media) -> Option<Match> {
     let want = normalize(p.title)
     let near: Option<Match> = .None
     for row in rows[0..std.num.min<u64>(rows.len(), LOOKED_AT)] {

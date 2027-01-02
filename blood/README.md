@@ -233,6 +233,7 @@ Names and TMDB (`metadata`), against the same functions in Rust (31/12/2026). Th
 - JSON with half a surrogate pair, or with a number too large for a float, is read and not refused.
 - TMDB is asked over TLS 1.3 only, without redirects, gzip or a proxy from the environment.
 - Pictures are stored with the rights 0644 before the umask, not 0666.
+- A title that the search of TMDB gives under another name only is found too (01/01/2027): "Le Voyage de Chihiro", "The Office US". When no result has the title, all names of up to five of them are asked for, a request each. With the right year the part after a colon is enough, and "Version Longue", "- Movie 01 -" and a second name after a hyphen are left out. A trial of this on a real library found 384 of the 416 videos that Rust's way misses.
 
 Subtitles (`subtitle`), the same way (31/12/2026). The tests notice all 283 random breaks that change the output; 28 change nothing, 5 don't compile and 1 never ends. 345,316 cues take 372 ms (Rust 290). Files that aren't valid UTF-8 take 3.4 to 4.5 times as long as in Rust: that time is spent in `std.text.from_utf8_lossy`.
 

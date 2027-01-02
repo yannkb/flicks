@@ -24,7 +24,7 @@ fn matched(m: metadata.Match) -> str {
 fn asked(name: str, year: Option<u16>) needs { metadata.Web, std.sys.Stdio } {
     let t = metadata.Tmdb { key: "k" }
     for media in [metadata.Media.Movie, .Tv] {
-        say(match try t.find_as(metadata.Parsed { title: name.clone(), year }, media) { .Ok(.Some(m)) => matched(m), .Ok(.None) => "none", .Err(_) => "bad" })
+        say(match try t.find_by_title(metadata.Parsed { title: name.clone(), year }, media) { .Ok((.Some(m), _)) => matched(m), .Ok((.None, _)) => "none", .Err(_) => "bad" })
         say(match try t.fetch_by_id(42, media, .Some(1), year) { .Ok(m) => matched(m), .Err(.NotFound) => "none", .Err(_) => "bad" })
     }
     for media in [Option<metadata.Media>.None, .Some(.Movie), .Some(.Tv)] {
