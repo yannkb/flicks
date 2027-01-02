@@ -85,9 +85,19 @@ pub linear struct Player {
     priv tier: Option<Tier> = .None
 }
 
-/// Waits for the film that `Link.run` opens and for its first pictures. It starts paused. `output` can be one that
-/// played another film. It is given back to nobody when this fails, but closed.
-pub fn Player.open(l: Link, move output: Option<sound.Output>) -> Player needs { platform.Mac, sound.Device } fails { Error } {
+/// Waits for the film that `Link.run` opens and for its first pictures. It starts paused. Its sound goes to the Mac's
+/// output, and a Mac without one plays the pictures alone.
+pub fn Player.open(l: Link) -> Player needs { platform.Mac, sound.Device } fails { Error } {
+    let output: Option<sound.Output> = match move try sound.Output.open() {
+        .Ok(o) => .Some(move o)
+        .Err(.NoDevice) => .None
+        .Err(why) => fail .Sound { why }
+    }
+    Player.open_with(l, move output)?
+}
+
+/// The same with this output, or without sound. It is closed when this fails.
+fn Player.open_with(l: Link, move output: Option<sound.Output>) -> Player needs { platform.Mac, sound.Device } fails { Error } {
     let outputs = Vec.new_linear<sound.Output>()
     if move output is .Some(o) { outputs.push_linear(move o) }
     let p = Player { link: l, output: move outputs, pictures: Vec.new_linear<Picture>(), chunks: std.VecDeque.new() }

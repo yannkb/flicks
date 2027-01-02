@@ -295,7 +295,7 @@ fn with_player<T>(source: Source, threads: u64, move output: Option<sound.Output
         let working = fork { l.run(source) }
         defer std.tasks.Task.join_ok(move working)
         defer l.stop()
-        let p = Player.open(l, move output)?
+        let p = Player.open_with(l, move output)?
         defer (move p).close()
         body(mut p, l)?
     }
@@ -684,6 +684,32 @@ test "the sound of the Mac is the clock" {
                 assert p.state() == .Ended && stopped && took > 2.0 && took < 4.0
                 assert p.stats().shown == 48 && p.stats().dropped == 0 && worst < 0.02
             }?
+        }?
+    }
+}
+
+// The same silence.
+test "a film opens with the sound of the Mac" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, platform.Mac, sound.Device } {
+        let there = match move try sound.Output.open() {
+            .Ok(o) => {
+                (move o).close()
+                true
+            }
+            .Err(_) => false
+        }
+        std.test.with_temp_dir("player") { dir =>
+            std.sys.Fs.write("$dir/f", part("quiet")?)?
+            let l = Link.with(0)
+            defer (move l).close()
+            scope {
+                let working = fork { l.run(.File { path: "$dir/f" }) }
+                defer std.tasks.Task.join_ok(move working)
+                defer l.stop()
+                let p = Player.open(l)?
+                defer (move p).close()
+                assert p.output.is_empty_linear() != there
+            }
         }?
     }
 }

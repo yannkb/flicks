@@ -393,6 +393,8 @@ Of random breaks on purpose that compile, the tests of `desktop` notice 67 of 88
 
 Three films can be open at once, each in a task of its own. When a server stalls, the third film opened after that one waits until it gives up; Rust has no such limit.
 
+Until 01/01/2027 films played without sound: the player took its output from the caller, and the app gave none. All trials were silent on purpose, so none showed it. Now `Player.open` opens the Mac's output itself. Measured on what goes to the device, a note of 440 Hz in AAC at 48 kHz and in AC-3 at 44.1 kHz comes out at the peak that ffmpeg gives, and 288 of 288 pictures are shown.
+
 Not judged yet: how it looks and sounds to a person, a screen of 120 Hz and VoiceOver.
 
 ```sh

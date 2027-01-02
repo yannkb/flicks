@@ -57,7 +57,7 @@ fn Booth.show(b: Booth, play: Play, desk: Desk, queue: Queue) needs { Projection
     let failed: Option<str> = .None
     scope {
         let working = fork { l.run(play.source) }
-        match move (try player.Player.open(l, .None)) {
+        match move (try player.Player.open(l)) {
             .Err(why) => { failed = .Some("Couldn't open this file: ${why.message()}") }
             .Ok(p) => {
                 let p = move p

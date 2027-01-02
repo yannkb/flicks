@@ -93,7 +93,7 @@ pub fn tell(source: Source, threads: u64, lines: [str]) -> Vec<str> needs { Deco
     let out: Vec<str> = []
     scope {
         let working = fork { l.run(source) }
-        match move (try Player.open(l, .None)) {
+        match move (try Player.open_with(l, .None)) {
             .Ok(p) => {
                 for line in lines { out.push(p.obey(line)) }
                 (move p).close()
@@ -212,7 +212,7 @@ pub fn watch(source: Source, length: u64) -> str needs { Decoding, sound.Device 
         defer std.tasks.Task.join_ok(move working)
         defer l.stop()
         let open = std.perf.now_ns()
-        let p = match move (try Player.open(l, .None)) {
+        let p = match move (try Player.open_with(l, .None)) {
             .Ok(p) => move p
             .Err(e) => return "! ${e.message()}\n"
         }
