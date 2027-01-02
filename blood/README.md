@@ -334,9 +334,9 @@ The server on an Atom x5-Z8350 with 4 GB of memory, NixOS and two USB hard disks
 There is no encoder. This machine decodes 1080p at 30 pictures a second for H.264 and 18 for H.265 of 10 bits, with 4 threads, and its chip doesn't decode the latter: too slow to make smaller films while one plays. Of its 3,502 videos, 557 have more than 3 Mbit/s and 76 more than 5, so few would gain.
 
 - `service install` works there as a service of the user. NixOS needs `sudo loginctl enable-linger USER` once, so that it starts at boot.
-- The list of the library came in 32 s, a page of 200 after the other. Now 8 pages at once: 11 s, 28 of 28 times with 8 or 16. The app shows it from then on without waiting.
-- Differences on purpose: an app that nobody answers asks once more, and then says so instead of "Nothing here yet", which Rust shows, also while the first list is on its way. Once in the trials no list came, for a reason not found.
-- Home shows the library of that server in the app. Playing from it was only tried with the player alone.
+- The list of the library came in 32 s, a page of 200 after the other. Now 8 pages at once: 11 s. Of 30 times with 16 at once, one timed out. The app shows it from then on without waiting. The server holds about 270 MB after such a list, and no more after 12 of them.
+- Differences on purpose: an app that nobody answers asks once more, and then says so instead of "Nothing here yet", which Rust shows, also while the first list is on its way.
+- The app shows the library of that server and plays from it: 238 pictures in 9.5 s, none dropped.
 
 Formats that are missing, with the films they concern: `../ROADMAP.md`.
 
