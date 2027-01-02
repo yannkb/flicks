@@ -88,3 +88,16 @@ Next, check local-player parity on real media: container/codec coverage, audio a
 ## After that
 
 Apple TV; Android and Android TV; Jellyfin-compatible API; HLS remux and transcoding; Dolby Vision; HDR output; DTS, TrueHD, passthrough and more audio codecs; PGS and ASS subtitles; skip intro and trickplay; iroh connections and profiles across servers; LAN discovery; offline downloads; Live TV. These stay in the board backlog as reminders, not plans.
+
+## Later: formats that Flicks doesn't know
+
+Neither the Rust nor the Blood version has them. Counted in a library of 3,482 videos (02/01/2027); those without sound are an estimate from one video in each of 279 folders. Not started, by choice of the owner: first the move to Blood.
+
+| What | Videos | Today | Way |
+|---|---|---|---|
+| Vorbis sound | about 64 | no sound | a decoder, from the Vorbis I specification |
+| FLAC sound | about 26 | no sound | a decoder, from RFC 9639 |
+| DTS sound | about 10 | no sound | a decoder for the core, from ETSI TS 102 114 |
+| H.264 of 10 bits | 143 | plays through the Mac's hardware, no picture of its own in the library | 10 bits in `h264` |
+| Interlaced H.264 | 7 | doesn't play | let the Mac's hardware try first (not tested); one of them is an MPEG-TS whose video isn't recognized |
+| MPEG-4 Part 2 (Xvid) and MS-MPEG-4, with MP3 sound | 8 | doesn't play | convert the files rather than write decoders |

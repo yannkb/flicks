@@ -75,7 +75,9 @@ fn work(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, wanted: std.sync.
         .Ok(d) => downloads.push_linear(move d)
         .Err(e) => std.sys.Stdio.eprintln("flicks: couldn't open the downloads: ${e.message()}")
     }
-    if !library.client.servers.is_empty() { desk.tell(.Loaded { catalog: catalog(library, downloads), error: .None, refreshed: false }) }
+    // What is known from last time. Nothing yet isn't an empty library.
+    let known = catalog(library, downloads)
+    if !known.groups.is_empty() { desk.tell(.Loaded { catalog: known, error: .None, refreshed: false }) }
     refresh(mut library, downloads, desk)
     while (try asks.recv()) is .Ok(a) {
         match a {
@@ -111,14 +113,24 @@ fn work(dir: Option<str>, asks: std.sync.Channel<screens.Ask>, wanted: std.sync.
 fn refresh(mut library: client.Library, downloads: [client.Downloads], desk: Desk) needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } {
     if library.client.servers.is_empty() { desk.tell(.NoServers); return }
     let error: Option<str> = .None
-    if (try library.refresh()) is .Err(why) { error = .Some(why.message()) }
+    // Once more when nobody answers: the first connection to a far server can take too long.
+    for _ in 0u64..2 {
+        if (try library.refresh()) is .Err(why) { error = .Some(why.message()) }
+        if is_answered(library) { break }
+    }
     for n in 0..downloads.len() { if (try downloads[n].sync(mut library)) is .Err(why) { std.sys.Stdio.eprintln("flicks: couldn't sync offline progress: ${why.message()}") } }
-    desk.tell(.Loaded { catalog: catalog(library, downloads), error, refreshed: true })
+    let known = catalog(library, downloads)
+    // Not an empty library: nobody knows.
+    if known.groups.is_empty() && !is_answered(library) { desk.tell(.Failed(UNANSWERED)) } else { desk.tell(.Loaded { catalog: known, error, refreshed: true }) }
     desk.tell(.People {
         list: [screens.Paired { key: s.key.clone(), name: s.name.clone(), admin: s.admin, online: library.connection(s.key) is .Some(_) } for s in library.client.servers]
         me: library.client.public_key().text()
     })
 }
+
+priv const UNANSWERED: str = "Your server didn't answer. Check that it is on, then open Flicks again."
+
+priv fn is_answered(library: client.Library) -> bool { library.client.servers.any { s => library.connection(s.key) is .Some(_) } }
 
 /// Whether a download took it.
 fn keep_progress(downloads: [client.Downloads], server: str, file: i64, p: client.Progress) -> bool needs { std.sys.Fs, std.sys.Clock } {

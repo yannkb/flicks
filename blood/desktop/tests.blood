@@ -219,6 +219,44 @@ test "a copy on this device plays without its server, and has the newest progres
     }
 }
 
+/// What a refresh tells, with the servers and the catalog in `dir`.
+fn refreshed(dir: str) -> str needs { player.Network, std.sys.Fs, std.sys.Stdio, Mac } fails { client.Error } {
+    let library = client.Library.open(client.Client.open(dir)?)
+    let desk = Desk { news: std.sync.Channel.unbounded<News>(), bell: Bell.new() }
+    let none = Vec.new_linear<client.Downloads>()
+    refresh(mut library, none, desk)
+    Vec.drain_with(move none) { move x => (move x).close() }
+    let Desk { news, .. } = move desk
+    let out = ""
+    while news.try_recv() is .Ok(n) {
+        match n {
+            .Failed(why) => out.push("failed ${why.contains("didn't answer")} ")
+            .Loaded { catalog: c, refreshed: r, .. } => out.push("loaded ${c.titles.len()} $r ")
+            .People { list, .. } => out.push("people ${list.len()} ${list.any { x => x.online }}")
+            .NoServers => out.push("no servers")
+            _ => out.push("? ")
+        }
+    }
+    std.sync.Channel.release(move news)
+    out
+}
+
+test "a server that doesn't answer isn't an empty one" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks, Mac } {
+        std.test.with_temp_dir("desktop") { dir =>
+            assert refreshed(dir)? == "no servers"
+            let server = client.Server { key: client.SecretKey.generate()?.public().text(), name: "Away", addrs: ["127.0.0.1:1"], user: "test", admin: false }
+            std.sys.Fs.write("$dir/servers.json", std.bytes.of_str(std.json.encode([server.clone()].to_vec())))?
+            assert refreshed(dir)? == "failed true people 1 false"
+            // What is known from last time stays.
+            let entries: std.Map<str, Vec<client.Entry>> = []
+            entries.insert(server.key.clone(), [client.Entry { item: screens.made_title(1, "Known", .Some(1), 1, 30).sources[0].item.clone(), progress: .None }])
+            std.sys.Fs.write("$dir/${client.CATALOG_FILE}", std.bytes.of_str(std.json.encode(entries)))?
+            assert refreshed(dir)? == "loaded 1 true people 1 false"
+        }?
+    }
+}
+
 /// What a booth told, in few words.
 fn told(news: std.sync.Channel<News>) -> Vec<str> {
     let out: Vec<str> = []

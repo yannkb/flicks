@@ -268,14 +268,24 @@ pub fn Connection.call<T: std.Json>(c: Connection, method: str, path: str, body:
     json<T>(c.ask(r)?)?
 }
 
-/// All files, 200 at a time and at most two million.
-pub fn Connection.items(c: Connection) -> Vec<Entry> needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+/// How many pages of a catalog are asked for at once, after the first.
+priv const PAGES: u64 = 8
+
+/// All files, 200 at a time and at most two million. One page after the other takes half a minute for 3,500 files when the
+/// server is far.
+pub fn Connection.items(c: Connection) -> Vec<Entry> needs { std.os.Libc, Native, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { Error } {
     let out: Vec<Entry> = []
-    for page in 0u64..10_000 {
-        let more = c.call<Vec<Entry>>("GET", "/items?limit=200&offset=${page * 200}", "")?
-        let last = more.len() < 200
-        out.append_move(move more)
-        if last { break }
+    let (page, n) = (0u64, 1u64)
+    while page < 10_000 {
+        let got = std.tasks.for_n_bounded<Result<Vec<Entry>, Error>>(n, n) { i => try c.call<Vec<Entry>>("GET", "/items?limit=200&offset=${(page + i) * 200}", "") }
+        for more in move got {
+            let more = (move more)?
+            let last = more.len() < 200
+            out.append_move(move more)
+            if last { return out }
+        }
+        page += n
+        n = PAGES
     }
     out
 }

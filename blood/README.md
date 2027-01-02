@@ -333,7 +333,14 @@ The server on an Atom x5-Z8350 with 4 GB of memory, NixOS and two USB hard disks
 
 There is no encoder. This machine decodes 1080p at 30 pictures a second for H.264 and 18 for H.265 of 10 bits, with 4 threads, and its chip doesn't decode the latter: too slow to make smaller films while one plays. Of its 3,502 videos, 557 have more than 3 Mbit/s and 76 more than 5, so few would gain.
 
-Not tried: `service install` there, the app itself with that server, and other Linux machines.
+- `service install` works there as a service of the user. NixOS needs `sudo loginctl enable-linger USER` once, so that it starts at boot.
+- The list of the library came in 32 s, a page of 200 after the other. Now 8 pages at once: 11 s, 28 of 28 times with 8 or 16. The app shows it from then on without waiting.
+- Differences on purpose: an app that nobody answers asks once more, and then says so instead of "Nothing here yet", which Rust shows, also while the first list is on its way. Once in the trials no list came, for a reason not found.
+- Home shows the library of that server in the app. Playing from it was only tried with the player alone.
+
+Formats that are missing, with the films they concern: `../ROADMAP.md`.
+
+Not tried: other Linux machines.
 
 ## The interface
 `trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):

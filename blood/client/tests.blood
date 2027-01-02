@@ -217,7 +217,8 @@ test "pairs, lists and reads" {
             let fake = Fake.new()?
             defer Fake.close(move fake)
             for i in 0u64..200_000 { fake.media.push((i * 7 / 3 % 251).to_u8()) }
-            for i in 1i64..402 { fake.entries.push(film(i, "Film $i", .None, .None)) }
+            // Beyond the pages that are asked for at once.
+            for i in 1i64..3602 { fake.entries.push(film(i, "Film $i", .None, .None)) }
             serve(fake) { port =>
                 let home = "$dir/a/b"
                 // One that was there, and open to all.
@@ -232,7 +233,7 @@ test "pairs, lists and reads" {
                 assert l.addr == "127.0.0.1:$port"
                 let ids: Vec<i64> = []
                 for e in l.items()? { ids.push(e.item.id) }
-                assert ids.len() == 401 && ids[0] == 1 && ids[200] == 201 && ids[400] == 401
+                assert ids == [i for i in 1i64..3602]
                 assert l.read(1, 100, 1099)? == fake.media[100..1100].to_vec()
                 assert l.read(1, 199_990, 200_100)? == fake.media[199_990..].to_vec()
                 assert l.read(1, 7, 7)? == fake.media[7..8].to_vec() && MAX_READ == 8_388_608
