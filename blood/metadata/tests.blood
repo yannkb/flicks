@@ -258,6 +258,8 @@ layer Known(move pages: Vec<(str, str)>, asked: std.sync.Mutex<str>): Web {
     }
 }
 
+fn for_id(i: u64) -> str { "{\"id\":7$i,\"title\":\"x\"}" }
+
 /// The number of what is found for `file`, its title, and what was asked.
 fn known(asked: std.sync.Mutex<str>, pages: [(str, str)], file: str) -> (u64, str) fails { Error } {
     let m = provide { Known(pages.to_vec(), asked) } { Tmdb { key: "k" }.find(parse(file))? }
@@ -292,11 +294,21 @@ test "a name in another language" {
     asked.with { mut a => a = "" }
     assert known(asked, pages, "The Office S01E01.mkv")?.0 == 5
     assert asked.with { mut a => a.clone() } == "$API/search/tv?api_key=k&query=The%20Office\n"
+    // The one of the right year first, past one that can't be read, and what only the search with the year gives.
+    let two: fn(u64, u64, u64) -> str = { a, b, year => "{\"results\":[{\"id\":$a,\"title\":\"x\",\"release_date\":\"2000-01-01\"},{\"id\":$b,\"title\":\"y\",\"release_date\":\"$year-01-01\"}]}" }
+    let same = "{\"original_title\":\"Le Nom\"}"
+    assert known(asked, [("/search/", two(11, 12, 2001)), ("/movie/", same.clone())], "Le Nom (2001).mkv")?.0 == 12
+    assert known(asked, [("/search/", two(11, 12, 2000)), ("/movie/11?", "not json"), ("/movie/12?", same.clone())], "Le Nom (2000).mkv")?.0 == 12
+    assert known(asked, [("year=2001", two(11, 12, 2001)), ("/search/", two(13, 14, 2001)), ("/movie/12?", same.clone()), ("/movie/", "{}")], "Le Nom (2001).mkv")?.0 == 12
+    // An entry that other spellings give as well is asked for once.
+    asked.with { mut a => a = "" }
+    assert known(asked, [("/search/", two(11, 12, 2001)), ("/movie/", "{}")], "One Name-Other Name.mkv")?.0 == 0
+    assert asked.with { mut a => a.clone() }.split("\n").count({ x => x.contains("/movie/") }) == 2
     // Only five are asked.
     asked.with { mut a => a = "" }
-    let many = "{\"results\":[${std.text.join(Vec.filled(9, "{\"id\":7,\"title\":\"x\"}"), ",")}]}"
+    let many = "{\"results\":[${std.text.join([for_id(i) for i in 0u64..9], ",")}]}"
     assert known(asked, [("/search/", many), ("/movie/", "{}")], "Heat.mkv")?.0 == 0
-    assert asked.with { mut a => a.clone() }.split("\n").count({ x => x.contains("/movie/7?api_key=k&append_to_response=alternative_titles,translations") }) == 5
+    assert asked.with { mut a => a.clone() }.split("\n").count({ x => x.contains("?api_key=k&append_to_response=alternative_titles,translations") }) == 5
 }
 
 test "ways to write a title" {
@@ -305,5 +317,7 @@ test "ways to write a title" {
         ("Les Deux Tours Version Longue", "Les Deux Tours Version Longue|Les Deux Tours"), (" version longue", " version longue|")
         ("Dragon Ball Z - Movie 01 - Dead Zone", "Dragon Ball Z - Movie 01 - Dead Zone|Dragon Ball Z - Dead Zone"), ("A - Movie x - B", "A - Movie x - B"), ("A - Movie  - B", "A - Movie  - B")
         ("Ma Famille D'Abord-My Wife and Kids", "Ma Famille D'Abord-My Wife and Kids|Ma Famille D'Abord|My Wife and Kids"), ("é ö-ü ä", "é ö-ü ä|é ö|ü ä")
+        ("Spider-Man: No Way Home", "Spider-Man: No Way Home"), ("X-Men 2", "X-Men 2"), ("Monster Hunter-2020-1080p", "Monster Hunter-2020-1080p|Monster Hunter"), ("a b-c", "a b-c"), ("a b-", "a b-")
+        ("a 1-a 2-a 3-a 4-a 5", "a 1-a 2-a 3-a 4-a 5|a 1|a 2|a 3")
     ] { assert std.text.join(spellings(title), "|") == all }
 }

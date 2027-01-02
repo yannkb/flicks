@@ -69,36 +69,54 @@ pub fn Tmdb.find_as(t: Tmdb, p: Parsed, media: Media) -> Option<Match> needs { W
     t.find_by_names(p, media, rows)?
 }
 
-/// By the English title and the original one, which is all that a search gives. Also what it gave without the year.
+/// By the English title and the original one, which is all that a search gives. Also all that it gave.
 pub fn Tmdb.find_by_title(t: Tmdb, p: Parsed, media: Media) -> (Option<Match>, Vec<std.json.Value>) needs { Web } fails { Error } {
     if normalize(p.title).is_empty() { return (.None, []) }
+    let all: Vec<std.json.Value> = []
     if p.year.is_some() {
-        let found = named(t.rows(p.title, .Some(media), p.year)?, p, media)
-        if found.is_some() { return (found, []) }
+        all = t.rows(p.title, .Some(media), p.year)?
+        let found = named(all, p, media)
+        if found.is_some() { return (found, all) }
     }
     let rows = t.rows(p.title, .Some(media), .None)?
-    (named(rows, p, media), rows)
+    let found = named(rows, p, media)
+    for row in rows[0..std.num.min<u64>(rows.len(), LOOKED_AT)] { all.push(row.clone()) }
+    (found, all)
 }
 
 /// By the names in other languages and countries. TMDB looks through them as well, but doesn't say which one it found.
 fn Tmdb.find_by_names(t: Tmdb, p: Parsed, media: Media, first: [std.json.Value]) -> Option<Match> needs { Web } fails { Error } {
+    // An entry that comes again isn't asked for again.
+    let known: std.Map<u64, Vec<str>> = std.Map.new()
     for title in spellings(p.title) {
         let want = normalize(title)
         if want.is_empty() { continue }
-        let asked: u64 = 0
         let rows = if title == p.title { first.to_vec() } else { t.rows(title, .Some(media), .None)? }
-        for row in rows[0..std.num.min<u64>(rows.len(), LOOKED_AT)] {
-            if asked == ASKED { break }
+        let (exact, near): (Vec<Match>, Vec<Match>) = ([], [])
+        for row in rows[0..std.num.min<u64>(rows.len(), 2 * LOOKED_AT)] {
             let Option.Some(m) = entry(row, media) else { continue }
-            if p.year is .Some(a) && !(m.year is .Some(b) && std.num.max<u16>(a, b) - std.num.min<u16>(a, b) <= 1) { continue }
-            asked += 1
-            let names = try { t.names(m)? } catch {
-                Error.NotFound => continue
-                e => fail e
+            if exact.any({ x => x.id == m.id }) || near.any({ x => x.id == m.id }) { continue }
+            if p.year is .Some(a) {
+                let Option.Some(b) = m.year else { continue }
+                if a == b { exact.push(m) } else if std.num.max<u16>(a, b) - std.num.min<u16>(a, b) == 1 { near.push(m) }
+            } else { near.push(m) }
+        }
+        // "The Two Towers" is enough of "The Lord of the Rings: The Two Towers" when the year is right as well.
+        let sure = exact.len()
+        for m in near { exact.push(m.clone()) }
+        for i in 0..std.num.min<u64>(exact.len(), ASKED) {
+            let m = exact[i].clone()
+            if !known.contains(m.id) {
+                // One that is gone or can't be read doesn't stand in the way of the others.
+                let names = try { t.names(m)? } catch {
+                    Error.NotFound => []
+                    Error.Json { .. } => []
+                    e => fail e
+                }
+                let _ = known.insert(m.id, names)
             }
-            // "The Two Towers" is enough of "The Lord of the Rings: The Two Towers" when the year is right as well.
-            let sure = p.year.is_some() && p.year == m.year
-            if names.any({ x => normalize(x) == want || sure && normalize(after_colon(x)) == want }) { return .Some(m) }
+            let Result.Ok(names) = try known.get(m.id) else { continue }
+            if names.any({ x => normalize(x) == want || i < sure && normalize(after_colon(x)) == want }) { return .Some(m) }
         }
     }
     .None
@@ -123,6 +141,7 @@ fn list_at(json: std.json.Value, key: str) -> Vec<std.json.Value> { if (try json
 
 fn after_colon(name: str) -> str { if (try name.rfind(":")) is .Ok(at) { name[at + 1..].clone() } else { "" } }
 
+priv const MOST_SPELLINGS: u64 = 4
 priv const LONG: str = " version longue"
 
 /// What to search a title as: as it is, without what isn't of the title ("Dragon Ball Z - Movie 01 - Dead Zone"), and
@@ -137,14 +156,18 @@ fn spellings(title: str) -> Vec<str> {
     }
     if plain != title { out.push(plain.clone()) }
     let (bytes, from) = (std.bytes.of_str(plain), 0u64)
+    let parts: Vec<str> = []
     for i in 1..bytes.len() {
         if bytes[i] != '-' || bytes[i - 1] == ' ' || i + 1 == bytes.len() || bytes[i + 1] == ' ' { continue }
-        out.push(plain[from..i].clone())
+        parts.push(plain[from..i].clone())
         from = i + 1
     }
-    if from > 0 { out.push(plain[from..].clone()) }
-    // One word alone ("Spider" of "Spider-Man") is the name of something else.
-    [x.clone() for x in out if x == title || x == plain || x.contains(" ")]
+    if parts.is_empty() { return out }
+    parts.push(plain[from..].clone())
+    // The hyphen of "Spider-Man: No Way Home" joins words and not names.
+    if !parts.all({ x => x.contains(" ") || x.len() > 0 && std.text.is_ascii_digit(std.bytes.of_str(x)[0]) }) { return out }
+    for x in parts { if x.contains(" ") && out.len() < MOST_SPELLINGS { out.push(x.clone()) } }
+    out
 }
 
 /// The picture, name and story of the episode itself. One that TMDB doesn't have is empty.
