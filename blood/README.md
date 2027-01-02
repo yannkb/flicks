@@ -118,6 +118,7 @@ Not there, as in Rust: interlaced films, more than 8 bits, and other colours tha
 
 Bugs of the Rust decoder that the port still has:
 
+- A film that is started at a picture without others but not marked as a new start fails there with `frame number gap exceeds the supported reference limit`. The Mac's hardware plays it.
 - After new settings with smaller picture numbers, the number of missing pictures is counted from a number that can't be any more. A debug build of Rust stops there.
 - A change of the order of pictures that is of a kind that can't be adds an empty place to the list for good.
 
@@ -328,7 +329,7 @@ The server on an Atom x5-Z8350 with 4 GB of memory, NixOS and two USB hard disks
 - Films play. Blocks of 256 KiB, each with a connection of its own as in Rust, gave 1.2 Mbit/s: a film of 2 Mbit/s waited 25 times in a minute, and one of 6 Mbit/s didn't start. Blocks now grow to 4 MiB where that costs little time, which gives 11.7 Mbit/s: no wait in a minute of each of three films, which start after 6.7, 7.0 and 13.9 s. Of 7 others, in rarer formats and while the server was busy, 6 play, with 0 to 2 waits in 40 s. A block on its way is given up when the film goes on elsewhere. Near a server nothing changes.
 - The line changes: the same 4 MiB took from 2.8 to 9 s.
 - Of 27 breaks on purpose in how blocks are chosen, the tests notice 24. The others change nothing that is seen: learning from a shorter block too, and two checks that only save work.
-- Films in H.264 of 10 bits (143 of them) play through the Mac's hardware but get no picture: `h264` takes 8 bits only, as in Rust. Xvid (7) doesn't play, as in Rust.
+- Films in H.264 of 10 bits (143 of them) play through the Mac's hardware but get no picture: `h264` takes 8 bits only, as in Rust. 15 videos don't play, as in Rust: 7 in Xvid, 6 in interlaced H.264, an AVI and a broadcast in MPEG-TS whose pictures aren't recognized. 3,315 of the others have a picture of their own. The rest are dark where pictures are looked for, have no index, or start as said under H.264.
 
 There is no encoder. This machine decodes 1080p at 30 pictures a second for H.264 and 18 for H.265 of 10 bits, with 4 threads, and its chip doesn't decode the latter: too slow to make smaller films while one plays. Of its 3,502 videos, 557 have more than 3 Mbit/s and 76 more than 5, so few would gain.
 
