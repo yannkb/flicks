@@ -16,6 +16,8 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 ## Before the first build
 `scripts/awslc.sh` puts AWS-LC, for TLS and P-256, into `client/vendor/awslc`. It isn't in the repository. The script checks its SHA-256.
 
+`scripts/linux.sh OUT [CPU]` builds `flicks` for Linux on x86-64 from a Mac with nix: one static program of 12 MB that needs nothing installed.
+
 ## Order
 
 | Step | Crates | Rust lines | Open licence | State |
@@ -24,9 +26,9 @@ The other 12 (36,345 lines) are marked UNLICENSED. Anomaly allowed their port, a
 | 2 | `mpegts`, `testkit` | 3,943 | yes | done: `mpegts` is `container/mpeg`, `compare/` does what `testkit` did |
 | 3 | `aac`, `ac3`, `opus` | 16,886 | yes | `aac` done, without its encoder (1,470 lines), which nothing in Flicks uses; `ac3` done; `opus` done for 48 kHz, the only rate Flicks asks for |
 | 4 | `h264`, `hevc`, `vp9`, `av1` | 53,644 | yes | done, without their draft modes, which nothing in Flicks uses |
-| 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. The encoders for Windows and Linux (VA-API) wait for a machine to test them on |
-| 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux, tested on macOS |
-| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`flicks.main`), tested on macOS. On Linux, `server` can't encode yet |
+| 5 | `platform`, `gpu`: hardware decoding and drawing | 5,775 | yes | done for macOS. No encoder for Windows or Linux, see "On Linux" |
+| 6 | `client`: the protocol | 2,625 | no | done for macOS and Linux |
+| 7 | `metadata`, `library`, `server`, `subtitle` | 15,138 | no | done, with the `flicks` command (`flicks.main`). On Linux, `server` sends films as they are |
 | 8 | `audio`, `player`, `ui`, `desktop` | 9,461 | no | done for macOS: `audio` is `sound`, `ui` is `screens`. What only eyes and ears can judge is left, see "The app" |
 | 9 | `core`, `net`, `store`: the heart of a password manager, which nothing in Flicks uses | 9,121 | no | not ported (01/01/2027). They go with the rest of Rust and stay in the history of git. `net` speaks iroh, which `anomalyco/blood-p2p` replaces with another protocol |
 
@@ -293,7 +295,7 @@ Sound output (`sound`, 01/01/2027), against the same functions in Rust, with a m
 - On the Mac's own output both say the same rate, channels and latency. The tests play silence there and check that the clock follows.
 - Of 450 breaks on purpose, the tests miss those that change nothing and those that only show when a device fails or is changed.
 
-Differences on purpose: the format of the device itself isn't set, only asked for, and its latency is asked for again once a second instead of when the device changes. Rust stops the sound when there is no device left; here the Mac does, and starts it again (not tried).
+Differences on purpose: a film is read from a far server in larger blocks (see "On Linux"), the format of the device itself isn't set, only asked for, and its latency is asked for again once a second instead of when the device changes. Rust stops the sound when there is no device left; here the Mac does, and starts it again (not tried).
 
 Kept from Rust: a file that gives a rate such as 16,777,200 Hz makes filters of up to 57 million numbers, which takes seconds.
 
@@ -317,6 +319,20 @@ Different from Rust:
 Kept from Rust, to fix once the Rust half is gone: when the sound ends before the pictures and has another rate than the device (44.1 kHz on 48 kHz), the last picture stays and the film never ends. The resampler keeps its last 32 frames, so the clock stops 0.7 ms before the end of the sound, and the end is only seen within 0.001 ms. In `Player.tick`, 5 ms would do. Rust's code says the same, which wasn't run.
 
 `compare/plays.py`, `compare/streams.py` and `compare/lists.py` make the films, the server and the lists, and write down what Rust answers.
+
+## On Linux
+The server on an Atom x5-Z8350 with 4 GB of memory, NixOS and two USB hard disks, and the player on a Mac 255 ms of round trip away (01 and 02/01/2027):
+
+- 116 films are read in 5.3 s when the system has them in memory, and in up to 170 s from a cold disk. A picture from a film takes 0.5 s, 1.8 s at most.
+- All 3,482 videos of its library are read in 271 s, after which the server holds 58 MB (73 at most). None ends it.
+- Films play. Blocks of 256 KiB, each with a connection of its own as in Rust, gave 1.2 Mbit/s: a film of 2 Mbit/s waited 25 times in a minute, and one of 6 Mbit/s didn't start. Blocks now grow to 4 MiB where that costs little time, which gives 11.7 Mbit/s: no wait in a minute of each of three films, which start after 6.7, 7.0 and 13.9 s. Of 7 others, in rarer formats and while the server was busy, 6 play, with 0 to 2 waits in 40 s. A block on its way is given up when the film goes on elsewhere. Near a server nothing changes.
+- The line changes: the same 4 MiB took from 2.8 to 9 s.
+- Of 27 breaks on purpose in how blocks are chosen, the tests notice 24. The others change nothing that is seen: learning from a shorter block too, and two checks that only save work.
+- Films in H.264 of 10 bits (143 of them) play through the Mac's hardware but get no picture: `h264` takes 8 bits only, as in Rust. Xvid (7) doesn't play, as in Rust.
+
+There is no encoder. This machine decodes 1080p at 30 pictures a second for H.264 and 18 for H.265 of 10 bits, with 4 threads, and its chip doesn't decode the latter: too slow to make smaller films while one plays. Of its 3,502 videos, 557 have more than 3 Mbit/s and 76 more than 5, so few would gain.
+
+Not tried: `service install` there, the app itself with that server, and other Linux machines.
 
 ## The interface
 `trial` is Home on `pkg/ui` 0.0.25: 7 shelves of 24 made-up posters, the bar that blurs what is under it, tiles that grow under the pointer, and a film in the band or over the whole window, decoded by `platform` and drawn by `flicks_gpu` in a task of its own. `trial/meter.m` keeps its window off the screen, beats 120 times a second in place of the display, scrolls and points like a hand and measures. On an M1, whose own screen has 60 Hz, in a window of 1280 x 800 points at 2x, with a film of 3840 x 2160 in HDR playing meanwhile (31/12/2026):

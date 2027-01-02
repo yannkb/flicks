@@ -7,7 +7,7 @@ priv const BLOCK: u64 = 256 * 1024
 priv const MOST_BLOCK: u64 = 4 * 1024 * 1024
 /// How many are kept, and of how many bytes. The last ones used: pictures and sound can be far apart in the file.
 priv const MOST_BLOCKS: u64 = 32
-priv const MOST_BYTES: u64 = 24 * 1024 * 1024
+priv const MOST_BYTES: u64 = 40 * 1024 * 1024
 
 priv struct Cache {
     /// Each with its place in the file. What was used last comes last.
@@ -19,6 +19,8 @@ priv struct Cache {
     step: u64 = BLOCK
     /// How long a block took when they were smaller.
     smaller_ns: u64 = std.u64.MAX
+    /// The last block took too long for its size.
+    slow: bool = false
     /// Goes up when the film is played from another place. What was asked for before doesn't count then.
     turn: u64 = 0
     /// Why loading stopped, until the next turn.
@@ -30,43 +32,63 @@ struct Ahead {
     priv cache: std.sync.Mutex<Cache>
     /// Rung after a change, for the one who loads and for the one who reads. One ring waits at most.
     priv asked: std.sync.Channel<u8>
+    /// Rung when the film goes on elsewhere, which ends the loading of what nobody waits for any more.
+    priv left: std.sync.Channel<u8>
     priv came: std.sync.Channel<u8>
 }
 
-fn Ahead.new() -> Ahead { Ahead { cache: std.sync.Mutex.new(Cache {}), asked: std.sync.Channel.new<u8>(1), came: std.sync.Channel.new<u8>(1) } }
+fn Ahead.new() -> Ahead { Ahead { cache: std.sync.Mutex.new(Cache {}), asked: std.sync.Channel.new<u8>(1), left: std.sync.Channel.new<u8>(1), came: std.sync.Channel.new<u8>(1) } }
 
 /// Nobody waits any more.
 fn Ahead.stop(a: Ahead) {
     a.asked.close()
+    a.left.close()
     a.came.close()
 }
 
 fn Ahead.close(move a: Ahead) {
-    let Ahead { cache, asked, came } = move a
+    let Ahead { cache, asked, left, came } = move a
     let _ = std.sync.Mutex.into_inner(move cache)
     std.sync.Channel.release(move asked)
+    std.sync.Channel.release(move left)
     std.sync.Channel.release(move came)
 }
 
 /// Loads what is asked for, until `stop`.
 fn Ahead.load(a: Ahead, connection: client.Connection, file: i64, size: u64) needs { Network } {
-    while true {
-        let wanted: Option<(u64, u64, u64)> = a.cache.with { mut c => c.wanted(size) }
-        let .Some((at, end, turn)) = wanted else {
+    let over = false
+    while !over {
+        let turn = a.turn()
+        scope {
+            let loading = fork { a.load_turn(connection, file, size, turn) }
+            // A ring can be from before this turn.
+            while !over && a.turn() == turn { over = (try a.left.recv()).is_err() }
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move loading)
+        }
+    }
+}
+
+priv fn Ahead.turn(a: Ahead) -> u64 { a.cache.with { mut c => c.turn } }
+
+priv fn Ahead.load_turn(a: Ahead, connection: client.Connection, file: i64, size: u64, turn: u64) needs { Network } {
+    while a.turn() == turn {
+        let wanted: Option<(u64, u64)> = a.cache.with { mut c => if c.turn == turn { c.wanted(size) } else { .None } }
+        let .Some((at, end)) = wanted else {
             if (try a.asked.recv()).is_err() { return }
             continue
         }
         let from = std.perf.now_ns()
         let got = try block(connection, file, at, end)
         // The server closes connections now and then.
-        if got.is_err() && (a.cache.with { mut c => c.turn == turn }) {
+        if got.is_err() && a.turn() == turn {
             from = std.perf.now_ns()
             got = try block(connection, file, at, end)
         }
         let took = std.perf.now_ns() - from
         a.cache.with { mut c =>
-            if got.is_ok() && end - at == c.step { c.learn(took) }
             if c.turn == turn {
+                if got.is_ok() && end - at == c.step { c.learn(took) }
                 match move got {
                     .Ok(bytes) => {
                         while c.blocks.len() == MOST_BLOCKS || (!c.blocks.is_empty() && c.held() + bytes.len() > MOST_BYTES) { let _ = try c.blocks.remove(0) }
@@ -88,35 +110,38 @@ priv fn block(connection: client.Connection, file: i64, at: u64, end: u64) -> Ve
 }
 
 /// Learns from a block of `step` bytes that took so long. Larger ones are worth it where the time goes into round trips:
-/// four times as much came in less than twice the time. On a slow line they aren't, and whoever goes elsewhere would wait.
+/// four times as much came in less than twice the time. On a slow line they aren't.
 fn Cache.learn(mut c: Cache, took_ns: u64) {
-    if took_ns < SECOND / 5 || took_ns > 3 * SECOND || took_ns / 2 > c.smaller_ns { return }
+    c.slow = took_ns > 3 * SECOND || took_ns / 2 > c.smaller_ns
+    if c.slow || took_ns < SECOND / 5 { return }
     c.smaller_ns = took_ns
     c.step = std.num.min<u64>(c.step * 4, MOST_BLOCK)
 }
 
 fn Cache.held(c: Cache) -> u64 { c.blocks.fold(0u64, { n, b => n + b.1.len() }) }
 
-/// Where the next block to load starts and ends, and for which turn.
-fn Cache.wanted(mut c: Cache, size: u64) -> Option<(u64, u64, u64)> {
+/// Where the next block to load starts and ends.
+fn Cache.wanted(mut c: Cache, size: u64) -> Option<(u64, u64)> {
     if c.why.is_some() { return .None }
     let needed = std.mem.take(mut c.demand)
     let Option.Some(at) = (if needed is .Some(_) { needed } else { std.mem.take(mut c.next) }) else { return .None }
     if needed is .None && (at >= size || (c.blocks.any { b => b.0 <= at && at < b.0 + b.1.len() })) { return .None }
     let end = std.num.min<u64>(at.saturating_add(c.step), size)
     for b in c.blocks { if b.0 > at { end = std.num.min<u64>(end, b.0) } }
-    .Some((at, end, c.turn))
+    .Some((at, end))
 }
 
 /// Forgets what is there and what went wrong: the film goes on elsewhere.
 fn Ahead.forget(a: Ahead) {
     a.cache.with { mut c => c.forget() }
+    let _ = a.left.try_send(1)
     let _ = a.asked.try_send(1)
 }
 
 fn Cache.forget(mut c: Cache) {
     let (turn, step, smaller_ns) = (c.turn + 1, c.step, c.smaller_ns)
-    c = Cache { next: .None, turn, step, smaller_ns }
+    // Whoever goes elsewhere waits for one whole block.
+    c = if c.slow { Cache { next: .None, turn } } else { Cache { next: .None, turn, step, smaller_ns } }
 }
 
 priv enum Found {

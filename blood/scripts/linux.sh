@@ -2,7 +2,8 @@
 # Builds `flicks` as one static program for Linux on x86-64, from a Mac with nix: `scripts/linux.sh OUT [CPU]`.
 # CPU is a name that clang knows, such as `silvermont` for an old Atom; `x86-64` runs everywhere.
 set -eu
-out=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+dir=$(cd "$(dirname "$1")" && pwd)
+out=$dir/$(basename "$1")
 cpu=${2:-x86-64}
 here=$(cd "$(dirname "$0")/.." && pwd)
 nixpkgs=${NIXPKGS:-nixpkgs}

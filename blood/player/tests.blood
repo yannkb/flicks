@@ -484,27 +484,68 @@ test "which block is next" {
     let c = Cache { step: 4 * BLOCK, blocks: [blocks_at(0, 1), blocks_at(1, 2), blocks_at(8, 4)] }
     assert c.wanted(size) is .None
     // The small ones in a row are less than one of now, and the one that is there ends the one to load.
-    assert c.find(5, 1) is .Some { .. } && c.wanted(size) == .Some((3 * BLOCK, 7 * BLOCK, 0)) && c.wanted(size) is .None
+    assert c.find(5, 1) is .Some { .. } && c.wanted(size) == .Some((3 * BLOCK, 7 * BLOCK)) && c.wanted(size) is .None
     c.blocks.push(blocks_at(3, 4))
     assert c.find(5, 1) is .Some { .. } && c.wanted(size) is .None
-    assert c.find(3 * BLOCK, 1) is .Some { .. } && c.wanted(size) == .Some((7 * BLOCK, 8 * BLOCK, 0))
-    assert c.find(8 * BLOCK, 1) is .Some { .. } && c.wanted(size) == .Some((12 * BLOCK, 16 * BLOCK, 0))
+    assert c.find(3 * BLOCK, 1) is .Some { .. } && c.wanted(size) == .Some((7 * BLOCK, 8 * BLOCK))
+    assert c.find(8 * BLOCK, 1) is .Some { .. } && c.wanted(size) == .Some((12 * BLOCK, 16 * BLOCK))
     // What someone waits for comes first. The other may have come meanwhile.
     assert c.find(8 * BLOCK, 1) is .Some { .. } && c.find(50 * BLOCK + 9, 1) is .Wait
-    assert c.wanted(size) == .Some((50 * BLOCK, 54 * BLOCK, 0))
+    assert c.wanted(size) == .Some((50 * BLOCK, 54 * BLOCK))
     c.blocks.push(blocks_at(11, 3))
     assert c.wanted(size) is .None
     // Elsewhere, the line is the same.
     c.learn(SECOND)
     c.forget()
     assert c.step == 16 * BLOCK && c.smaller_ns == SECOND && c.turn == 1 && c.held() == 0 && c.wanted(size) is .None
-    c.learn(2 * SECOND + 2)
-    assert c.find(99 * BLOCK, 1) is .Wait && c.wanted(size) == .Some((99 * BLOCK, size, 1)) && c.step == 16 * BLOCK && c.smaller_ns == SECOND
+    c.learn(2 * SECOND)
+    assert c.step == 16 * BLOCK && !c.slow
+    c.smaller_ns = SECOND
+    assert c.find(99 * BLOCK, 1) is .Wait && c.wanted(size) == .Some((99 * BLOCK, size)) && c.step == 16 * BLOCK && c.smaller_ns == SECOND
+    // Larger ones that take too long aren't for the next place.
+    for took in [2 * SECOND + 2, 3 * SECOND + 1] {
+        c.learn(took)
+        assert c.step == 16 * BLOCK
+        c.forget()
+        assert c.step == BLOCK && c.smaller_ns == std.u64.MAX && !c.slow
+        c.learn(SECOND)
+        c.learn(SECOND)
+        assert c.step == 16 * BLOCK
+    }
     // Slow from the start, and fast.
     let d = Cache {}
     for took in [3 * SECOND + 1, SECOND / 5 - 1] {
         d.learn(took)
         assert d.step == BLOCK && d.smaller_ns == std.u64.MAX
+    }
+}
+
+test "nobody waits for a block from before" {
+    provide { std.os.Libc, std.sys.Host, client.Native, std.tasks.PoolTasks } {
+        let film: Vec<u8> = []
+        for i in 0u64..1_000_000 { film.push((i * 7 / 3 % 251).to_u8()) }
+        let f = Fake.new(film)?
+        defer (move f).close()
+        f.serve { at =>
+            let c = client.Connection.pinned(client.SecretKey.generate()?, f.key.public(), at)
+            let a = Ahead.new()
+            defer (move a).close()
+            scope {
+                let loading = fork { a.load(c, 1, film.len()) }
+                defer std.tasks.Task.join_ok(move loading)
+                defer a.stop()
+                f.far.store(4000, .Release)
+                while f.count() == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+                std.sys.Clock.sleep(std.time.millis(50))
+                f.far.store(0, .Release)
+                let from = std.perf.now_ns()
+                // Twice, as the second may come before the first is taken in.
+                a.forget()
+                a.forget()
+                assert a.read(film.len(), 500_000, 300_000)? == film[500_000..800_000].to_vec()
+                assert std.perf.now_ns() - from < 2 * SECOND
+            }
+        }?
     }
 }
 
