@@ -397,4 +397,5 @@ Not judged yet: how it looks and sounds to a person, a screen of 120 Hz and Voic
 
 ```sh
 blood build desktop -o OUT --release   # OUT opens the window, OUT --snap FILE.png SCENE draws one screen
+scripts/app.sh --install               # makes Flicks.app and puts it in /Applications, signed for this Mac only
 ```

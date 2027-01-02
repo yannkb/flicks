@@ -1,3 +1,4 @@
 /target
 /blood/client/vendor
 __pycache__/
+/blood/dist
